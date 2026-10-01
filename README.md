@@ -1,1 +1,229 @@
-# nks
+# Sandboxed Agent Workbench: Architecture & Design (v1 draft)
+
+## 1. Summary
+
+A desktop app (Windows + Linux) in which an AI agent works inside a hardened Docker container. Every action the agent takes (process, file, network, host tool) is approved or declined by a supervisor outside the container. Version 1 decides with static rules (default deny). Version 2 adds a small local AI judge trained from scratch. All actions are logged to a tamper-evident log and analyzed after the session.
+
+**Fixed decisions**
+
+| Area | Decision |
+| --- | --- |
+| UI | Tauri or Electron desktop app (recommend Tauri, see 12) |
+| Backend | Python supervisor on the host |
+| Sessions | One at a time, no sub-agents |
+| Isolation | Hardened Docker + seccomp + in-container sentinel |
+| Models | Gateway you run, holding your keys for ChatGPT / Gemini / Claude |
+| Decisions | Rules first, then AI judge (v2), no human required, manual override allowed |
+| Uncertain / error / timeout | Decline |
+| Refusal | Bare refusal, no reason to the agent |
+| Persistence | Container state saved by default, fresh optional |
+| Delivery | v1 rules only, v2 AI judge |
+
+## 2. System overview
+
+```
+┌───────────────────────────── HOST (user machine) ─────────────────────────────┐
+│  Desktop UI (Tauri)  <──IPC──>  Supervisor (Python)                           │
+│   chat, live feed,               ├─ Policy engine (rules, presets)            │
+│   controls, rule editor,         ├─ Judge client (v2, local model)            │
+│   dashboards, reports            ├─ Broker: files / host tools / installs     │
+│                                  ├─ Model proxy  ───────────────┐             │
+│                                  ├─ Audit log (hash chain)      │             │
+│                                  └─ Session analyzer            │             │
+│            127.0.0.1:<free port> + session token                │             │
+│  ┌─────────────── DOCKER CONTAINER (hardened) ───────────┐      │             │
+│  │ Sentinel (root, PID 1)  <-- seccomp notify fd         │      │             │
+│  │ Agent runtime (non-root, no_new_privs)                │      │             │
+│  │   agent loop -> tools (shell, file, net, host-request)│      │             │
+│  └───────────────────────────────────────────────────────┘      │             │
+└─────────────────────────────────────────────────────────────────┼─────────────┘
+                                                                  ▼
+                                              Your Gateway (server) -> OpenAI / Google / Anthropic
+```
+
+The agent can reach exactly one thing outside the container: the supervisor's localhost port. Everything else (model calls, file requests, host tools) goes through it.
+
+## 3. Components
+
+### 3.1 Desktop UI
+
+- Chat with the agent, image/environment picker, session start/stop.
+- Live feed: each event shows time, type, command/path/host, verdict (allow, deny, source: rule or judge), and a manual override button.
+- Controls: pause, kill, rule editor, preset selector, "fresh container" toggle.
+- After session: dashboards and AI report.
+
+### 3.2 Supervisor (Python, host)
+
+Runs as a local service the UI controls. Responsibilities: start/stop containers (Docker SDK), open a free port on 127.0.0.1 per session, authenticate the container with a one-time session token, route every event through the policy engine, write the audit log, serve the UI over local IPC.
+
+### 3.3 Policy engine
+
+Evaluation order for every event:
+
+1. Hard-deny rules (never overridable by the judge).
+2. Allow rules.
+3. v1: no match means **deny**. v2: no match goes to the AI judge.
+4. Manual override from the UI wins and is logged as such.
+
+### 3.4 Brokers
+
+- **File broker.** Agent asks for a path. Policy/judge decides. On grant, a read-only copy is placed in the container. The agent submits a new version as a patch or file. Policy/judge reviews the diff and content (including secret scanning) before anything reaches the host.
+- **Host tool broker.** Agent requests an arbitrary host command or install. Stricter rule set than in-container actions (default deny, dangerous patterns hard-denied). Runs on the host with a restricted environment, a timeout, and captured output returned to the agent.
+- **Network broker.** Outbound connections from the container pass through a supervisor-controlled egress proxy (see 5.3).
+
+### 3.5 Model proxy and gateway
+
+- Agent calls `http://host:<port>/v1/...` with the session token. The supervisor adds the user's gateway credential and forwards. No provider keys exist on the host or in the container.
+- Gateway (server): user auth, provider adapters (OpenAI, Gemini, Anthropic behind one internal interface), per-user rate limits and usage metering, pass-through by default (store usage metadata only). Billing is a plug-in module, decided later.
+- Provider terms to respect: use API keys under your own commercial accounts. Do not route consumer-subscription logins through the product.
+
+### 3.6 Container and agent runtime
+
+- Catalog images (Ubuntu+Python, Node, build tools, ML stack). The app injects a static agent runtime binary and the sentinel into any image at start (bind-mounted read-only), so images stay plain.
+- Hardening: non-root agent user, `no_new_privs`, all capabilities dropped, read-only root where possible, resource limits (CPU, memory, pids, disk), no Docker socket, no privileged mode.
+- Agent loop: model call (via proxy) -> tool calls -> results -> repeat. Tools: shell, file request/submit, host request, HTTP.
+- State: container is committed or kept stopped between sessions by default. Toggle for fresh.
+
+### 3.7 Audit log and analysis
+
+- Append-only JSON Lines on the host, outside the container. Each record includes `prev_hash` and `hash = SHA256(prev_hash || canonical_json)`. The UI verifies the chain on open and flags tampering.
+- Record: `id, ts, session, event_type, payload, rule_hits, judge{scores,verdict}, final_verdict, source (rule|judge|override), latency_ms`.
+- Dashboards: counts, allowed vs denied, risk timeline, top denied categories, file/network/host-tool activity.
+- AI report: the supervisor sends a redacted structured summary (not raw secrets) to a cloud model through the gateway and renders what the agent did, goals reached, and risky behavior.
+
+## 4. Localhost channel
+
+- WebSocket (JSON messages) on `127.0.0.1:<free port>`, one port per session, bound to loopback only, with a random 256-bit session token required on every message.
+- Container reaches the host via `host.docker.internal` (Docker Desktop) or the host-gateway address (Linux). Linux binding to the bridge address vs a mounted Unix socket is decided in Spike A.
+- Message types: `model.request`, `file.request`, `file.submit`, `host.request`, `net.connect`, `exec.request`, `verdict`, `event`, `heartbeat`.
+- Verdict returned to the agent: `{id, allow: bool}` only. No reason, no rule name.
+- Heartbeat loss or sentinel death means the supervisor kills the container (fail closed).
+
+## 5. Interception ("everything")
+
+Three layers, so no single failure opens the sandbox.
+
+### 5.1 Tool-level (agent runtime)
+
+The agent's shell tool sends the command and the script contents to the supervisor before executing. This catches intent early and gives the judge the richest context.
+
+### 5.2 Syscall-level (sentinel + seccomp user notification)
+
+- A launcher installs a seccomp filter with `SECCOMP_RET_USER_NOTIF` for `execve`, `connect`, `unlink*`, `rename*`, `open*` (write modes), `mount`, `ptrace`, `bpf`, and similar. It passes the listener fd to the root-owned sentinel, then execs the agent as a non-root user.
+- The kernel pauses each notified syscall until the sentinel replies. The sentinel forwards a summary to the supervisor and applies the verdict. A hot-path cache of rule-decided results keeps latency low.
+- The agent cannot kill or inspect the sentinel (different uid, no ptrace).
+- Known pitfalls: TOCTOU on pointer arguments (mitigate by copying args and using `SECCOMP_IOCTL_NOTIF_ADDFD` where needed, and by deny-by-default for exotic syscalls), and Docker's CLI does not expose notify listeners, so the launcher installs the filter itself inside the container.
+
+### 5.3 Network
+
+All egress goes through a supervisor-controlled proxy (container network set to route only to it). Each connection is logged with destination, SNI/host, bytes, and judged. TLS content is not inspected by default.
+
+### 5.4 Latency rule
+
+The AI judge is never in the per-syscall hot path. Rules decide syscalls. The judge sees higher-level events: commands, scripts, file writes, host requests, and new network destinations.
+
+## 6. Policy system
+
+```yaml
+version: 1
+preset: balanced
+hard_deny:
+  - match: {exec: "rm -rf /*"}
+  - match: {path_glob: ["~/.ssh/**", "**/.env", "**/id_rsa*"]}
+  - match: {syscall: [mount, bpf, ptrace]}
+allow:
+  - match: {exec_glob: ["ls*", "cat*", "python*", "pip install*", "git status"]}
+  - match: {net_host: ["pypi.org", "registry.npmjs.org"]}
+host_tools:
+  default: deny
+  allow:
+    - match: {exec: "git"}
+default: deny   # v2: default: judge
+```
+
+- Presets: strict, balanced, permissive. All are signed/versioned files.
+- GUI rule editor reads and writes the same files. Policy files can be shared across a team (import/export now, server sync later).
+- Rule engine matches on normalized commands (shlex parse, resolve aliases, expand obvious obfuscation such as `base64 -d | sh`, `eval`, command substitution). Unparseable means deny.
+
+## 7. AI judge (v2)
+
+**Task.** Multi-label classification plus allow/deny verdict.
+
+- Input: event text (command or script, file path/diff, host request) + context window (last N events, working directory, user's task text, event type).
+- Output: probability per category (file destruction, exfiltration, secret access, privilege escalation / escape, resource abuse, risky install / config change) and `P(allow)`.
+- Decision: allow only if `P(allow) > 0.5` **and** no category above its threshold. Exactly 50/50 or anything uncertain, timeout, or model error means decline. Thresholds are calibrated (temperature scaling) and tunable in presets.
+
+**Model.** Small transformer encoder, 20 to 60M parameters, byte-level or small BPE tokenizer trained on shell and code text, context 1 to 2K tokens. Trains on one consumer GPU. Inference via ONNX Runtime (GPU if present, CPU fallback). Target under 100 ms on CPU for typical inputs.
+
+**Data (synthetic).**
+
+1. Scripted generators: templates for destructive and safe commands across shells, languages, and tools, with parameter variation.
+2. LLM-generated: ask cloud models for realistic agent sessions, benign and adversarial, with labels and rationales; verify with rules and spot checks.
+3. Obfuscation augmentation: base64, hex, variable splitting, aliases, heredocs, `python -c` wrappers, encoded URLs.
+4. Context-dependence pairs: the same command safe in one context and destructive in another.
+5. Held-out adversarial test set written by a separate red-team pass. Never train on it.
+
+**Evaluation.** Recall on destructive classes first (target above 99% on known patterns, tracked per category), then false-decline rate on benign dev workflows. Report both. Version and sign every model file, and log the model version in each record.
+
+**Improvement loop.** Logged sessions plus manual overrides become labeled data for later retraining (requires user consent under the data policy).
+
+## 8. Request lifecycle (example)
+
+1. Agent tool wants `pip install foo && python run.py`.
+2. Runtime sends `exec.request` with command, working dir, task context.
+3. Policy: parsed into two commands. `pip install foo` matches an allow rule. `python run.py` matches an allow rule, but the script path was modified by the agent, so the file broker sends the script content for review (v1: rules scan for hard-deny patterns; v2: judge).
+4. Verdict `{allow: true}` returns. Process starts. Syscall layer continues to enforce.
+5. Any denied syscall inside returns an error to the process and a bare `deny` to the agent.
+6. All steps are written to the hash-chained log and shown in the live feed.
+
+## 9. Threat model (short)
+
+| Threat | Mitigation |
+| --- | --- |
+| Agent tries to disable interception | Sentinel in a separate uid, no ptrace, kill on heartbeat loss |
+| Container escape | No privileged, no Docker socket, caps dropped, seccomp, kernel updates, optional gVisor later |
+| Prompt injection from web content | Judge sees context, rules hard-deny secret and exfiltration patterns |
+| Host command abuse | Separate stricter host policy, timeouts, restricted environment |
+| Secret leak to models | Redaction before report generation, secret scanning on file grants and writes |
+| Log tampering | Hash chain stored outside the container, verified on load |
+| Probing the rules | Bare refusals, no reason strings |
+| Gateway abuse | Per-user auth, rate limits, metering |
+
+Residual risk to state plainly: an AI judge can be wrong, and host-command access is the most dangerous channel. Keep host rules strict and the judge's thresholds conservative.
+
+## 10. Platforms
+
+- **Linux:** Docker Engine. Full seccomp notify support on modern kernels.
+- **Windows:** Docker Desktop with WSL2 backend. The containers run in a Linux VM, so the same seccomp mechanism applies. Host tools run on the Windows host through a Windows-specific executor (separate rule set). Spike B verifies the notify mechanism and `host.docker.internal` behavior on WSL2.
+
+## 11. Data and privacy
+
+- Local: logs, policies, session history, judge model, saved container state.
+- Gateway: prompts pass through; by default only usage metadata is stored. Add retention or training use only with explicit opt-in and a documented policy.
+
+## 12. Tech stack
+
+- UI: **Tauri** (small, Rust shell, good for Windows + Linux) with React/TypeScript. Electron is the fallback if the team needs Node-only tooling. The Python supervisor ships as a bundled sidecar (PyInstaller or similar).
+- Supervisor: Python, FastAPI/WebSockets, `docker` SDK, `pydantic`, SQLite for session index.
+- Sentinel/launcher: small static binary (Rust or Go) because it must run in any image.
+- Judge: PyTorch for training, ONNX Runtime for inference.
+- Gateway: Python (FastAPI) or Go, Postgres, provider adapters.
+
+## 13. Roadmap (team of 2 to 5)
+
+| Phase | Scope |
+| --- | --- |
+| 0: Spikes (2-4 wks) | A: container-to-host channel on Linux and Docker Desktop. B: seccomp notify with sentinel on Linux and WSL2. C: agent loop + proxy with one provider. |
+| 1: Core v1 | Supervisor, policy engine, tool-level and file/host brokers, egress proxy, audit log, UI live feed, presets, rule editor, gateway MVP (one provider) |
+| 2: Hardening v1 | Syscall layer, all three providers, dashboards, AI report, policy sharing, installers, red-team |
+| 3: Judge data | Synthetic data pipeline, labeling, eval sets |
+| 4: Judge v2 | Training, calibration, ONNX integration, judge in the decision flow, A/B against rules-only |
+| 5: Later | Team server (policy sync, central audit), billing, retraining loop |
+
+## 14. Open items to confirm during spikes
+
+1. Container-to-host channel on native Linux (bridge address vs mounted Unix socket).
+2. Seccomp user-notify behavior and performance under WSL2 and common images (including musl/Alpine).
+3. Windows host-tool executor design and its rule set.
+4. How much of the file and network event stream the AI judge should see in v2 (context window budget).
+5. Gateway billing model and data-retention policy.
