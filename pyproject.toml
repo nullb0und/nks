@@ -1,0 +1,57 @@
+[project]
+name = "saw"
+version = "0.1.0"
+description = "Sandboxed Agent Workbench — Python workspace root (shared dev tooling)"
+requires-python = ">=3.12"
+# Depending on the members makes `uv sync` install them (editable) into the
+# workspace venv, so tests and mypy can import supervisor/gateway/e2e.
+dependencies = [
+    "supervisor",
+    "gateway",
+    "saw-e2e",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff==0.16.10",
+    "mypy>=1.14",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+supervisor = { workspace = true, editable = true }
+gateway = { workspace = true, editable = true }
+saw-e2e = { workspace = true, editable = true }
+
+[tool.uv.workspace]
+members = ["supervisor", "gateway", "tests/e2e"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["spikes"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+files = [
+    "supervisor/src",
+    "supervisor/tests",
+    "gateway/src",
+    "gateway/tests",
+    "tests/e2e",
+    "infra/scripts",
+]
+mypy_path = ["supervisor/src", "gateway/src", "tests/e2e/src"]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e"]
+addopts = "-m 'not docker' --strict-markers"
+markers = [
+    "docker: requires a reachable Docker daemon; run explicitly with `pytest -m docker` (Linux-only for now)",
+]

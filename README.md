@@ -19,6 +19,45 @@ A desktop app (Windows + Linux) in which an AI agent works inside a hardened Doc
 | Persistence | Container state saved by default, fresh optional |
 | Delivery | v1 rules only, v2 AI judge |
 
+## 1a. Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `ui/` | Tauri app frontend (React + TypeScript, Vite, pnpm) |
+| `supervisor/` | Python host-side supervisor service |
+| `runtime/` | Rust cargo workspace: agent runtime, sentinel, launcher |
+| `gateway/` | Python model gateway service |
+| `schemas/` | JSON Schemas — the shared wire/policy contract |
+| `spikes/` | Throwaway spike code — excluded from CI and release builds |
+| `tests/e2e/` | End-to-end tests (Docker-dependent, Linux-only for now) |
+| `infra/` | Dev scripts, Dockerfiles, CI helpers |
+| `docs/` | ADRs, design notes, runbooks |
+
+## 1b. Development
+
+Prerequisites: `just`, `uv`, Rust toolchain (rustup), Node ≥ 20, `pnpm`, and
+Docker for e2e tests only. Full setup: `docs/runbooks/dev-environment.md`.
+
+| Command | What it does |
+| --- | --- |
+| `just lint` | ruff + mypy (Python), `cargo fmt --check` + `clippy -D warnings` (Rust), eslint + prettier (UI), JSON Schema check |
+| `just test` | pytest (Python), `cargo test` (Rust), vitest (UI); Docker-dependent e2e tests are excluded by default |
+| `just build` | `cargo build` (Rust runtime), `tsc --noEmit && vite build` (UI) |
+| `just fmt` | auto-format Python (ruff), Rust (cargo fmt), UI (prettier) |
+| `just e2e` | Docker-dependent e2e tests (`pytest -m docker`); Linux only for now |
+
+Per-area recipes exist (`just py-lint`, `just rust-test`, `just ui-build`, …) —
+see `just --list`.
+
+CI (`.github/workflows/ci.yml`) runs `lint`, `test` and `build` jobs on both
+`ubuntu-latest` and `windows-latest` for every PR, plus a Linux-only `e2e` job
+for Docker-dependent tests. Caches: cargo (rust-cache), pnpm (setup-node), uv
+(setup-uv).
+
+Contributions: conventional commits required (`CONTRIBUTING.md`); PRs need one
+review, green CI on both runners, no force-pushes (`docs/runbooks/repo-admin.md`
+has the exact branch-protection settings).
+
 ## 2. System overview
 
 ```
