@@ -1,0 +1,2 @@
+# Keep formatting identical across Linux and Windows checkouts.
+newline_style = "Unix"

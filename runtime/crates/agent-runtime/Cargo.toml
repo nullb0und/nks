@@ -1,0 +1,4 @@
+[package]
+name = "agent-runtime"
+version.workspace = true
+edition.workspace = true
