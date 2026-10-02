@@ -11,7 +11,7 @@ One-time setup for working on the Sandboxed Agent Workbench monorepo.
 | Rust via [rustup](https://rustup.rs) | stable | runtime crates (`cargo --version`) |
 | [Node.js](https://nodejs.org) | ≥ 20 | UI (`node --version`) |
 | [pnpm](https://pnpm.io) | 12.x | UI packages (`corepack enable pnpm` or `npm i -g pnpm`) |
-| Docker | any recent | only for `just e2e` (Linux-only tests) |
+| Docker | any recent | for `just test-docker` and `just e2e`; setup: [docs/dev-setup.md](../dev-setup.md) (Linux-only tests for now) |
 | pre-commit | latest | hooks (`pip install pre-commit`) |
 
 Windows: develop inside Git Bash (recipes run `sh`); Docker Desktop with WSL2 backend.
@@ -50,6 +50,7 @@ just build  # cargo build, tsc + vite build
 | `just test` | unit tests for all areas |
 | `just build` | Rust runtime + UI frontend |
 | `just e2e` | Docker-dependent e2e tests (`pytest -m docker`) |
+| `just test-docker` | Docker harness smoke tests (builds the test images first) |
 | `just py-test` / `just rust-test` / `just ui-test` | one area only |
 
 ## Troubleshooting

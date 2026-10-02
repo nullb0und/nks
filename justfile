@@ -74,6 +74,16 @@ ui-build:
 schema-check:
     uv run python infra/scripts/validate_schemas.py
 
+# --------------------------------------------------------------- Docker ---
+
+# Build the Docker test images (sa-test-ubuntu, sa-test-alpine)
+images-build:
+    bash infra/dev/build-images.sh
+
+# Run the Docker harness smoke tests (starts and removes containers)
+test-docker: images-build
+    uv run pytest tests/harness -m docker
+
 # ------------------------------------------------------ Aggregate targets ---
 
 # Lint everything (Python, Rust, UI, schemas)
@@ -88,6 +98,6 @@ test: py-test rust-test ui-test
 # Build everything (Rust runtime + UI frontend)
 build: rust-build ui-build
 
-# Run the Docker-dependent e2e tests (Linux only for now; requires Docker)
-e2e:
-    uv run pytest tests/e2e -m docker
+# Run all Docker-dependent tests (harness + e2e; requires Docker, Linux or WSL2)
+e2e: images-build
+    uv run pytest tests/harness tests/e2e -m docker
