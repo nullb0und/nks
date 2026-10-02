@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/verdict.schema.json",
+  "title": "Verdict",
+  "description": "The only answer the agent ever sees (README §4). No reason, no rule name — probing the rules must reveal nothing.",
+  "type": "object",
+  "required": ["id", "allow"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Id of the request this verdict answers."
+    },
+    "allow": {
+      "type": "boolean"
+    }
+  }
+}

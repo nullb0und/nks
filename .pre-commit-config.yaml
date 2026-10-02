@@ -1,0 +1,49 @@
+# Pre-commit hooks: secret scanning, conventional commits, ruff, cargo fmt, prettier.
+#
+# Setup (one-time):
+#   pip install pre-commit
+#   pre-commit install                     # pre-commit hook
+#   pre-commit install --hook-type commit-msg
+# Run manually on all files: pre-commit run --all-files
+# Bump pinned versions with: pre-commit autoupdate
+
+repos:
+  # Secret scanning
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # Conventional commit messages (runs at commit-msg)
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.4.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert]
+
+  # Python lint + format (same ruff version as the root pyproject dev dependency)
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.10
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      # Rust formatting (requires the Rust toolchain on PATH)
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      # UI formatting (requires pnpm; run `pnpm install` in ui/ once)
+      - id: prettier
+        name: prettier (ui)
+        entry: pnpm --dir ui exec prettier --write --ignore-unknown
+        language: system
+        files: ^ui/
+        exclude: (^|/)(pnpm-lock\.yaml|dist/|node_modules/)

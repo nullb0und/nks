@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/policy.schema.json",
+  "title": "Policy file",
+  "description": "Signed, versioned policy file read by the policy engine and the GUI rule editor (README §6). Evaluation order: hard_deny, allow, then default (v1: deny; v2: judge).",
+  "type": "object",
+  "required": ["version", "preset", "default"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "preset": {
+      "enum": ["strict", "balanced", "permissive"]
+    },
+    "hard_deny": {
+      "$ref": "#/$defs/ruleList"
+    },
+    "allow": {
+      "$ref": "#/$defs/ruleList"
+    },
+    "host_tools": {
+      "type": "object",
+      "description": "Stricter rule set for host-side commands (README §3.4).",
+      "required": ["default"],
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "enum": ["allow", "deny"]
+        },
+        "allow": {
+          "$ref": "#/$defs/ruleList"
+        }
+      }
+    },
+    "default": {
+      "enum": ["deny", "judge"],
+      "description": "v1 ships with 'deny'; 'judge' routes unmatched events to the AI judge in v2."
+    }
+  },
+  "$defs": {
+    "match": {
+      "type": "object",
+      "description": "At least one matcher; all provided matchers must hold.",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "exec": {
+          "type": "string"
+        },
+        "exec_glob": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "path_glob": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "syscall": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "net_host": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": ["match"],
+      "additionalProperties": false,
+      "properties": {
+        "match": {
+          "$ref": "#/$defs/match"
+        }
+      }
+    },
+    "ruleList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    }
+  }
+}

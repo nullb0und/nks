@@ -1,0 +1,16 @@
+# Code ownership — GitHub auto-requests reviews from owners for matching paths.
+#
+# TODO(dev-a): replace the placeholder handle below with the real team
+# (e.g. `@<org>/saw-core`) once the GitHub organization and teams exist.
+# Later rules take precedence over earlier ones.
+
+# Default: everything needs a review from the core team.
+* @dev-a
+
+# Per-area ownership (fill in as teams form):
+# /ui/          @<org>/saw-ui
+# /supervisor/  @<org>/saw-supervisor
+# /runtime/     @<org>/saw-runtime
+# /gateway/     @<org>/saw-gateway
+# /schemas/     @<org>/saw-core
+# /.github/     @<org>/saw-core
