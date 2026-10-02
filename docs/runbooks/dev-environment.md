@@ -59,5 +59,6 @@ just build  # cargo build, tsc + vite build
   not on PATH in that shell.
 - **`pnpm install --frozen-lockfile` mismatch** — your pnpm major differs from the
   one that generated `ui/pnpm-lock.yaml`; use pnpm 12.x.
-- **Windows line-ending churn** — the repo uses LF (`.editorconfig`,
-  `runtime/rustfmt.toml`); let git's `core.autocrlf` handle checkout, do not commit CRLF.
+- **Windows line-ending churn** — none expected: `.gitattributes` forces LF in the
+  repo and on checkout (overriding `core.autocrlf`), `.editorconfig` and
+  `runtime/rustfmt.toml` pin the same convention for editors and rustfmt.
