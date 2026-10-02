@@ -1,0 +1,19 @@
+# Normalize line endings: text files are stored as LF and checked out as LF
+# on every platform. This overrides Windows runners' core.autocrlf=true, so
+# prettier (`endOfLine: lf`), cargo fmt (`newline_style = "Unix"`) and ruff
+# produce identical results on ubuntu-latest and windows-latest.
+
+* text=auto eol=lf
+
+# Windows-only scripts that genuinely need CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binaries — never convert
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.gif -text
+*.ico -text
+*.woff -text
+*.woff2 -text
