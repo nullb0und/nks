@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/event.schema.json",
+  "title": "Audit log record",
+  "description": "One append-only JSON Lines record on the host, outside the container. hash = SHA256(prev_hash || canonical_json) (README §3.7).",
+  "type": "object",
+  "required": [
+    "id",
+    "ts",
+    "session",
+    "event_type",
+    "final_verdict",
+    "source",
+    "prev_hash",
+    "hash"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "session": {
+      "type": "string"
+    },
+    "event_type": {
+      "type": "string",
+      "description": "e.g. exec.request, file.submit, net.connect, host.request."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Redacted event payload as shown in the live feed."
+    },
+    "rule_hits": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "judge": {
+      "type": ["object", "null"],
+      "description": "v2 AI judge output; null while decisions are rules-only.",
+      "properties": {
+        "scores": {
+          "type": "object"
+        },
+        "verdict": {
+          "type": "string"
+        }
+      }
+    },
+    "final_verdict": {
+      "enum": ["allow", "deny"]
+    },
+    "source": {
+      "enum": ["rule", "judge", "override"],
+      "description": "override = manual decision from the UI; always logged as such."
+    },
+    "latency_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "prev_hash": {
+      "type": "string"
+    },
+    "hash": {
+      "type": "string"
+    }
+  }
+}

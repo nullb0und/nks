@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/message.schema.json",
+  "title": "Localhost channel message",
+  "description": "Envelope for every message on the supervisor <-> container WebSocket channel (README §4). The 256-bit session token accompanies every message at the transport layer; it is not part of the parsed payload.",
+  "type": "object",
+  "required": ["id", "ts", "session", "type", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Unique message id; verdicts reference the id of the request they answer."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "session": {
+      "type": "string",
+      "description": "Session identifier assigned by the supervisor."
+    },
+    "type": {
+      "enum": [
+        "model.request",
+        "file.request",
+        "file.submit",
+        "host.request",
+        "net.connect",
+        "exec.request",
+        "verdict",
+        "event",
+        "heartbeat"
+      ]
+    },
+    "payload": {
+      "type": "object",
+      "description": "Type-specific payload; refined by per-type schemas in later stories."
+    }
+  }
+}
