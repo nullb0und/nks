@@ -30,13 +30,15 @@ A desktop app (Windows + Linux) in which an AI agent works inside a hardened Doc
 | `schemas/` | JSON Schemas — the shared wire/policy contract |
 | `spikes/` | Throwaway spike code — excluded from CI and release builds |
 | `tests/e2e/` | End-to-end tests (Docker-dependent, Linux-only for now) |
+| `tests/harness/` | Docker test harness: hardened-container fixture + smoke tests |
 | `infra/` | Dev scripts, Dockerfiles, CI helpers |
 | `docs/` | ADRs, design notes, runbooks |
 
 ## 1b. Development
 
 Prerequisites: `just`, `uv`, Rust toolchain (rustup), Node ≥ 20, `pnpm`, and
-Docker for e2e tests only. Full setup: `docs/runbooks/dev-environment.md`.
+Docker for the test harness and e2e only. Full setup:
+`docs/runbooks/dev-environment.md`; Docker/WSL2 setup: `docs/dev-setup.md`.
 
 | Command | What it does |
 | --- | --- |
@@ -44,7 +46,8 @@ Docker for e2e tests only. Full setup: `docs/runbooks/dev-environment.md`.
 | `just test` | pytest (Python), `cargo test` (Rust), vitest (UI); Docker-dependent e2e tests are excluded by default |
 | `just build` | `cargo build` (Rust runtime), `tsc --noEmit && vite build` (UI) |
 | `just fmt` | auto-format Python (ruff), Rust (cargo fmt), UI (prettier) |
-| `just e2e` | Docker-dependent e2e tests (`pytest -m docker`); Linux only for now |
+| `just e2e` | all Docker-dependent tests (`pytest -m docker`); Linux or WSL2 only |
+| `just test-docker` | Docker harness smoke tests: start hardened containers, assert flags, remove them |
 
 Per-area recipes exist (`just py-lint`, `just rust-test`, `just ui-build`, …) —
 see `just --list`.
