@@ -16,6 +16,7 @@ dev = [
     "pytest>=8.3",
     "ruff==0.16.10",
     "mypy>=1.14",
+    "docker>=7.1",
 ]
 
 [tool.uv]
@@ -44,13 +45,23 @@ files = [
     "gateway/src",
     "gateway/tests",
     "tests/e2e",
+    # Listed as files, not the directory: both test roots have a conftest.py
+    # and mypy would see two modules named "conftest". The one-line re-export
+    # conftest needs no type-checking; ruff still covers it.
+    "tests/harness/docker_fixture.py",
+    "tests/harness/test_docker_smoke.py",
     "infra/scripts",
 ]
-mypy_path = ["supervisor/src", "gateway/src", "tests/e2e/src"]
+mypy_path = ["supervisor/src", "gateway/src", "tests/e2e/src", "tests/harness"]
 strict = true
 
+# The docker SDK does not ship py.typed; its API is treated as Any.
+[[tool.mypy.overrides]]
+module = "docker.*"
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
-testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e"]
+testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness"]
 addopts = "-m 'not docker' --strict-markers"
 markers = [
     "docker: requires a reachable Docker daemon; run explicitly with `pytest -m docker` (Linux-only for now)",

@@ -205,5 +205,8 @@ jobs:
       - name: Sync Python environment
         run: uv sync --locked
 
-      - name: Docker-dependent e2e tests
-        run: uv run pytest tests/e2e -m docker
+      - name: Build test images
+        run: bash infra/dev/build-images.sh
+
+      - name: Docker-dependent tests (harness + e2e)
+        run: uv run pytest tests/harness tests/e2e -m docker

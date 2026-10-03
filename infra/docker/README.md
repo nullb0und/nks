@@ -8,4 +8,5 @@ Dockerfiles land here with Spike A/B and the container stories (README §3.6):
 - **Hardened runtime image** — non-root agent user, `no_new_privs`, caps
   dropped, read-only root where possible, resource limits, no Docker socket.
 
-Until then this directory is a placeholder.
+Until then this directory is a placeholder. The smaller *test* images used by
+the Docker harness today live in [`../images/`](../images/).
