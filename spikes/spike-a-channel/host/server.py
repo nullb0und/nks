@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import socket
 
 import websockets
 
@@ -42,11 +43,27 @@ async def handler(ws):
 
 async def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--listen", required=True, help="host:port, e.g. 172.17.0.1:8971")
+    parser.add_argument("--listen", help="TCP mode: host:port, e.g. 172.17.0.1:8971")
+    parser.add_argument("--unix", help="unix mode: socket path, e.g. /tmp/spike-a.sock")
+    parser.add_argument("--chmod", help="unix mode only: octal mode for the socket, e.g. 666")
     args = parser.parse_args()
-    host, port = args.listen.rsplit(":", 1)
-    async with websockets.serve(handler, host, int(port)):
-        print(f"LISTENING {host}:{port}", flush=True)
+    if bool(args.listen) == bool(args.unix):
+        parser.error("pass exactly one of --listen or --unix")
+    if args.unix:
+        if os.path.exists(args.unix):
+            os.unlink(args.unix)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(args.unix)
+        if args.chmod:
+            os.chmod(args.unix, int(args.chmod, 8))
+        serve_kwargs = {"sock": sock}
+        label = f"unix:{args.unix}"
+    else:
+        host, port = args.listen.rsplit(":", 1)
+        serve_kwargs = {"host": host, "port": int(port)}
+        label = f"{host}:{port}"
+    async with websockets.serve(handler, **serve_kwargs):
+        print(f"LISTENING {label}", flush=True)
         await asyncio.Future()  # serve forever
 
 

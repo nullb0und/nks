@@ -66,7 +66,37 @@ shipped in the throwaway image `spike-a-guest`). Run `bash run1-hostgw.sh`.
      or rootless setups move it) — but since it is discovered from *inside*
      the container at runtime, that drawback mostly disappears.
 
-6. **Tooling notes.** Host python has no venv/ensurepip on this machine
+6. **Experiment 3 PASSED on Linux** (unix socket bind-mounted into the
+   container; socket file at `/tmp/spike-a.sock`, mounted at
+   `/run/spike-a.sock` inside):
+   - **Sub-test A (:ro mount, root client): connect WORKS.** Mounting the
+     socket read-only does not prevent connecting — the kernel checks write
+     permission against the file's mode bits, not against the mount's
+     read-only flag. So `:ro` still gives "container cannot replace the
+     socket file" without breaking the channel. (Same reason the
+     `-v /var/run/docker.sock:...:ro` pattern works elsewhere.)
+   - **Sub-test B (non-root client, `--user 10001:10001`):**
+     - default socket perms after `bind()` are `srwxr-xr-x` (umask 022) →
+       client got `PermissionError` — connect requires **write** permission
+       on the socket file;
+     - `chmod 0666` (`srw-rw-rw-`) was sufficient → all three message tests
+       passed (echo → allow:true, RTT 27.5 ms; `rm -rf` → allow:false,
+       RTT 34.6 ms; wrong token → closed with code 4001).
+     - So the required permission is: **write for the container's uid**
+       (0666 works; a tighter 0660 + group-matching could be an option for
+       the product — not tested here).
+   - The server log shows `CONN from ` with an empty address — unix sockets
+     have no peer address; the audit log will need to use something else
+     (session id) to identify the peer.
+   - RTT (27–39 ms) is in the same range as TCP — the opening WebSocket
+     handshake dominates, not the transport.
+   - Caveats to carry forward: (1) on **Docker Desktop** the socket is on a
+     host filesystem shared through a VM layer — behavior must be verified
+     there (this is the known weak point of the unix approach); (2) the
+     socket file must be re-mounted if the server recreates it (new inode) —
+     the supervisor should bind once per session, before container start.
+
+7. **Tooling notes.** Host python has no venv/ensurepip on this machine
    (CachyOS) — dependencies live in `./.deps` via `pip install --target`,
    used as `PYTHONPATH=.deps`.
 
@@ -77,7 +107,7 @@ shipped in the throwaway image `spike-a-guest`). Run `bash run1-hostgw.sh`.
 | Experiment 1 sub-test A (loopback bind unreachable) | **done — PASS** |
 | Experiment 1 sub-test B (bridge bind, token, verdicts) | **done — PASS (3/3)** |
 | Experiment 2 (bridge IP direct, gateway from ip route) | **done — PASS (6/6)** |
-| Experiment 3 (unix socket, ro-mount, non-root) | not started |
+| Experiment 3 (unix socket, ro-mount, non-root) | **done — PASS (5/5)** |
 | Hardened-flags re-run | not started |
 | Docker Desktop pass | waiting for team access |
 
