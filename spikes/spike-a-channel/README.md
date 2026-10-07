@@ -47,7 +47,26 @@ shipped in the throwaway image `spike-a-guest`). Run `bash run1-hostgw.sh`.
      TCP+WebSocket handshake, not just one message hop; fine for comparing
      approaches, not an absolute latency figure.
 
-5. **Tooling notes.** Host python has no venv/ensurepip on this machine
+5. **Experiment 2 PASSED on Linux** (bridge IP directly, no magic name):
+   - the gateway IP was discovered **inside** the container with `ip route`
+     (`default via 172.17.0.1`) and matched the host's docker0 view — the
+     container knows the way to the host without any flags at all;
+   - confirmed `host.docker.internal` does NOT resolve without
+     `--add-host` (experiment 1's flag is genuinely required);
+   - server bound to `172.17.0.1:8971` only (verified via `ss`: the listen
+     address is the bridge IP, never `0.0.0.0`);
+   - same three round-trip tests passed: echo → allow:true (RTT 39.1 ms),
+     `rm -rf` → allow:false (RTT 28.2 ms), wrong token → closed (4001);
+   - guest image now includes `iproute2` because `python:3.12-slim` has no
+     `ip` command (worth remembering for the hardened runtime image).
+   - Comparison so far: experiment 2 is strictly simpler than experiment 1
+     (no `--add-host`, no name dependency, identical code path — the "name"
+     is literally a hosts-file entry pointing at the bridge IP). The bridge
+     IP is a Docker default, not a guarantee (custom `--bip`/`default-address-pools`
+     or rootless setups move it) — but since it is discovered from *inside*
+     the container at runtime, that drawback mostly disappears.
+
+6. **Tooling notes.** Host python has no venv/ensurepip on this machine
    (CachyOS) — dependencies live in `./.deps` via `pip install --target`,
    used as `PYTHONPATH=.deps`.
 
@@ -57,7 +76,7 @@ shipped in the throwaway image `spike-a-guest`). Run `bash run1-hostgw.sh`.
 | --- | --- |
 | Experiment 1 sub-test A (loopback bind unreachable) | **done — PASS** |
 | Experiment 1 sub-test B (bridge bind, token, verdicts) | **done — PASS (3/3)** |
-| Experiment 2 (bridge IP direct) | not started |
+| Experiment 2 (bridge IP direct, gateway from ip route) | **done — PASS (6/6)** |
 | Experiment 3 (unix socket, ro-mount, non-root) | not started |
 | Hardened-flags re-run | not started |
 | Docker Desktop pass | waiting for team access |
