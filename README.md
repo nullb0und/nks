@@ -156,6 +156,11 @@ The agent's shell tool sends the command and the script contents to the supervis
 - The agent cannot kill or inspect the sentinel (different uid, no ptrace).
 - Known pitfalls: TOCTOU on pointer arguments (mitigate by copying args and using `SECCOMP_IOCTL_NOTIF_ADDFD` where needed, and by deny-by-default for exotic syscalls), and Docker's CLI does not expose notify listeners, so the launcher installs the filter itself inside the container.
 
+Spike B is complete: [measured findings](docs/design/spike-b-seccomp.md) cover
+Linux Docker Engine and Docker Desktop/WSL2, sentinel capability requirements,
+failure behavior, latency, and the remaining TOCTOU limits of pointer-based
+`CONTINUE` decisions.
+
 ### 5.3 Network
 
 All egress goes through a supervisor-controlled proxy (container network set to route only to it). Each connection is logged with destination, SNI/host, bytes, and judged. TLS content is not inspected by default.
