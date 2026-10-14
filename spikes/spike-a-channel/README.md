@@ -1,114 +1,123 @@
-# Spike A — container-to-host channel (in progress)
+# Spike A — container-to-host channel (COMPLETE on Linux)
 
 Compare three ways for the agent container to reach the supervisor on the host:
 `host.docker.internal`, the docker0 bridge IP, and a bind-mounted Unix socket.
-Goal per acceptance criteria: a working loopback channel with a token on Linux
-(and later Docker Desktop, via the team), plus this written result.
+Acceptance: a working loopback channel with a token on Linux and Docker
+Desktop, plus this written result.
 
-Test rig: `host/server.py` (token-checked WebSocket server, fake rule
-"allow unless cmd starts with rm") + `guest/client.py` (one-shot client,
-shipped in the throwaway image `spike-a-guest`). Run `bash run1-hostgw.sh`.
+**Linux: DONE — all experiments passed, including under the project's
+hardened container flags. Docker Desktop / WSL2: NOT TESTED — no access to
+a Docker Desktop machine during this spike; the team will run the same
+scripts later. Every Desktop/WSL2 claim below is marked accordingly.**
 
-## Findings so far (experiment 1: host.docker.internal, Linux)
+Test rig (throwaway, per repo spike rules): `host/server.py` (token-checked
+WebSocket server; fake rule "allow unless cmd starts with rm") +
+`guest/client.py` in image `spike-a-guest` (python:3.12-slim + websockets +
+iproute2). Message: `{"token", "id", "type": "exec.request", "cmd"}` →
+reply `{"id", "allow"}`. Token: `secrets.token_urlsafe(32)`, passed to the
+container as `SESSION_TOKEN`. Reproduce with `run1-hostgw.sh`,
+`run2-bridge.sh`, `run3-unix.sh`, `run4-hardened.sh` (host deps in `./.deps`,
+see tooling notes).
 
-1. **The name works on Linux, but only with an extra flag.**
-   `docker run --add-host=host.docker.internal:host-gateway ...` makes the
-   name resolve inside the container. Verified with getent inside the
-   container: `host.docker.internal -> 172.17.0.1` (the docker0 bridge IP).
-   Without the flag the name does not resolve at all on plain Docker Engine.
+## Final comparison (Linux = measured; Desktop = NOT TESTED)
 
-2. **ufw drops container → host TCP until a rule allows it.**
-   With the server listening on 172.17.0.1:8971 and no rule:
-   - container → 172.17.0.1:8971 (open port): **timeout**
-   - container → 172.17.0.1:8972 (closed port): **timeout** (a closed port
-     without a firewall would refuse instantly, not hang — so packets are
-     silently dropped, and `firewalld` is inactive while `ufw` is active)
-   - container → 1.1.1.1:443 (internet): **works** (container networking itself is fine)
-   - host → 172.17.0.1:8971: **works** (the server itself is fine)
+| | `host.docker.internal` | bridge IP direct | unix socket |
+| --- | --- | --- | --- |
+| Works on Linux (this rig) | **YES** (3/3) | **YES** (6/6) | **YES** (5/5, + hardened 4/4) |
+| Works on Docker Desktop / WSL2 | **NOT TESTED** — name is documented as built-in there, expected to work without flags | **NOT TESTED** — concept differs (no docker0 on the host; VM-internal bridge) | **NOT TESTED** — known risk: host FS is shared through the VM layer and unix sockets often do not survive it |
+| Extra `docker run` flags | `--add-host=host.docker.internal:host-gateway` | none — gateway discovered inside the container via `ip route` | `-v /tmp/x.sock:/run/x.sock:ro` (file mount) |
+| Server bind | bridge IP (never `0.0.0.0`; loopback-only never works) | bridge IP (verified via `ss`) | no network listener at all |
+| Exposure scope | bridge interface only (containers on docker0) | bridge interface only | none — nothing on any network interface |
+| Firewall dependency (ufw) | **yes** — without a rule, connections time out silently | **yes** — same | **none** — no TCP involved |
+| Permissions needed | token only | token only | token + socket file write bit for the container uid: default `srwxr-xr-x` blocks non-root (`PermissionError`); `0666` works. `0660`+group NOT TESTED |
+| Address stability | alias → bridge IP (Docker default, movable by `--bip`/rootless) | Docker default, movable — but discovered at runtime, so self-correcting | path chosen by us — stable; but a rebind creates a new inode, so the mount must happen after bind (per session) |
+| Latency (RTT incl. WS handshake) | 35–36 ms | 28–39 ms | 27–39 ms (65–92 ms under hardened flags) — no meaningful difference; handshake dominates |
 
-   After `sudo ufw allow in on docker0` everything below passed, and the
-   loopback sub-test failure changed from a *hang* to an instant
-   `ConnectionRefusedError` — further confirming ufw was the dropper.
-   Product consequence: the supervisor must handle this (connect timeout
-   with a clear message), because real users will hit the same wall.
+## Key findings
 
-3. **Loopback-only binding never works from a container** (sub-test A):
-   server bound to 127.0.0.1 only was unreachable from the container —
-   instant `ConnectionRefusedError` once the firewall allowed the path.
-   Reason: 127.0.0.1 inside the container is the container itself.
+1. **Loopback-only binding never works from a container** — `127.0.0.1`
+   inside the container is the container itself. The server must bind the
+   bridge address (TCP) or no address at all (unix).
+2. **ufw blocks container→host TCP by default, and the failure is a silent
+   hang, not a refusal.** Closed ports time out instead of refusing —
+   extremely misleading to debug. After `ufw allow in on docker0` (since
+   removed by the user), everything passed and the loopback negative test
+   flipped from hang to instant `ConnectionRefusedError`. Product must-dos:
+   connect timeout with a "check your firewall" message; docs must mention
+   the firewall requirement for the TCP path.
+3. **`host.docker.internal` on Linux is just an alias for the bridge IP.**
+   It resolves to `172.17.0.1` here, requires `--add-host=...:host-gateway`,
+   and does not exist without the flag. Same code path as experiment 2 with
+   one extra flag and one extra name dependency.
+4. **The container can find the host itself.** `ip route` inside the
+   container returns `default via 172.17.0.1` — no flags, no hardcoding;
+   this survives custom bridge addressing (rootless, `--bip`), unlike a
+   hardcoded IP.
+5. **Unix socket: read-only mount still allows connecting** (`:ro` blocks
+   replacing/deleting the socket file, not using it) — ideal for the
+   product: tamper-proof mount + working channel.
+6. **Unix socket: the permission knob is the file's write bit.** Default
+   perms block a non-root container user; `0666` was sufficient. The access
+   control surface is filesystem permissions instead of network reachability.
+7. **The whole thing works under the project's hardened flags** —
+   `--user 10001:10001 --cap-drop ALL --security-opt no-new-privileges
+   --read-only --tmpfs /tmp` + `:ro` socket mount: allow/deny/bad-token all
+   pass (verified via `docker inspect` + `id` that the flags really applied).
+8. **Unix sockets have no peer address** — the server saw `CONN from ` with
+   an empty remote address; the audit log cannot identify the container by
+   IP on that channel.
+9. **Tooling notes.** Host python has no venv/ensurepip on this machine
+   (CachyOS) — deps live in `./.deps` via `pip install --target`, used as
+   `PYTHONPATH=.deps`. `python:3.12-slim` has no `ip` command (guest image
+   installs `iproute2`) — relevant when the runtime image is built.
 
-4. **Experiment 1 PASSED on Linux** (server bound to 172.17.0.1, guest via
-   `--add-host=host.docker.internal:host-gateway`, token in env):
-   - echo request → `{"id": "1", "allow": true}`, RTT 36.2 ms
-   - `rm -rf ...` → `{"id": "1", "allow": false}`, RTT 35.4 ms
-   - wrong token → server closed the socket (code 4001 "bad token"), no reply
-   - server saw the guest at 172.17.0.2; verdicts in its log match the client output
-   - RTT caveat: measured from before-connect to reply, so it includes the
-     TCP+WebSocket handshake, not just one message hop; fine for comparing
-     approaches, not an absolute latency figure.
+## Recommendation for the supervisor
 
-5. **Experiment 2 PASSED on Linux** (bridge IP directly, no magic name):
-   - the gateway IP was discovered **inside** the container with `ip route`
-     (`default via 172.17.0.1`) and matched the host's docker0 view — the
-     container knows the way to the host without any flags at all;
-   - confirmed `host.docker.internal` does NOT resolve without
-     `--add-host` (experiment 1's flag is genuinely required);
-   - server bound to `172.17.0.1:8971` only (verified via `ss`: the listen
-     address is the bridge IP, never `0.0.0.0`);
-   - same three round-trip tests passed: echo → allow:true (RTT 39.1 ms),
-     `rm -rf` → allow:false (RTT 28.2 ms), wrong token → closed (4001);
-   - guest image now includes `iproute2` because `python:3.12-slim` has no
-     `ip` command (worth remembering for the hardened runtime image).
-   - Comparison so far: experiment 2 is strictly simpler than experiment 1
-     (no `--add-host`, no name dependency, identical code path — the "name"
-     is literally a hosts-file entry pointing at the bridge IP). The bridge
-     IP is a Docker default, not a guarantee (custom `--bip`/`default-address-pools`
-     or rootless setups move it) — but since it is discovered from *inside*
-     the container at runtime, that drawback mostly disappears.
+**Primary channel on Linux: the bind-mounted Unix socket.** It has the
+smallest attack surface (no network listener at all, no firewall dependency,
+mount can be `:ro`), works non-root and under the full hardened flag set,
+and the token still gates every message. Practical requirements: bind the
+socket **before** starting the container (bind-mount captures the inode),
+set its mode to `0666` (or better, see open questions), keep it out of any
+world-readable directory.
 
-6. **Experiment 3 PASSED on Linux** (unix socket bind-mounted into the
-   container; socket file at `/tmp/spike-a.sock`, mounted at
-   `/run/spike-a.sock` inside):
-   - **Sub-test A (:ro mount, root client): connect WORKS.** Mounting the
-     socket read-only does not prevent connecting — the kernel checks write
-     permission against the file's mode bits, not against the mount's
-     read-only flag. So `:ro` still gives "container cannot replace the
-     socket file" without breaking the channel. (Same reason the
-     `-v /var/run/docker.sock:...:ro` pattern works elsewhere.)
-   - **Sub-test B (non-root client, `--user 10001:10001`):**
-     - default socket perms after `bind()` are `srwxr-xr-x` (umask 022) →
-       client got `PermissionError` — connect requires **write** permission
-       on the socket file;
-     - `chmod 0666` (`srw-rw-rw-`) was sufficient → all three message tests
-       passed (echo → allow:true, RTT 27.5 ms; `rm -rf` → allow:false,
-       RTT 34.6 ms; wrong token → closed with code 4001).
-     - So the required permission is: **write for the container's uid**
-       (0666 works; a tighter 0660 + group-matching could be an option for
-       the product — not tested here).
-   - The server log shows `CONN from ` with an empty address — unix sockets
-     have no peer address; the audit log will need to use something else
-     (session id) to identify the peer.
-   - RTT (27–39 ms) is in the same range as TCP — the opening WebSocket
-     handshake dominates, not the transport.
-   - Caveats to carry forward: (1) on **Docker Desktop** the socket is on a
-     host filesystem shared through a VM layer — behavior must be verified
-     there (this is the known weak point of the unix approach); (2) the
-     socket file must be re-mounted if the server recreates it (new inode) —
-     the supervisor should bind once per session, before container start.
+**Fallback / cross-platform path: TCP to the runtime-discovered gateway**
+(`ip route` inside the container; `host.docker.internal` where the name
+already exists). This is the likely route on Docker Desktop (NOT TESTED —
+team pass will confirm) and costs the ufw rule plus a bridge-bound listener.
+Bind the bridge address only, never `0.0.0.0`.
 
-7. **Tooling notes.** Host python has no venv/ensurepip on this machine
-   (CachyOS) — dependencies live in `./.deps` via `pip install --target`,
-   used as `PYTHONPATH=.deps`.
+Final channel decision should be revisited after the Docker Desktop pass,
+since the unix socket's viability there is the main unknown.
+
+## Open questions
+
+1. Socket mode `0666` vs `0660` + a dedicated group (tighter: only the
+   session container's group can connect) — not tested.
+2. Container identity without a peer IP (unix channel): bind identity to
+   the session token / per-session socket instead of network address —
+   design detail for the supervisor.
+3. Docker Desktop: does the unix socket survive the VM file share at all,
+   and does `host.docker.internal` work without flags? — team pass.
+4. ufw/firewall UX: detect the silent-timeout signature (connect timeout)
+   and produce a user-facing hint; maybe auto-suggest the narrow rule.
+5. Socket inode lifetime: server restart mid-session requires re-creating
+   and re-mounting the socket — acceptable (supervisor owns container
+   lifecycle) but worth an explicit story in the session manager.
+6. Heartbeat/keepalive behavior over the chosen channel — out of scope for
+   Spike A (README §4 mentions it; needs its own test when the real
+   supervisor exists).
 
 ## Status
 
 | Item | State |
 | --- | --- |
-| Experiment 1 sub-test A (loopback bind unreachable) | **done — PASS** |
-| Experiment 1 sub-test B (bridge bind, token, verdicts) | **done — PASS (3/3)** |
-| Experiment 2 (bridge IP direct, gateway from ip route) | **done — PASS (6/6)** |
-| Experiment 3 (unix socket, ro-mount, non-root) | **done — PASS (5/5)** |
-| Hardened-flags re-run | not started |
-| Docker Desktop pass | waiting for team access |
+| Experiment 1 — host.docker.internal (loopback negative, verdicts, token) | **done — PASS (4/4)** |
+| Experiment 2 — bridge IP direct, gateway via `ip route`, bind-scope check | **done — PASS (6/6)** |
+| Experiment 3 — unix socket (:ro works; non-root needs 0666) | **done — PASS (5/5)** |
+| Experiment 4 — unix socket under hardened flags | **done — PASS (4/4)** |
+| Step 5 — Docker Desktop pass | **NOT TESTED — waiting for team access** |
 
+Code here is throwaway per repo spike rules; findings should move to a
+docs/ ADR when the team accepts them (repo decision, not mine to make).
 Nothing outside `spikes/spike-a-channel/` was modified.
