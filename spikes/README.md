@@ -13,4 +13,7 @@ Rules:
 
 Current spikes:
 
-- (none yet — see README §13 for the planned Spike A/B/C)
+- [Spike A — container-to-host channel](spike-a-channel/README.md): Linux findings recorded.
+- [Spike B — seccomp notification](spike-b-seccomp/README.md): **complete, archived**;
+  24/24 scenarios passed on WSL2 and 24/24 on a Linux Docker Engine.
+  Conclusions: [design note](../docs/design/spike-b-seccomp.md).
