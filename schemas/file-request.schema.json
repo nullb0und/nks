@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/file-request.schema.json",
+  "title": "Request a host file",
+  "description": "Request a read-only host-file copy. The broker chooses a safe destination if omitted.",
+  "type": "object",
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "$ref": "common.schema.json#/$defs/path"
+    },
+    "destination": {
+      "$ref": "common.schema.json#/$defs/path"
+    }
+  }
+}

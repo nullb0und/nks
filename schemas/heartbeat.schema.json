@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/heartbeat.schema.json",
+  "title": "Channel heartbeat",
+  "description": "Each component sends a monotonically increasing sequence per session, starting at zero. Missing or stale heartbeats fail closed.",
+  "type": "object",
+  "required": [
+    "component",
+    "sequence",
+    "uptime_ms"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "component": {
+      "enum": [
+        "agent-runtime",
+        "sentinel"
+      ]
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "uptime_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
