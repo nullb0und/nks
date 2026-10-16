@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/file-submit.schema.json",
+  "title": "Submit a host file change",
+  "description": "Exactly one UTF-8 replacement content or unified diff patch. The broker reviews before writing to the host.",
+  "type": "object",
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "$ref": "common.schema.json#/$defs/path"
+    },
+    "content": {
+      "type": "string",
+      "description": "Complete replacement text, including an empty file."
+    },
+    "patch": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "content"
+      ],
+      "not": {
+        "required": [
+          "patch"
+        ]
+      }
+    },
+    {
+      "required": [
+        "patch"
+      ],
+      "not": {
+        "required": [
+          "content"
+        ]
+      }
+    }
+  ]
+}

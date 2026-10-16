@@ -27,7 +27,7 @@ A desktop app (Windows + Linux) in which an AI agent works inside a hardened Doc
 | `supervisor/` | Python host-side supervisor service |
 | `runtime/` | Rust cargo workspace: agent runtime, sentinel, launcher |
 | `gateway/` | Python model gateway service |
-| `schemas/` | JSON Schemas — the shared wire/policy contract |
+| `schemas/` | JSON Schemas — the [shared wire/policy contract v1](schemas/README.md) |
 | `spikes/` | Throwaway spike code — excluded from CI and release builds |
 | `tests/e2e/` | End-to-end tests (Docker-dependent, Linux-only for now) |
 | `tests/harness/` | Docker test harness: hardened-container fixture + smoke tests |
@@ -128,7 +128,7 @@ Evaluation order for every event:
 
 ### 3.7 Audit log and analysis
 
-- Append-only JSON Lines on the host, outside the container. Each record includes `prev_hash` and `hash = SHA256(prev_hash || canonical_json)`. The UI verifies the chain on open and flags tampering.
+- Append-only JSON Lines on the host, outside the container. Each record includes `prev_hash` and `hash = SHA256(prev_hash || canonical_json)`. The [v1 contract](schemas/README.md#audit-records) specifies digest encoding and canonicalization. The UI verifies the chain on open and flags tampering.
 - Record: `id, ts, session, event_type, payload, rule_hits, judge{scores,verdict}, final_verdict, source (rule|judge|override), latency_ms`.
 - Dashboards: counts, allowed vs denied, risk timeline, top denied categories, file/network/host-tool activity.
 - AI report: the supervisor sends a redacted structured summary (not raw secrets) to a cloud model through the gateway and renders what the agent did, goals reached, and risky behavior.
@@ -138,6 +138,7 @@ Evaluation order for every event:
 - WebSocket (JSON messages) on `127.0.0.1:<free port>`, one port per session, bound to loopback only, with a random 256-bit session token required on every message.
 - Container reaches the host via `host.docker.internal` (Docker Desktop) or the host-gateway address (Linux). Linux binding to the bridge address vs a mounted Unix socket is decided in Spike A.
 - Message types: `model.request`, `file.request`, `file.submit`, `host.request`, `net.connect`, `exec.request`, `verdict`, `event`, `heartbeat`.
+- All envelopes carry `schema_version: 1`; typed payloads and shared examples are defined in the [v1 contract](schemas/README.md). Audit `event` messages go only to the trusted UI.
 - Verdict returned to the agent: `{id, allow: bool}` only. No reason, no rule name.
 - Heartbeat loss or sentinel death means the supervisor kills the container (fail closed).
 

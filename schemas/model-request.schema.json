@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/model-request.schema.json",
+  "title": "Provider-neutral text model request",
+  "description": "Text content in v1; provider adapters translate this shared representation. Credentials are added outside the container.",
+  "type": "object",
+  "required": [
+    "provider",
+    "model",
+    "messages"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "provider": {
+      "enum": [
+        "openai",
+        "google",
+        "anthropic"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "messages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "tool_call_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "tool_calls": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "name",
+                "arguments"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "$ref": "common.schema.json#/$defs/id"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "arguments": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "role": {
+                  "const": "tool"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "tool_call_id"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "tool_call_id"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "tool_calls"
+              ]
+            },
+            "then": {
+              "properties": {
+                "role": {
+                  "const": "assistant"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "description": "Provider-specific generation options, including tool definitions. The gateway validates supported options; never credentials or routing/auth overrides."
+    },
+    "stream": {
+      "type": "boolean"
+    }
+  }
+}
