@@ -4,6 +4,11 @@
 - **Date:** 2026-10-02
 - **Deciders:** nullb0und, kristoferUA, SaloEdusBEER
 
+SA-6 follow-up: `ui/src-tauri/` now contains the desktop shell. The dedicated
+`.github/workflows/sidecar-spike.yml` validates the shell and frozen supervisor,
+builds Windows/Linux installers, and exercises both native webviews. The fast
+frontend checks remain in the original CI. See [the spike report](../spikes/spike-ui-sidecar.md).
+
 ## Context
 
 SA-1 requires a passing build on an empty skeleton, on both `ubuntu-latest` and
