@@ -1,0 +1,19 @@
+{
+  "measured_at": "2026-10-16T22:38:23.152423+00:00",
+  "platform": "Linux-6.18.54.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "checks": [
+    "native shell spawn + READY + authenticated WebSocket + automatic pong",
+    "real webview renderer crash expires sidecar heartbeat lease",
+    "repeated Start keeps same process",
+    "second app exits; no extra supervisor",
+    "explicit Stop reaps launcher and worker",
+    "paused renderer heartbeat reaps entire sidecar within 10s + shutdown grace",
+    "window close reaps app and complete sidecar tree",
+    "abrupt app crash leaves no sidecar after deadline"
+  ],
+  "ui_spawn_to_ready_ms": 476.0,
+  "app_tree_rss_bytes": 669298688,
+  "heartbeat_exit_seconds": 10.22,
+  "renderer_crash_exit_seconds": 10.02,
+  "abrupt_app_exit_seconds": 10.22
+}

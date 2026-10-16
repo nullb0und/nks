@@ -1,0 +1,105 @@
+name: SA-6 desktop sidecar
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "ui/**"
+      - "spikes/sidecar/**"
+      - ".github/workflows/sidecar-spike.yml"
+
+jobs:
+  desktop:
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.8.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb webkit2gtk-driver
+      - name: Build one-file supervisor
+        run: |
+          uv sync --project spikes/sidecar --python 3.12 --locked
+          uv run --project spikes/sidecar --locked python spikes/sidecar/build.py
+      - name: Frozen sidecar integration tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SIDECAR_EXECUTABLE = (Resolve-Path ui/src-tauri/binaries/supervisor-x86_64-pc-windows-msvc.exe).Path
+          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py --output artifacts/windows-sidecar.json
+      - name: Frozen sidecar integration tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          export SIDECAR_EXECUTABLE="$PWD/ui/src-tauri/binaries/supervisor-x86_64-unknown-linux-gnu"
+          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py
+          uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py --output artifacts/linux-sidecar.json
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: ui
+      - name: Frontend validation
+        working-directory: ui
+        run: |
+          pnpm lint
+          pnpm format:check
+          pnpm test
+      - name: Shell validation
+        working-directory: ui/src-tauri
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: pnpm --dir ui tauri build --bundles nsis -- --locked
+      - name: Build Linux installer
+        if: runner.os == 'Linux'
+        run: pnpm --dir ui tauri build --bundles deb -- --locked
+      - name: Install native test driver
+        run: cargo install tauri-driver --version 2.1.0 --locked
+      - name: Windows native WebView lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = Get-ChildItem 'C:/Program Files (x86)/Microsoft/EdgeWebView/Application' -Directory |
+            Where-Object { $_.Name -match '^\d+\.' } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile edgedriver.zip
+          Expand-Archive edgedriver.zip -DestinationPath edgedriver
+          uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike.exe --native-driver "$PWD/edgedriver/msedgedriver.exe" --output artifacts/windows-native.json
+      - name: Linux native WebView lifecycle
+        if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- xvfb-run -a uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike --output artifacts/linux-native.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sa6-${{ runner.os }}
+          path: |
+            artifacts/
+            ui/src-tauri/target/release/bundle/

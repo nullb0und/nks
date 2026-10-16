@@ -1,0 +1,19 @@
+{
+  "measured_at": "2026-10-16T22:37:55.316133+00:00",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "checks": [
+    "native shell spawn + READY + authenticated WebSocket + automatic pong",
+    "real webview renderer crash expires sidecar heartbeat lease",
+    "repeated Start keeps same process",
+    "second app exits; no extra supervisor",
+    "explicit Stop reaps launcher and worker",
+    "paused renderer heartbeat reaps entire sidecar within 10s + shutdown grace",
+    "window close reaps app and complete sidecar tree",
+    "abrupt app crash leaves no sidecar after deadline"
+  ],
+  "ui_spawn_to_ready_ms": 969.0,
+  "app_tree_rss_bytes": 426369024,
+  "heartbeat_exit_seconds": 10.34,
+  "renderer_crash_exit_seconds": 10.38,
+  "abrupt_app_exit_seconds": 10.36
+}

@@ -1,0 +1,40 @@
+{
+  "measured_at": "2026-10-17T01:29:04.324995+03:00",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "python": "3.12.15",
+  "mode": "frozen",
+  "method": "fresh process per sample; warm OS cache; RSS sums launcher and workers at READY",
+  "samples": [
+    {
+      "ready_ms": 918.25,
+      "rss_bytes": 76132352,
+      "ping_ms": 0.334
+    },
+    {
+      "ready_ms": 936.42,
+      "rss_bytes": 76251136,
+      "ping_ms": 0.367
+    },
+    {
+      "ready_ms": 909.12,
+      "rss_bytes": 76132352,
+      "ping_ms": 0.268
+    },
+    {
+      "ready_ms": 939.52,
+      "rss_bytes": 76660736,
+      "ping_ms": 0.328
+    },
+    {
+      "ready_ms": 992.63,
+      "rss_bytes": 76361728,
+      "ping_ms": 0.301
+    }
+  ],
+  "median_ready_ms": 936.42,
+  "median_rss_bytes": 76251136,
+  "binary_bytes": 16114329,
+  "sha256": "dfb5a15c92baeaa4a19eef340466052de16a4f2db78acac024294589899c7335",
+  "installer_bytes": 17849321,
+  "installer_sha256": "62dc57fa22661304b9e86b482bdbd304926317624618ee325abaa5661a0b7f81"
+}
