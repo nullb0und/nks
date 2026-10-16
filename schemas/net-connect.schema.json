@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/net-connect.schema.json",
+  "title": "Request a network destination",
+  "description": "The egress broker resolves and authorizes the destination; this schema does not grant network access.",
+  "type": "object",
+  "required": [
+    "host",
+    "port",
+    "protocol"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "anyOf": [
+        {
+          "format": "ipv4"
+        },
+        {
+          "format": "ipv6"
+        },
+        {
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\.?$"
+        }
+      ],
+      "not": {
+        "pattern": "[\\s/\\\\\\u0000]"
+      },
+      "description": "DNS name or unbracketed IP literal; no scheme, path or embedded port."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "protocol": {
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
+    "sni": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

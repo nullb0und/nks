@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session-1",
+  "id": "file.submit-1",
+  "type": "file.submit",
+  "payload": {
+    "path": "C:\\work\\output.txt",
+    "content": "hello\n"
+  }
+}

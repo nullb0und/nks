@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/host-request.schema.json",
+  "title": "Execute on the host",
+  "description": "Host execution uses a separate strict policy and a supervisor-controlled environment.",
+  "type": "object",
+  "required": [
+    "command",
+    "cwd"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "command": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cwd": {
+      "$ref": "common.schema.json#/$defs/path"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

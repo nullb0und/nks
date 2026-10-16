@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session-1",
+  "id": "model.request-1",
+  "type": "model.request",
+  "payload": {
+    "provider": "openai",
+    "model": "example-model",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hello"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call-1",
+            "name": "shell",
+            "arguments": {
+              "command": "pwd"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "/workspace",
+        "tool_call_id": "call-1"
+      }
+    ],
+    "parameters": {
+      "max_output_tokens": 256
+    },
+    "stream": false
+  }
+}

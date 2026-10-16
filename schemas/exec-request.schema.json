@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/exec-request.schema.json",
+  "title": "Execute inside the container",
+  "description": "Tool-level request; approval does not bypass sentinel syscall checks.",
+  "type": "object",
+  "required": [
+    "command",
+    "cwd"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "command": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cwd": {
+      "$ref": "common.schema.json#/$defs/path"
+    },
+    "script": {
+      "type": "string",
+      "description": "Complete script text, when execution uses a script."
+    },
+    "task_context": {
+      "type": "string"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}
