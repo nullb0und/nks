@@ -1,73 +1,150 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://saw.example/schemas/v1/event.schema.json",
-  "title": "Audit log record",
-  "description": "One append-only JSON Lines record on the host, outside the container. hash = SHA256(prev_hash || canonical_json) (README §3.7).",
+  "title": "Audit decision record v1",
+  "description": "Host-only append-only decision record. Payload uses the request schema with sensitive text redacted. Hash-chain verification is an application responsibility; see schemas/README.md.",
   "type": "object",
   "required": [
+    "schema_version",
     "id",
+    "request_id",
     "ts",
     "session",
     "event_type",
+    "payload",
+    "rule_hits",
+    "judge",
     "final_verdict",
     "source",
+    "latency_ms",
     "prev_hash",
     "hash"
   ],
   "additionalProperties": false,
   "properties": {
+    "schema_version": {
+      "const": 1
+    },
     "id": {
-      "type": "string"
+      "$ref": "common.schema.json#/$defs/id"
+    },
+    "request_id": {
+      "$ref": "common.schema.json#/$defs/id",
+      "description": "Original request message ID for correlation."
     },
     "ts": {
-      "type": "string",
-      "format": "date-time"
+      "$ref": "common.schema.json#/$defs/timestamp"
     },
     "session": {
-      "type": "string"
+      "$ref": "common.schema.json#/$defs/id"
     },
     "event_type": {
-      "type": "string",
-      "description": "e.g. exec.request, file.submit, net.connect, host.request."
+      "enum": [
+        "exec.request",
+        "file.request",
+        "file.submit",
+        "host.request",
+        "net.connect",
+        "model.request"
+      ]
     },
     "payload": {
-      "type": "object",
-      "description": "Redacted event payload as shown in the live feed."
+      "type": "object"
     },
     "rule_hits": {
       "type": "array",
+      "uniqueItems": true,
       "items": {
-        "type": "string"
+        "$ref": "common.schema.json#/$defs/id"
       }
     },
     "judge": {
-      "type": ["object", "null"],
-      "description": "v2 AI judge output; null while decisions are rules-only.",
-      "properties": {
-        "scores": {
-          "type": "object"
-        },
-        "verdict": {
-          "type": "string"
-        }
-      }
+      "type": "null",
+      "description": "Reserved for v2; v1 has no AI judge."
     },
     "final_verdict": {
-      "enum": ["allow", "deny"]
+      "enum": [
+        "allow",
+        "deny"
+      ]
     },
     "source": {
-      "enum": ["rule", "judge", "override"],
-      "description": "override = manual decision from the UI; always logged as such."
+      "enum": [
+        "rule",
+        "override"
+      ]
     },
     "latency_ms": {
-      "type": ["integer", "null"],
+      "type": "number",
       "minimum": 0
     },
     "prev_hash": {
-      "type": "string"
+      "$ref": "common.schema.json#/$defs/sha256"
     },
     "hash": {
-      "type": "string"
+      "$ref": "common.schema.json#/$defs/sha256"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "event_type": {
+          "const": "exec.request"
+        },
+        "payload": {
+          "$ref": "exec-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "event_type": {
+          "const": "file.request"
+        },
+        "payload": {
+          "$ref": "file-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "event_type": {
+          "const": "file.submit"
+        },
+        "payload": {
+          "$ref": "file-submit.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "event_type": {
+          "const": "host.request"
+        },
+        "payload": {
+          "$ref": "host-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "event_type": {
+          "const": "net.connect"
+        },
+        "payload": {
+          "$ref": "net-connect.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "event_type": {
+          "const": "model.request"
+        },
+        "payload": {
+          "$ref": "model-request.schema.json"
+        }
+      }
+    }
+  ]
 }

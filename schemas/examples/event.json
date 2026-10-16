@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session-1",
+  "id": "event-1",
+  "type": "event",
+  "payload": {
+    "schema_version": 1,
+    "ts": "2026-10-16T12:00:00Z",
+    "session": "session-1",
+    "id": "event-1",
+    "request_id": "request-1",
+    "event_type": "exec.request",
+    "payload": {
+      "command": "python app.py",
+      "cwd": "/workspace",
+      "script": "print('hello')",
+      "timeout_ms": 30000
+    },
+    "rule_hits": [],
+    "judge": null,
+    "final_verdict": "deny",
+    "source": "rule",
+    "latency_ms": 0.25,
+    "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "hash": "279366e32d9064e9a30429a3b871ba3dc8553064f65d2b40325cde6970d13181"
+  }
+}

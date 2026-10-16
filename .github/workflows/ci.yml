@@ -59,6 +59,9 @@ jobs:
       - name: Mypy
         run: uv run mypy
 
+      - name: Shared JSON Schema contract
+        run: uv run python infra/scripts/validate_schemas.py
+
       - name: Install UI dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ui
