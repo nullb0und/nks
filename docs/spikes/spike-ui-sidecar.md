@@ -234,10 +234,27 @@ versions and selects the same WebView2 installation as its downloaded driver.
 
 All eight native scenarios passed locally with Windows attach mode; see
 [the follow-up evidence](measurements/sa6-windows-native-attach.json).
-Five driver-setup regression tests cover both capability formats, slow session
+Driver-setup regression tests cover both capability formats, slow session
 creation, operation-specific timeout errors and upstream session errors. They
 run alongside the ten frozen-supervisor tests in both CI matrix entries.
 A hosted rerun is still required to verify the runner-specific failure is resolved.
+
+## Linux CI follow-up (2026-10-20)
+
+The [hosted Ubuntu job](https://github.com/nullb0und/nks/actions/runs/39333674448/job/118337739755?pr=76)
+passed all 15 process/driver tests, then passed the first four native scenarios.
+Its first UI-state read after Stop lost the HTTP response: `RemoteDisconnected`,
+with a connection reset reported between the Tauri proxy and WebKit driver.
+The log does not establish whether WebKit closed a stale connection or its
+native driver failed; it contains no failed supervisor assertion at that point.
+
+UI-state getters and HTTP GETs now retry connection-close/reset failures at most
+twice. Actions are never replayed: clicks, session creation and window commands
+still fail on a lost reply. Timeouts, application/session errors, and persistent
+disconnects also remain failures. Regression tests reproduce the dropped reply,
+verify a read recovers, verify a click executes only once, and verify repeated
+disconnects/upstream errors still fail. There are now nine driver tests in total.
+The stopped-state and process-tree assertions are unchanged.
 
 ## Primary references
 

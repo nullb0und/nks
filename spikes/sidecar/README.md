@@ -94,11 +94,16 @@ second app launch, explicit stop, missing heartbeats, native close, and abrupt
 host death. It writes JSON evidence, a screenshot, and driver diagnostics. A
 failure records its current stage in JSON and prints driver log tails to the CI
 console. Profiles and owned processes are cleaned up after both success and failure.
-The five driver-setup regression tests can run without a native app or driver:
+The nine driver-setup regression tests can run without a native app or driver:
 
 ```bash
 uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_native_driver.py
 ```
+
+The harness retries a disconnected driver connection at most twice for UI-state
+reads and HTTP GETs. It never replays button clicks, session creation, or window
+commands. Persistent disconnects and WebDriver errors still fail the test; the
+Stop check must observe the stopped UI state and verify the full sidecar tree exits.
 
 If PyInstaller is flagged, build the already-wired alternative and rerun the
 same frozen-process tests and native app tests after rebuilding the installer:

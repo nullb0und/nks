@@ -6,6 +6,7 @@ Run under xvfb-run on Linux. Only operates on the supplied demo executable.
 import argparse
 import base64
 import contextlib
+import http.client
 import json
 import os
 import platform
@@ -34,7 +35,7 @@ def session_capabilities(application, debugger_address=None):
     return {"browserName": "wry", "tauri:options": {"application": str(application)}}
 
 
-def webdriver_request(base_url, method, path, payload=None, timeout=15):
+def webdriver_request(base_url, method, path, payload=None, timeout=15, *, read_only=False):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         f"{base_url}{path}",
@@ -42,18 +43,35 @@ def webdriver_request(base_url, method, path, payload=None, timeout=15):
         method=method,
         headers={"Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            value = json.load(response)["value"]
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(error.read().decode()) from error
-    except (TimeoutError, urllib.error.URLError) as error:
-        raise RuntimeError(
-            f"WebDriver {method} {path} failed (timeout={timeout}s): {error}"
-        ) from error
-    if isinstance(value, dict) and "error" in value:
-        raise RuntimeError(value)
-    return value
+    # WebKit may close a pooled HTTP connection while tauri-driver is forwarding
+    # a request. Only replay reads: a lost reply to a click/session command does
+    # not establish whether that action already ran.
+    safe_to_replay = read_only or method == "GET"
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                value = json.load(response)["value"]
+        except (
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+            ConnectionAbortedError,
+        ) as error:
+            if not safe_to_replay or attempt == 2:
+                raise RuntimeError(f"WebDriver {method} {path} disconnected: {error}") from error
+            print(
+                f"WebDriver read disconnected; retry {attempt + 1}/2: {method} {path}", flush=True
+            )
+            time.sleep(0.2)
+            continue
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(error.read().decode()) from error
+        except (TimeoutError, urllib.error.URLError) as error:
+            raise RuntimeError(
+                f"WebDriver {method} {path} failed (timeout={timeout}s): {error}"
+            ) from error
+        if isinstance(value, dict) and "error" in value:
+            raise RuntimeError(value)
+        return value
 
 
 def wait_for(check, timeout=20):
@@ -119,19 +137,29 @@ def main():
     session_count = 0
     base_url = f"http://127.0.0.1:{port}"
 
-    def request(method, path, payload=None, timeout=15):
-        return webdriver_request(base_url, method, path, payload, timeout=timeout)
+    def request(method, path, payload=None, timeout=15, *, read_only=False):
+        return webdriver_request(
+            base_url, method, path, payload, timeout=timeout, read_only=read_only
+        )
 
     def progress(value):
         nonlocal stage
         stage = value
         print(f"Native test: {stage}", flush=True)
 
-    def script(code):
-        return request("POST", f"/session/{session}/execute/sync", {"script": code, "args": []})
+    def script(code, *, read_only=False):
+        return request(
+            "POST",
+            f"/session/{session}/execute/sync",
+            {"script": code, "args": []},
+            read_only=read_only,
+        )
 
     def text(name):
-        return script(f"return document.querySelector('[data-testid=\"{name}\"]')?.textContent")
+        return script(
+            f"return document.querySelector('[data-testid=\"{name}\"]')?.textContent",
+            read_only=True,
+        )
 
     def click(name):
         script(f"document.querySelector('[data-testid=\"{name}\"]').click()")
