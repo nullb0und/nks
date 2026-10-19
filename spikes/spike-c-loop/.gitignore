@@ -1,0 +1,4 @@
+# Spike-local artifacts only; the rest of the repo is untouched.
+.deps/
+*.log
+__pycache__/
