@@ -136,8 +136,9 @@ repeated Start, second application launch, explicit Stop, paused-heartbeat expir
 an actual WebView2/WebKit renderer crash, window close and abrupt application death.
 All eight native scenarios passed on each OS. Full results and elapsed shutdown
 times are in the linked JSON reports. The harness also checks descendant PIDs,
-not just the initial PyInstaller launcher. No remote CI run is claimed: the new
-workflow is supplied for future runs; this branch was not pushed or submitted.
+not just the initial PyInstaller launcher. The initial measurements were local
+runs. A subsequent Windows CI failure and test-harness correction are recorded
+below; hosted CI results must be confirmed separately from local results.
 
 Frontend TypeScript/Vite build, ESLint, Prettier and Vitest pass. Windows shell
 Cargo format, Clippy (`-D warnings`) and Cargo test also pass; the Rust shell has
@@ -208,6 +209,35 @@ The remaining release gates are the downloaded signed-installer SmartScreen test
 an oldest-supported-Linux-distro build/install smoke test, and a real update from
 one signed release to the next. They do not change the demonstrated ability to
 bundle and manage Python on both OS families.
+
+## Windows CI follow-up (2026-10-20)
+
+The reported hosted failure was a 40-second HTTP timeout during the first
+WebDriver `POST /session`, before any lifecycle assertions. This is consistent
+with the WebView2 launch regression discussed in
+[runner-images #14738](https://github.com/actions/runner-images/issues/14738).
+The traceback alone does not establish the lower-level WebView2 error.
+
+The Windows harness now starts the unchanged release app itself with a temporary
+WebView2 profile and an ephemeral loopback debugging endpoint. It attaches the
+matching EdgeDriver to that running instance, following
+[Microsoft's attach-mode documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/webdriver#step-4b-attaching-microsoft-edge-webdriver-to-a-running-webview2-app).
+Linux retains `tauri-driver`. No WebView2 downgrade, runner-image downgrade,
+security exclusions, product changes or skipped lifecycle scenarios are needed.
+The debugging endpoint exists only for test-owned app instances; cleanup kills
+owned processes and removes the temporary profiles.
+
+Session startup has a separate 120-second deadline; ordinary driver commands use
+15 seconds. Failures write their stage and completed checks to JSON and print
+driver diagnostics in the CI console. The workflow also prints runtime/driver
+versions and selects the same WebView2 installation as its downloaded driver.
+
+All eight native scenarios passed locally with Windows attach mode; see
+[the follow-up evidence](measurements/sa6-windows-native-attach.json).
+Five driver-setup regression tests cover both capability formats, slow session
+creation, operation-specific timeout errors and upstream session errors. They
+run alongside the ten frozen-supervisor tests in both CI matrix entries.
+A hosted rerun is still required to verify the runner-specific failure is resolved.
 
 ## Primary references
 
