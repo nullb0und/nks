@@ -1,40 +1,138 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://saw.example/schemas/v1/message.schema.json",
-  "title": "Localhost channel message",
-  "description": "Envelope for every message on the supervisor <-> container WebSocket channel (README §4). The 256-bit session token accompanies every message at the transport layer; it is not part of the parsed payload.",
+  "title": "Channel message v1",
+  "description": "Shared envelope. Authentication belongs to the transport and must never be persisted in payloads. Verdict payload.id references the request; envelope.id is a new message ID. Event messages are for the trusted UI only.",
   "type": "object",
-  "required": ["id", "ts", "session", "type", "payload"],
+  "required": [
+    "schema_version",
+    "id",
+    "ts",
+    "session",
+    "type",
+    "payload"
+  ],
   "additionalProperties": false,
   "properties": {
+    "schema_version": {
+      "const": 1
+    },
     "id": {
-      "type": "string",
-      "description": "Unique message id; verdicts reference the id of the request they answer."
+      "$ref": "common.schema.json#/$defs/id"
     },
     "ts": {
-      "type": "string",
-      "format": "date-time"
+      "$ref": "common.schema.json#/$defs/timestamp"
     },
     "session": {
-      "type": "string",
-      "description": "Session identifier assigned by the supervisor."
+      "$ref": "common.schema.json#/$defs/id"
     },
     "type": {
       "enum": [
-        "model.request",
+        "exec.request",
         "file.request",
         "file.submit",
         "host.request",
         "net.connect",
-        "exec.request",
+        "model.request",
         "verdict",
         "event",
         "heartbeat"
       ]
     },
     "payload": {
-      "type": "object",
-      "description": "Type-specific payload; refined by per-type schemas in later stories."
+      "type": "object"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "exec.request"
+        },
+        "payload": {
+          "$ref": "exec-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.request"
+        },
+        "payload": {
+          "$ref": "file-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.submit"
+        },
+        "payload": {
+          "$ref": "file-submit.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "host.request"
+        },
+        "payload": {
+          "$ref": "host-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "net.connect"
+        },
+        "payload": {
+          "$ref": "net-connect.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "model.request"
+        },
+        "payload": {
+          "$ref": "model-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "verdict"
+        },
+        "payload": {
+          "$ref": "verdict.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "payload": {
+          "$ref": "event.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "payload": {
+          "$ref": "heartbeat.schema.json"
+        }
+      }
+    }
+  ]
 }

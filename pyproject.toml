@@ -17,6 +17,10 @@ dev = [
     "ruff==0.16.10",
     "mypy>=1.14",
     "docker>=7.1",
+    "jsonschema>=4.23,<5",
+    "referencing>=0.36,<1",
+    "rfc3339-validator>=0.1.4,<1",
+    "types-jsonschema>=4.23,<5",
 ]
 
 [tool.uv]
@@ -51,6 +55,7 @@ files = [
     "tests/harness/docker_fixture.py",
     "tests/harness/test_docker_smoke.py",
     "infra/scripts",
+    "tests/schemas",
 ]
 mypy_path = ["supervisor/src", "gateway/src", "tests/e2e/src", "tests/harness"]
 strict = true
@@ -61,7 +66,8 @@ module = "docker.*"
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness"]
+pythonpath = ["."]
+testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness", "tests/schemas"]
 addopts = "-m 'not docker' --strict-markers"
 markers = [
     "docker: requires a reachable Docker daemon; run explicitly with `pytest -m docker` (Linux-only for now)",
