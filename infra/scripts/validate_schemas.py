@@ -1,44 +1,86 @@
-"""Validate that every JSON Schema under schemas/ is well-formed.
-
-Used by `just schema-check` and CI. Stdlib only.
-
-A schema file must:
-- parse as JSON,
-- declare a `$schema` (draft 2020-12 in this repo),
-- declare an `$id` so the schemas can cross-reference each other.
-"""
+"""Check the shared contract and examples offline; used by CI and contract tests."""
 
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker
+from referencing import Registry, Resource
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_DIR = REPO_ROOT / "schemas"
+DRAFT = "https://json-schema.org/draft/2020-12/schema"
+BASE_URI = "https://saw.example/schemas/v1/"
+
+
+def references(value: Any) -> Iterator[str]:
+    """Visit references, including those in otherwise unused definitions."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "$ref" and isinstance(item, str):
+                yield item
+            else:
+                yield from references(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from references(item)
+
+
+def load_validators(schema_dir: Path = SCHEMA_DIR) -> dict[str, Draft202012Validator]:
+    """Check metaschemas and local references, then build format-aware validators."""
+    paths = sorted(schema_dir.glob("*.schema.json"))
+    if not paths:
+        raise ValueError(f"No schemas found in {schema_dir}")
+    schemas: dict[str, Any] = {}
+    resources: list[tuple[str, Resource[Any]]] = []
+    for path in paths:
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(schema, dict) or schema.get("$schema") != DRAFT:
+            raise ValueError(f"{path.name}: expected draft 2020-12 '$schema'")
+        if schema.get("$id") != BASE_URI + path.name:
+            raise ValueError(f"{path.name}: expected versioned '$id' {BASE_URI + path.name}")
+        Draft202012Validator.check_schema(schema)
+        schemas[path.name] = schema
+        resources.append((schema["$id"], Resource.from_contents(schema)))
+
+    # No retrieval callback: unresolved references fail instead of using the network.
+    registry: Registry[Any] = Registry().with_resources(resources)
+    for name, schema in schemas.items():
+        resolver = registry.resolver(schema["$id"])
+        for reference in references(schema):
+            try:
+                resolver.lookup(reference)
+            except Exception as exc:
+                raise ValueError(f"{name}: unresolved reference {reference}") from exc
+
+    return {
+        name: Draft202012Validator(
+            schema,
+            registry=registry,
+            format_checker=FormatChecker(formats=["date-time", "ipv4", "ipv6"]),
+        )
+        for name, schema in schemas.items()
+    }
 
 
 def main() -> int:
-    schemas = sorted(SCHEMA_DIR.glob("*.schema.json"))
-    if not schemas:
-        print(f"No schemas found in {SCHEMA_DIR}", file=sys.stderr)
+    try:
+        validators = load_validators()
+        examples = sorted((SCHEMA_DIR / "examples").glob("*.json"))
+        if not examples:
+            raise ValueError("No contract examples found")
+        for path in examples:
+            instance = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                validators["message.schema.json"].validate(instance)
+            except Exception as exc:
+                raise ValueError(f"{path.name}: {exc}") from exc
+    except Exception as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
         return 1
-
-    failures: list[str] = []
-    for path in schemas:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            failures.append(f"{path.name}: {exc}")
-            continue
-        if data.get("$schema") is None:
-            failures.append(f"{path.name}: missing '$schema'")
-        if data.get("$id") is None:
-            failures.append(f"{path.name}: missing '$id'")
-
-    for failure in failures:
-        print(f"FAIL {failure}", file=sys.stderr)
-    if failures:
-        return 1
-    print(f"OK: {len(schemas)} schemas validated")
+    print(f"OK: {len(validators)} schemas and {len(examples)} examples validated (offline)")
     return 0
 
 

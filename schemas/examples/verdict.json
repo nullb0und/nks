@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session-1",
+  "id": "verdict-1",
+  "type": "verdict",
+  "payload": {
+    "id": "request-1",
+    "allow": false
+  }
+}
