@@ -255,6 +255,18 @@ disconnects also remain failures. Regression tests reproduce the dropped reply,
 verify a read recovers, verify a click executes only once, and verify repeated
 disconnects/upstream errors still fail. There are now nine driver tests in total.
 The stopped-state and process-tree assertions are unchanged.
+The hosted Ubuntu job in [run 39335499544](https://github.com/nullb0und/nks/actions/runs/39335499544)
+subsequently passed with this correction.
+
+## Elevated Windows runner follow-up (2026-10-20)
+
+Windows endpoint correction: WebView2 150+ ignores environment overrides in
+elevated hosts, as explained by [Microsoft](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5645).
+The Windows CI harness now uses a separate `native-test` feature build that
+passes the loopback debugging port and temporary data directory through Tauri's
+native API. Regular installers are built first, without that feature. This
+addresses the endpoint-not-opening failure rather than extending its deadline.
+Hosted verification of this correction remains pending.
 
 ## Primary references
 
