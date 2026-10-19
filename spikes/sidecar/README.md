@@ -67,14 +67,9 @@ uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py \
   --output measurements.json
 ```
 
-On Windows, native tests launch the app with a temporary WebView2 profile and
-a loopback debugging port, then attach `msedgedriver.exe` to that running app.
-This avoids EdgeDriver's WebView2 launch timeout on Windows CI. Use a driver
-matching the installed WebView2 version, passed as `--native-driver <absolute-path>`.
-No Rust/product changes or WebView2 downgrade are required. Session creation
-has a separate 120-second deadline; regular driver commands use 15 seconds.
-
-Linux native tests require `cargo install tauri-driver --version 2.1.0 --locked`, `xvfb` and
+Native window tests require `cargo install tauri-driver --version 2.1.0 --locked`.
+Windows also needs `msedgedriver.exe` matching the installed WebView2 version,
+passed as `--native-driver <absolute-path>`. Linux needs `xvfb` and
 `webkit2gtk-driver` (Ubuntu 26.04 calls the latter `webkitgtk-webdriver`).
 
 ```powershell
@@ -91,14 +86,7 @@ Do not have another copy of the demo open during native tests; the intentional
 single-instance lock would route the test's launch to that existing window.
 The harness tests the real shell plugin, scope, CSP, WebSocket, repeated starts,
 second app launch, explicit stop, missing heartbeats, native close, and abrupt
-host death. It writes JSON evidence, a screenshot, and driver diagnostics. A
-failure records its current stage in JSON and prints driver log tails to the CI
-console. Profiles and owned processes are cleaned up after both success and failure.
-The five driver-setup regression tests can run without a native app or driver:
-
-```bash
-uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_native_driver.py
-```
+host death. It writes JSON evidence, a screenshot, and driver diagnostics.
 
 If PyInstaller is flagged, build the already-wired alternative and rerun the
 same frozen-process tests and native app tests after rebuilding the installer:

@@ -50,14 +50,14 @@ jobs:
         shell: pwsh
         run: |
           $env:SIDECAR_EXECUTABLE = (Resolve-Path ui/src-tauri/binaries/supervisor-x86_64-pc-windows-msvc.exe).Path
-          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py spikes/sidecar/test_native_driver.py
+          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py --output artifacts/windows-sidecar.json
       - name: Frozen sidecar integration tests (Linux)
         if: runner.os == 'Linux'
         run: |
           export SIDECAR_EXECUTABLE="$PWD/ui/src-tauri/binaries/supervisor-x86_64-unknown-linux-gnu"
-          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py spikes/sidecar/test_native_driver.py
+          uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py
           uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py --output artifacts/linux-sidecar.json
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -81,25 +81,17 @@ jobs:
         if: runner.os == 'Linux'
         run: pnpm --dir ui tauri build --bundles deb -- --locked
       - name: Install native test driver
-        if: runner.os == 'Linux'
         run: cargo install tauri-driver --version 2.1.0 --locked
       - name: Windows native WebView lifecycle
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $runtime = Get-ChildItem 'C:/Program Files (x86)/Microsoft/EdgeWebView/Application' -Directory |
+          $version = Get-ChildItem 'C:/Program Files (x86)/Microsoft/EdgeWebView/Application' -Directory |
             Where-Object { $_.Name -match '^\d+\.' } |
-            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-          if (-not $runtime) { throw 'WebView2 Runtime was not found on the runner' }
-          $version = $runtime.Name
-          Write-Host "WebView2 Runtime: $version"
-          $env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = $runtime.FullName
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
           Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile edgedriver.zip
           Expand-Archive edgedriver.zip -DestinationPath edgedriver
-          & "$PWD/edgedriver/msedgedriver.exe" --version
-          # Launch the app ourselves, then attach EdgeDriver to its loopback
-          # debugging endpoint. Avoid the Windows CI WebView2 launch regression.
-          uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike.exe --native-driver "$PWD/edgedriver/msedgedriver.exe" --session-timeout 120 --output artifacts/windows-native.json
+          uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike.exe --native-driver "$PWD/edgedriver/msedgedriver.exe" --output artifacts/windows-native.json
       - name: Linux native WebView lifecycle
         if: runner.os == 'Linux'
         run: |
