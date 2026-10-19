@@ -71,7 +71,17 @@ On Windows, native tests launch the app with a temporary WebView2 profile and
 a loopback debugging port, then attach `msedgedriver.exe` to that running app.
 This avoids EdgeDriver's WebView2 launch timeout on Windows CI. Use a driver
 matching the installed WebView2 version, passed as `--native-driver <absolute-path>`.
-No Rust/product changes or WebView2 downgrade are required. Session creation
+Build the Windows test executable after the regular installer:
+
+```bash
+cargo build --manifest-path ui/src-tauri/Cargo.toml --release --locked --features native-test,tauri/custom-protocol
+```
+
+The `native-test` feature passes the debugging port and isolated profile through
+Tauri's native API. Elevated runners ignore the usual `WEBVIEW2_*` environment
+overrides in recent runtimes. Normal installers are built without this feature.
+The harness supplies `SA6_TEST_DEBUG_PORT` and `SA6_TEST_PROFILE` only to its child
+app. No machine policy changes or runtime downgrades are needed. Session creation
 has a separate 120-second deadline; regular driver commands use 15 seconds.
 
 Linux native tests require `cargo install tauri-driver --version 2.1.0 --locked`, `xvfb` and

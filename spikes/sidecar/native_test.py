@@ -182,10 +182,8 @@ def main():
             debugger_address = f"127.0.0.1:{debug_port}"
             environment = os.environ.copy()
             environment["TAURI_WEBVIEW_AUTOMATION"] = "true"
-            environment["WEBVIEW2_USER_DATA_FOLDER"] = str(Path(profiles.name) / str(session_count))
-            environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                f"--remote-debugging-port={debug_port} --remote-debugging-address=127.0.0.1"
-            )
+            environment["SA6_TEST_PROFILE"] = str(Path(profiles.name) / str(session_count))
+            environment["SA6_TEST_DEBUG_PORT"] = str(debug_port)
             launched = subprocess.Popen(
                 [str(application)], env=environment, creationflags=flags, stdout=log, stderr=log
             )
@@ -203,6 +201,7 @@ def main():
                 except (OSError, ValueError):
                     return False
 
+            progress("wait for native-test WebView2 debugging endpoint")
             wait_for(webview_ready, timeout=args.session_timeout)
             # Capture all owned descendants so failed session creation and
             # renderer/host crashes cannot leave browser workers behind.
