@@ -14,6 +14,11 @@ Rules:
 
 Current spikes:
 
+- [SA-8 — cross-spike review](../docs/spikes/spike-review-sa8.md): proposed ADRs,
+  go/no-go gates and Sprint 2–7 planning changes.
+- [Spike C — agent loop and proxy](spike-c-loop/README.md): mock and real-provider
+  round trips, container key-absence checks and shared-contract findings.
+
 - [Spike A — container-to-host channel](spike-a-channel/README.md): Linux findings recorded.
 - [SA-6 — Tauri + Python sidecar](sidecar/README.md): runnable desktop packaging and
   lifecycle spike, with a dedicated Windows/Linux CI workflow. Findings:
