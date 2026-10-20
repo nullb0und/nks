@@ -9,6 +9,11 @@ Rules of thumb:
 - Longer-form design explorations and diagrams that would bloat the README go
   here, linked from the README section they elaborate.
 
+## Supervisor
+
+- [Session API and lifecycle (SA-9)](supervisor-sessions.md): local FastAPI service,
+  single-session transitions, authentication and the SA-7 runtime channel.
+
 ## Completed experiments
 
 - [Spike B — seccomp notification](spike-b-seccomp.md): measured Linux/WSL2
