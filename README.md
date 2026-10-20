@@ -1,5 +1,10 @@
 # Sandboxed Agent Workbench: Architecture & Design (v1 draft)
 
+Sprint 1 decision review: [SA-8 evidence and go/no-go proposal](docs/spikes/spike-review-sa8.md),
+[architecture decisions](docs/adr/README.md), and
+[Sprint 2–7 backlog revision](docs/planning/sa8-backlog.md).
+The SA-8 decisions and estimates await team ratification.
+
 ## 1. Summary
 
 A desktop app (Windows + Linux) in which an AI agent works inside a hardened Docker container. Every action the agent takes (process, file, network, host tool) is approved or declined by a supervisor outside the container. Version 1 decides with static rules (default deny). Version 2 adds a small local AI judge trained from scratch. All actions are logged to a tamper-evident log and analyzed after the session.
