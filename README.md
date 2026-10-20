@@ -103,6 +103,11 @@ The agent can reach exactly one thing outside the container: the supervisor's lo
 
 Runs as a local service the UI controls. Responsibilities: start/stop containers (Docker SDK), open a free port on 127.0.0.1 per session, authenticate the container with a one-time session token, route every event through the policy engine, write the audit log, serve the UI over local IPC.
 
+The [SA-9 supervisor skeleton](docs/design/supervisor-sessions.md) provides an
+authenticated FastAPI lifecycle API and SA-7 WebSocket endpoint. It enforces
+one live session across `created`, `running` and `paused`, with `stopped` terminal.
+Run it with `uv run saw-supervisor`; Docker and policy execution remain separate work.
+
 ### 3.3 Policy engine
 
 Evaluation order for every event:

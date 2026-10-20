@@ -21,6 +21,7 @@ dev = [
     "referencing>=0.36,<1",
     "rfc3339-validator>=0.1.4,<1",
     "types-jsonschema>=4.23,<5",
+    "httpx2>=2,<3",
 ]
 
 [tool.uv]

@@ -3,8 +3,8 @@
 These JSON Schemas are the single source of truth for the UI, supervisor,
 Rust runtime/sentinel and model gateway. Payload definitions are reused by
 the message envelope and audit records through `$ref`; do not maintain separate
-copies in each language. The current components are scaffolds; their future
-transport implementations must validate this contract at their boundaries.
+copies in each language. The supervisor validates its runtime WebSocket against
+these resources; the remaining component transports must use the same contract.
 
 ## Version and validation
 
