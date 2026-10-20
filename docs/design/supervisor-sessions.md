@@ -86,14 +86,17 @@ another wire contract.
 
 The channel accepts the six SA-7 request types and heartbeat. It rejects incoming
 verdict/audit messages, unknown fields/types/versions, malformed or duplicate-key
-JSON, nonfinite numbers, binary frames and frames over 1 MiB. Invalid messages
-close with code `1008` without a reason. Stop closes existing channels with
+JSON, nonfinite numbers, binary frames and frames over 1 MiB. Schema/protocol
+errors close with code `1008` without a reason; the WebSocket transport may close
+oversized frames with `1009`. Stop closes existing channels with
 code `1000`; old tokens cannot connect again or authenticate a new session.
 
 SA-9 has no policy/broker execution yet: every valid action request returns a
 schema-valid `verdict` envelope whose payload is exactly
 `{"id": "<request-id>", "allow": false}`. This also holds while paused. Heartbeats
-are accepted without an application reply. The lifecycle describes supervisor
+are accepted without an application reply. This skeleton uses one service
+listener with session IDs and credentials; per-session container listeners
+belong to the Docker integration. The lifecycle describes supervisor
 state; it does not start, pause or kill Docker containers in this story. Docker
 resource ownership, heartbeat expiry, policy evaluation, audit persistence and
 UI wiring replace these skeleton boundaries in subsequent work. The SA-6 UI

@@ -1,7 +1,6 @@
 """Exercise the real loopback server, bootstrap protocol and runtime socket."""
 
 import json
-import os
 import subprocess
 import sys
 import time
@@ -14,6 +13,9 @@ from websockets.sync.client import connect
 
 
 def test_real_process_lifecycle(tmp_path: Path) -> None:
+    creation_flags = 0
+    if sys.platform == "win32":
+        creation_flags = subprocess.CREATE_NO_WINDOW
     output = tmp_path / "stdout.txt"
     errors = tmp_path / "stderr.txt"
     with output.open("w", encoding="utf-8") as stdout, errors.open("w", encoding="utf-8") as stderr:
@@ -22,7 +24,7 @@ def test_real_process_lifecycle(tmp_path: Path) -> None:
             cwd=tmp_path,
             stdout=stdout,
             stderr=stderr,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=creation_flags,
         )
         try:
             deadline = time.monotonic() + 20
