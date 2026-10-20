@@ -1,0 +1,40 @@
+{
+  "measured_at": "2026-10-17T01:31:51.319529+03:00",
+  "platform": "Linux-6.18.54.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "python": "3.12.15",
+  "mode": "frozen",
+  "method": "fresh process per sample; warm OS cache; RSS sums launcher and workers at READY",
+  "samples": [
+    {
+      "ready_ms": 529.52,
+      "rss_bytes": 56934400,
+      "ping_ms": 0.326
+    },
+    {
+      "ready_ms": 531.83,
+      "rss_bytes": 56913920,
+      "ping_ms": 0.343
+    },
+    {
+      "ready_ms": 474.41,
+      "rss_bytes": 57004032,
+      "ping_ms": 0.337
+    },
+    {
+      "ready_ms": 471.66,
+      "rss_bytes": 56918016,
+      "ping_ms": 0.315
+    },
+    {
+      "ready_ms": 481.83,
+      "rss_bytes": 56905728,
+      "ping_ms": 0.451
+    }
+  ],
+  "median_ready_ms": 481.83,
+  "median_rss_bytes": 56918016,
+  "binary_bytes": 19012568,
+  "sha256": "4391c0310fb335182a17619d939d62d1dd12b97dc12aaf2ff50a39e7d07e8332",
+  "installer_bytes": 21900742,
+  "installer_sha256": "46f951119ceed4925b30ac360054ec207c3e23e5028a7c765eb7022ec514cfe3"
+}
