@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "id": "message-1",
+  "ts": "2026-10-21T12:00:00Z",
+  "session": "session",
+  "type": "model.response",
+  "payload": {
+    "id": "request-1",
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "tool-1",
+        "name": "echo",
+        "arguments": {
+          "text": "hello"
+        }
+      }
+    ]
+  }
+}

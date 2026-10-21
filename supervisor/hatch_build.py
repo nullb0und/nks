@@ -12,9 +12,10 @@ class CustomBuildHook(BuildHookInterface):
         schema_dir = Path(self.root) / "schemas"
         if not schema_dir.is_dir():
             schema_dir = Path(self.root).parent / "schemas"
-        schemas = sorted(schema_dir.glob("*.schema.json"))
+        schemas = sorted(schema_dir.rglob("*.schema.json"))
         if not schemas:
             raise RuntimeError("Shared JSON Schemas are missing")
         prefix = "schemas" if self.target_name == "sdist" else "supervisor/_schemas"
         for schema in schemas:
-            build_data["force_include"][str(schema)] = f"{prefix}/{schema.name}"
+            relative = schema.relative_to(schema_dir).as_posix()
+            build_data["force_include"][str(schema)] = f"{prefix}/{relative}"

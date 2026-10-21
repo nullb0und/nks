@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "id": "message-1",
+  "ts": "2026-10-21T12:00:00Z",
+  "session": "session",
+  "type": "heartbeat",
+  "payload": {
+    "component": "agent-runtime",
+    "sequence": 0,
+    "uptime_ms": 0
+  }
+}

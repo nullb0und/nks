@@ -1,0 +1,15 @@
+[package]
+name = "sa-agent"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sa-agent"
+path = "src/main.rs"
+
+[dependencies]
+sa-agent-core = { path = "../agent-core" }
+sa-channel = { path = "../channel" }
+sa-tools = { path = "../tools" }
+serde_json.workspace = true
+tokio.workspace = true

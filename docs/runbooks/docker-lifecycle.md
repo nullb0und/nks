@@ -1,0 +1,124 @@
+# SA-11: Managed Docker lifecycle
+
+`supervisor.docker_mgr.DockerManager` owns `create(cfg) -> id`, `start`,
+`stop(timeout=10)`, `kill`, `remove`, `status` and bounded-tail `logs`.
+`commit()` deliberately returns `not_supported`; SA-43 owns image snapshots and
+durable persistence. Docker SDK calls run in worker threads outside the ASGI
+event loop. A lifecycle lock serializes create/start/stop; a failed physical
+stop blocks replacement sessions until stop/kill succeeds.
+
+## Start the backend
+
+Build/stage the static binary as described in [runtime/README.md](../../runtime/README.md).
+The staged directory must contain only a regular, executable `agent` file.
+
+```powershell
+New-Item -ItemType Directory -Force .tools/runtime | Out-Null
+Copy-Item runtime/target/x86_64-unknown-linux-musl/release/sa-agent .tools/runtime/agent
+uv run saw-supervisor --runtime-mock --runtime-dir .tools/runtime --state-dir .tools/sessions
+```
+
+Docker Desktop must be running on Windows. On native Linux the same CLI creates
+a Unix socket in the private state directory and uses `network="none"` for the
+container; use the shell staging commands in the runtime guide. The CLI also
+keeps its authenticated control API on an OS-assigned loopback port. The
+existing one-time READY record supplies that control credential to the caller;
+the container runtime never prints tokens. Do not persist READY credentials in
+general application logs.
+
+The state directory must belong to the current user and have private host
+permissions/Windows ACLs. POSIX directories are mode 0700. A per-session UUID
+directory holds only the generated config and token. Files are mounted read-only
+and readable by UID 10001; host parent privacy protects their contents. The
+Linux socket is mode 0666 inside that protected host parent so an arbitrary
+guest's fixed UID can connect. Authentication still requires the session token.
+
+## Control API
+
+Every endpoint below requires the supervisor control bearer credential; a
+runtime token cannot operate the lifecycle. Existing SA-9 lifecycle-only mode
+continues to work when no Docker launch configuration is supplied to the app.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `POST /sessions` | Reserve one session and create its container; optional image/fresh/read_only/mem_limit body |
+| `POST /sessions/{id}/start` | Start the mounted runtime; startup readiness is confirmed by its first valid heartbeat |
+| `POST /sessions/{id}/stop` | Revoke runtime credential, send stop, SIGTERM container and force kill after at most 10 s |
+| `POST /sessions/{id}/kill` | Revoke credential and force termination |
+| `GET /sessions/{id}/container` | State, readiness, exit code and OOM flag, without config/token/inspect dumps |
+| `GET /sessions/{id}/container/logs` | Bounded tail of structured runtime output |
+| `DELETE /sessions/{id}/container` | Remove a stopped session's container; running sessions must stop first |
+| `GET /sessions/{id}/runtime` | Connection state, heartbeat and model/tool-result counts |
+
+The opt-in mock's task endpoint is described in the runtime guide. A fresh
+session removes its container, newly created workspace volume and session files
+on stop/kill. `fresh=false` retains the stopped container/workspace until an
+explicit remove or startup orphan cleanup; this is not an implemented SA-43
+commit/restore guarantee. Missing images are pulled before start with bounded
+progress snapshots and an optional progress callback for UI integration.
+
+## Enforced container contract
+
+| Area | SDK configuration |
+| --- | --- |
+| Identity | `user="10001:10001"`, `cap_drop=["ALL"]`, no added capabilities by default |
+| Privileges | `security_opt=["no-new-privileges:true"]`, `privileged=False` |
+| Resources | 256 PIDs, 2 GiB RAM by default, swap ceiling equal to RAM, one CPU, nofile soft/hard 1024 |
+| Temporary storage | `/tmp` 64 MiB tmpfs; `/run/sa` 1 MiB tmpfs owned by UID/GID 10001, noexec |
+| Root | Writable by default; explicit `read_only=True` supported |
+| Namespaces | No host network, PID or IPC; private IPC; Linux Unix-channel profile has no network |
+| Mounts | Dedicated runtime directory → `/opt/sa/runtime` read-only; token/config → `/run/sa` read-only; named volume → `/workspace` writable |
+| Entrypoint | `/opt/sa/runtime/agent --config /run/sa/config.json`, empty inherited command, SIGTERM |
+| Labels/name | `sa.managed=1`, `sa.session=<UUID>`, `sa.fresh=0/1`; `sa-<16 hex characters>` |
+
+The runtime directory cannot contain other files/sockets/symlinks. Channel
+socket symlinks, Docker/Podman names and known Docker socket inode aliases are
+rejected; arbitrary host mounts or SDK kwargs are not exposed by config.
+On native Linux TCP fallback the alias maps to `host-gateway`; the host must
+bind the discovered bridge address. Windows uses Desktop's existing
+`host.docker.internal` mapping and a loopback-bound supervisor.
+
+Workspace ownership is initialized through Docker's archive API while the
+container is stopped, with no root/helper process. The marker `.sa-workspace`
+prevents Docker from reseeding an empty volume's ownership. Read-only mode
+uses a stopped metadata-seeding container, then creates the final read-only
+container on that volume. Every started container retains all requested flags.
+
+`capability_args()` permits reviewed `SYS_PTRACE`, `SETUID`, `SETGID`, `KILL`
+overrides for later sentinel work while retaining `cap_drop=ALL`. HTTP launch
+requests cannot request these capabilities. SA-35 must implement and validate
+its separate sentinel identity; no sentinel security claim is made here.
+
+Startup cleanup checks both the managed label and the matching UUID-derived
+name before force-removing orphan containers. Only a fresh workspace labelled
+for that exact session is deleted. Unrelated containers/volumes are retained.
+Session cleanup deletes only the two known files under the resolved state
+directory; it does not recursively delete caller-supplied paths.
+
+## Errors and verification
+
+UI errors contain fixed `code`, `operation` and `message` fields, never raw
+daemon diagnostics. Codes include `daemon_unavailable`, `image_missing`,
+`permission_denied`, `out_of_disk`, `invalid_config`, `not_found`, `conflict`
+and `operation_failed`. Unit tests inject faults rather than filling the host
+disk or altering host permissions. `events(id, since, until)` surfaces bounded
+Docker event windows, including OOM kills.
+
+Run the real probes only against the labelled test containers:
+
+```sh
+bash infra/dev/build-images.sh
+SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" \
+  uv run pytest tests/harness tests/e2e -m docker
+```
+
+The tests inspect every requested flag, verify UID/capabilities/nofile,
+mount and `/proc/sys` denial, tmpfs sizes, protected mounts, writable/read-only
+layers, workspace access, PID exhaustion, OOM event delivery, fresh removal,
+orphan ownership and forced-stop deadlines. Fork pressure is limited to 300
+attempts inside a 256-PID container, and every child is killed/reaped. The OOM
+probe uses a separate 64 MiB container. No host fork bomb or disk-fill probe runs.
+
+[Combined validation](sa12-runtime-validation.md) records measured readiness and
+artifact evidence. Windows bridge networking is not an egress allowlist;
+SA-30/31 and SA-35/36 still own network enforcement and syscall isolation.
