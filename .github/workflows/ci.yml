@@ -196,7 +196,7 @@ jobs:
   e2e:
     name: e2e (linux, Docker)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -208,8 +208,32 @@ jobs:
       - name: Sync Python environment
         run: uv sync --locked
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+
+      - name: Install static build dependencies
+        run: sudo apt-get update && sudo apt-get install -y musl-tools binutils
+
+      - name: Build static agent runtime
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p sa-agent
+        working-directory: runtime
+
+      - name: Verify static executable and size budget
+        run: uv run python infra/scripts/check_runtime_artifact.py runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+
       - name: Build test images
         run: bash infra/dev/build-images.sh
 
       - name: Docker-dependent tests (harness + e2e)
-        run: uv run pytest tests/harness tests/e2e -m docker
+        env:
+          SA_AGENT_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+        run: |
+          docker info
+          uv run pytest tests/harness tests/e2e -m docker
