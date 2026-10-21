@@ -1,7 +1,9 @@
 """Validate the shared SA-7 resources without network retrieval."""
 
 import json
+from collections.abc import Iterator
 from importlib.resources import files
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
@@ -13,21 +15,25 @@ REQUEST_TYPES = frozenset(
 )
 
 
-def message_validator() -> Draft202012Validator:
+def _schemas(directory: Traversable) -> Iterator[dict[str, Any]]:
+    for path in directory.iterdir():
+        if path.is_dir():
+            yield from _schemas(path)
+        elif path.name.endswith(".schema.json"):
+            yield json.loads(path.read_text(encoding="utf-8"))
+
+
+def message_validator(version: int = 1) -> Draft202012Validator:
     directory = files("supervisor").joinpath("_schemas")
     if not directory.is_dir():
         # Editable workspace builds read the very same files bundled into releases.
         directory = Path(__file__).resolve().parents[3] / "schemas"
-    schemas = {
-        path.name: json.loads(path.read_text(encoding="utf-8"))
-        for path in directory.iterdir()
-        if path.name.endswith(".schema.json")
-    }
+    schemas = {schema["$id"]: schema for schema in _schemas(directory)}
     registry: Registry[Any] = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas.values()
     )
     return Draft202012Validator(
-        schemas["message.schema.json"],
+        schemas[f"https://saw.example/schemas/v{version}/message.schema.json"],
         registry=registry,
         format_checker=FormatChecker(formats=["date-time", "ipv4", "ipv6"]),
     )

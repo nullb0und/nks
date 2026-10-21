@@ -1,0 +1,12 @@
+[package]
+name = "sa-agent-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+sa-channel = { path = "../channel" }
+sa-protocol = { path = "../protocol" }
+sa-tools = { path = "../tools" }

@@ -63,11 +63,11 @@ strict = true
 
 # The docker SDK does not ship py.typed; its API is treated as Any.
 [[tool.mypy.overrides]]
-module = "docker.*"
+module = ["docker.*", "requests.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "tests/harness"]
 testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness", "tests/schemas"]
 addopts = "-m 'not docker' --strict-markers"
 markers = [
