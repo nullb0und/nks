@@ -1,5 +1,8 @@
 # schemas — shared contract v1 (SA-7)
 
+SA-12 adds an explicitly negotiated [runtime protocol v2](v2/README.md) for
+tasks/model replies/stop. Existing v1 resources and consumers remain unchanged.
+
 These JSON Schemas are the single source of truth for the UI, supervisor,
 Rust runtime/sentinel and model gateway. Payload definitions are reused by
 the message envelope and audit records through `$ref`; do not maintain separate

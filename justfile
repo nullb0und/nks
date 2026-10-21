@@ -26,19 +26,23 @@ py-test:
 # ----------------------------------------------------------------- Rust ---
 
 # Lint the Rust runtime workspace (cargo fmt --check + clippy)
+[working-directory: 'runtime']
 rust-lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
 
 # Format the Rust runtime workspace
+[working-directory: 'runtime']
 rust-fmt:
     cargo fmt --all
 
 # Test the Rust runtime workspace
+[working-directory: 'runtime']
 rust-test:
     cargo test --workspace
 
 # Build the Rust runtime workspace
+[working-directory: 'runtime']
 rust-build:
     cargo build --workspace
 

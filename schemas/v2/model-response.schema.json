@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v2/model-response.schema.json",
+  "title": "ModelResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "content", "tool_calls"],
+  "properties": {
+    "id": {"$ref": "../v1/common.schema.json#/$defs/id"},
+    "content": {"type": "string", "maxLength": 65536},
+    "tool_calls": {
+      "type": "array", "maxItems": 16,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "name", "arguments"],
+        "properties": {
+          "id": {"$ref": "../v1/common.schema.json#/$defs/id"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "arguments": {"type": "object"}
+        }
+      }
+    }
+  }
+}
