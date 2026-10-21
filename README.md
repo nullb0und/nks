@@ -41,6 +41,9 @@ A desktop app (Windows + Linux) in which an AI agent works inside a hardened Doc
 
 ## 1b. Development
 
+The [SA-11 / SA-12 runtime guide](runtime/README.md) covers static builds,
+configuration, managed Docker lifecycle, the echo-only loop and five-image tests.
+
 Prerequisites: `just`, `uv`, Rust toolchain (rustup), Node ≥ 20, `pnpm`, and
 Docker for the test harness and e2e only. Full setup:
 `docs/runbooks/dev-environment.md`; Docker/WSL2 setup: `docs/dev-setup.md`.
@@ -132,7 +135,7 @@ Evaluation order for every event:
 ### 3.6 Container and agent runtime
 
 - Catalog images (Ubuntu+Python, Node, build tools, ML stack). The app injects a static agent runtime binary and the sentinel into any image at start (bind-mounted read-only), so images stay plain.
-- Hardening: non-root agent user, `no_new_privs`, all capabilities dropped, read-only root where possible, resource limits (CPU, memory, pids, disk), no Docker socket, no privileged mode.
+- Hardening: non-root agent user, `no_new_privs`, all capabilities dropped, resource limits, no Docker socket, no privileged mode. SA-11's MVP uses a writable root by default for user-owned installs/state, with an explicit `read_only` switch; the Sprint 1 harness remains read-only. See the [Docker lifecycle guide](docs/runbooks/docker-lifecycle.md) for enforced flags and limits.
 - Agent loop: model call (via proxy) -> tool calls -> results -> repeat. Tools: shell, file request/submit, host request, HTTP.
 - State: container is committed or kept stopped between sessions by default. Toggle for fresh.
 

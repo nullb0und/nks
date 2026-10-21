@@ -1,0 +1,17 @@
+[package]
+name = "sa-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+regress = "0.10"
+jsonschema = { version = "0.33", default-features = false }
+
+[build-dependencies]
+serde_json.workspace = true
+schemars = "0.8"
+typify = "0.8"

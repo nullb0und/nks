@@ -1,0 +1,153 @@
+//! Shared payload bindings generated at build time; schemas remain authoritative.
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::OnceLock;
+mod strict_json;
+
+#[allow(clippy::all)]
+pub mod model_request {
+    include!(concat!(env!("OUT_DIR"), "/model_request.rs"));
+}
+#[allow(clippy::all)]
+pub mod model_response {
+    include!(concat!(env!("OUT_DIR"), "/model_response.rs"));
+}
+#[allow(clippy::all)]
+pub mod heartbeat {
+    include!(concat!(env!("OUT_DIR"), "/heartbeat.rs"));
+}
+#[allow(clippy::all)]
+pub mod verdict {
+    include!(concat!(env!("OUT_DIR"), "/verdict.rs"));
+}
+#[allow(clippy::all)]
+pub mod task {
+    include!(concat!(env!("OUT_DIR"), "/task.rs"));
+}
+
+pub const SUBPROTOCOL: &str = "sa.runtime.v2";
+pub const MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub schema_version: u8,
+    pub id: String,
+    pub ts: String,
+    pub session: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub payload: Value,
+}
+
+fn validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
+    VALIDATOR.get_or_init(|| {
+        let schemas: Vec<Value> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schemas.json"))).unwrap();
+        let mut options = jsonschema::options().should_validate_formats(true);
+        for schema in &schemas {
+            options = options.with_resource(
+                schema["$id"].as_str().unwrap(),
+                jsonschema::Resource::from_contents(schema.clone()).unwrap(),
+            );
+        }
+        let root = schemas
+            .iter()
+            .find(|v| v["$id"] == "https://saw.example/schemas/v2/message.schema.json")
+            .unwrap();
+        options
+            .build(root)
+            .expect("shared runtime schema must compile offline")
+    })
+}
+
+impl Message {
+    pub fn new(session: &str, kind: &str, payload: Value) -> Self {
+        Self {
+            schema_version: 2,
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            session: session.into(),
+            kind: kind.into(),
+            payload,
+        }
+    }
+
+    pub fn parse(text: &str, session: &str) -> Result<Self, &'static str> {
+        if text.len() > MAX_BYTES {
+            return Err("message_too_large");
+        }
+        let strict_json::Strict(value) =
+            serde_json::from_str(text).map_err(|_| "invalid_message")?;
+        if !validator().is_valid(&value) {
+            return Err("invalid_message");
+        }
+        let message: Self = serde_json::from_value(value).map_err(|_| "invalid_message")?;
+        if message.session != session {
+            return Err("invalid_message");
+        }
+        Ok(message)
+    }
+
+    pub fn encode(&self) -> Result<String, &'static str> {
+        let text = serde_json::to_string(self).map_err(|_| "invalid_message")?;
+        Self::parse(&text, &self.session)?;
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn shared_v2_examples_pass_the_rust_validator() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/v2/examples");
+        let mut count = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(Message::parse(&text, "session").is_ok());
+            count += 1;
+        }
+        assert_eq!(count, 6);
+    }
+    #[test]
+    fn schema_rejects_wrong_version_direction_payload_and_session() {
+        let msg = Message::new("session", "task", json!({"content":"hello"}));
+        let text = msg.encode().unwrap();
+        assert!(Message::parse(&text, "other").is_err());
+        for (field, value) in [
+            ("schema_version", json!(1)),
+            ("type", json!("event")),
+            ("payload", json!({"content":"x","token":"secret"})),
+        ] {
+            let mut bad = serde_json::to_value(&msg).unwrap();
+            bad[field] = value;
+            assert!(Message::parse(&bad.to_string(), "session").is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_nested_keys_and_preserves_schema_conditionals() {
+        let task = Message::new("session", "task", json!({"content":"hello"}))
+            .encode()
+            .unwrap();
+        assert!(Message::parse(
+            &task.replace(
+                "\"content\":\"hello\"",
+                "\"content\":\"hello\",\"content\":\"other\""
+            ),
+            "session"
+        )
+        .is_err());
+        let bad = Message::new(
+            "session",
+            "model.request",
+            json!({"provider":"google","model":"mock","messages":[{"role":"tool","content":"x"}]}),
+        );
+        assert!(bad.encode().is_err());
+    }
+}

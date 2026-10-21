@@ -1,0 +1,76 @@
+name: SA-11 and SA-12 managed runtime
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: native runtime (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: cargo build --locked -p sa-agent
+        working-directory: runtime
+      - name: Real supervisor and runtime process
+        shell: bash
+        run: |
+          binary="$PWD/runtime/target/debug/sa-agent"
+          if [ "$RUNNER_OS" = Windows ]; then binary="${binary}.exe"; fi
+          SA_AGENT_BINARY="$binary" uv run pytest tests/e2e/test_agent_native.py
+
+  static:
+    name: static musl and five-image compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+      - uses: astral-sh/setup-uv@v5
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools binutils
+      - run: uv sync --locked
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p sa-agent
+        working-directory: runtime
+      - name: Verify static executable and size budget
+        run: |
+          mkdir -p artifacts
+          uv run python infra/scripts/check_runtime_artifact.py runtime/target/x86_64-unknown-linux-musl/release/sa-agent > artifacts/runtime-static.json
+          cat artifacts/runtime-static.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sa-agent-x86_64-unknown-linux-musl
+          path: |
+            runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+            artifacts/runtime-static.json
+          if-no-files-found: error
+      - name: Build SA-2 hardening test images
+        run: bash infra/dev/build-images.sh
+      - name: Production lifecycle, hardening and five-image compatibility
+        run: |
+          docker info
+          SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" uv run pytest tests/harness tests/e2e -m docker --junitxml=artifacts/runtime-tests.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: managed-runtime-test-results
+          path: artifacts/runtime-tests.xml

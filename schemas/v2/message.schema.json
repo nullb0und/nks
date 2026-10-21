@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v2/message.schema.json",
+  "title": "Runtime message v2",
+  "description": "Negotiated with sa.runtime.v2; v1 payload resources retain their existing stable IDs.",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "id", "ts", "session", "type", "payload"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "id": {"$ref": "../v1/common.schema.json#/$defs/id"},
+    "ts": {"$ref": "../v1/common.schema.json#/$defs/timestamp"},
+    "session": {"$ref": "../v1/common.schema.json#/$defs/id"},
+    "type": {"enum": ["task", "model.request", "model.response", "verdict", "heartbeat", "session.stop"]},
+    "payload": {"type": "object"}
+  },
+  "oneOf": [
+    {"properties": {"type": {"const": "task"}, "payload": {"$ref": "task.schema.json"}}},
+    {"properties": {"type": {"const": "model.request"}, "payload": {"$ref": "../v1/model-request.schema.json"}}},
+    {"properties": {"type": {"const": "model.response"}, "payload": {"$ref": "model-response.schema.json"}}},
+    {"properties": {"type": {"const": "verdict"}, "payload": {"$ref": "../v1/verdict.schema.json"}}},
+    {"properties": {"type": {"const": "heartbeat"}, "payload": {"$ref": "../v1/heartbeat.schema.json"}}},
+    {"properties": {"type": {"const": "session.stop"}, "payload": {"$ref": "stop.schema.json"}}}
+  ]
+}

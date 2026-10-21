@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v2/stop.schema.json",
+  "title": "Stop",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}

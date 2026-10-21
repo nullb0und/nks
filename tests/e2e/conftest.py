@@ -5,10 +5,17 @@ Docker-dependent tests are marked `docker` and excluded from the default run
 `pytest -m docker` — `just e2e`. They run on Linux only for now (README §10).
 """
 
+import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
+from docker_fixture import docker_client as docker_client
+from docker_fixture import docker_harness as docker_harness
+from e2e.managed_runtime import ManagedRuntime, managed_server
 
 
 def _docker_daemon_reachable() -> bool:
@@ -30,3 +37,13 @@ def docker_available() -> bool:
     if not _docker_daemon_reachable():
         pytest.skip("Docker daemon not reachable; skipping Docker-dependent tests")
     return True
+
+
+@pytest.fixture
+def managed_runtime(tmp_path: Path, docker_client: Any) -> Iterator[ManagedRuntime]:
+    configured = os.environ.get("SA_AGENT_BINARY")
+    assert configured, "Set SA_AGENT_BINARY to the static musl release artifact"
+    binary = Path(configured).resolve()
+    assert binary.is_file(), "Static runtime artifact missing"
+    with managed_server(binary, tmp_path, docker_client) as rig:
+        yield rig

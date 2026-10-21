@@ -4,8 +4,27 @@ members = [
     "crates/agent-runtime",
     "crates/sentinel",
     "crates/launcher",
+    "crates/protocol",
+    "crates/channel",
+    "crates/agent-core",
+    "crates/tools",
+    "crates/agent",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "test-util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -30,7 +30,7 @@ def references(value: Any) -> Iterator[str]:
 
 def load_validators(schema_dir: Path = SCHEMA_DIR) -> dict[str, Draft202012Validator]:
     """Check metaschemas and local references, then build format-aware validators."""
-    paths = sorted(schema_dir.glob("*.schema.json"))
+    paths = sorted(schema_dir.rglob("*.schema.json"))
     if not paths:
         raise ValueError(f"No schemas found in {schema_dir}")
     schemas: dict[str, Any] = {}
@@ -39,10 +39,16 @@ def load_validators(schema_dir: Path = SCHEMA_DIR) -> dict[str, Draft202012Valid
         schema = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(schema, dict) or schema.get("$schema") != DRAFT:
             raise ValueError(f"{path.name}: expected draft 2020-12 '$schema'")
-        if schema.get("$id") != BASE_URI + path.name:
-            raise ValueError(f"{path.name}: expected versioned '$id' {BASE_URI + path.name}")
+        relative = path.relative_to(schema_dir).as_posix()
+        expected_id = (
+            BASE_URI.removesuffix("v1/") + relative
+            if relative.startswith("v2/")
+            else BASE_URI + relative
+        )
+        if schema.get("$id") != expected_id:
+            raise ValueError(f"{path.name}: expected versioned '$id' {expected_id}")
         Draft202012Validator.check_schema(schema)
-        schemas[path.name] = schema
+        schemas[relative] = schema
         resources.append((schema["$id"], Resource.from_contents(schema)))
 
     # No retrieval callback: unresolved references fail instead of using the network.
@@ -68,13 +74,18 @@ def load_validators(schema_dir: Path = SCHEMA_DIR) -> dict[str, Draft202012Valid
 def main() -> int:
     try:
         validators = load_validators()
-        examples = sorted((SCHEMA_DIR / "examples").glob("*.json"))
+        examples = sorted(SCHEMA_DIR.rglob("examples/*.json"))
         if not examples:
             raise ValueError("No contract examples found")
         for path in examples:
             instance = json.loads(path.read_text(encoding="utf-8"))
             try:
-                validators["message.schema.json"].validate(instance)
+                key = (
+                    "v2/message.schema.json"
+                    if "v2" in path.relative_to(SCHEMA_DIR).parts
+                    else "message.schema.json"
+                )
+                validators[key].validate(instance)
             except Exception as exc:
                 raise ValueError(f"{path.name}: {exc}") from exc
     except Exception as exc:
