@@ -29,8 +29,14 @@ general application logs.
 The state directory must belong to the current user and have private host
 permissions/Windows ACLs. POSIX directories are mode 0700. A per-session UUID
 directory holds only the generated config and token. Files are mounted read-only
-and readable by UID 10001; host parent privacy protects their contents. The
-Linux socket is mode 0666 inside that protected host parent so an arbitrary
+and readable by UID 10001. Token/config files are created exclusively with mode
+0600; on Linux Docker's archive API sets UID/GID 10001 in a stopped staging
+container before the final read-only mounts are created. The staging container
+never runs a helper process. Windows directories receive a user-only ACL before
+credentials are written. The manager retains no plaintext token in its records.
+Stop/kill removes credential files even when the stopped workspace is retained
+or physical termination fails. The Linux socket is mode 0666 inside that
+protected host parent so an arbitrary
 guest's fixed UID can connect. Authentication still requires the session token.
 
 ## Control API

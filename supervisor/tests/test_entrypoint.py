@@ -54,7 +54,7 @@ def test_real_process_lifecycle(tmp_path: Path) -> None:
                 assert api.post(path + "/start").json()["state"] == "running"
                 assert api.post("/sessions").status_code == 409
                 with connect(
-                    f"ws://127.0.0.1:{ready['port']}{path}/ws",
+                    f"ws://127.0.0.1:{session['runtime_port']}{path}/ws",
                     additional_headers={"Authorization": f"Bearer {session['runtime_token']}"},
                     proxy=None,
                     open_timeout=5,

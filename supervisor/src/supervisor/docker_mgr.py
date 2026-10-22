@@ -9,7 +9,7 @@ import tarfile
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from threading import RLock
@@ -20,6 +20,8 @@ from uuid import UUID
 import docker
 from docker.types import Ulimit
 from requests.exceptions import RequestException
+
+from supervisor.private_files import private_directory, private_file
 
 
 class DockerCode(StrEnum):
@@ -260,10 +262,10 @@ class DockerManager:
         with self._lock, operation("create"):
             cfg.validate()
             self.ensure_image(cfg.image)
-            self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.state_dir.chmod(0o700)
+            private_directory(self.state_dir)
             directory = self.state_dir / str(cfg.session_id)
             directory.mkdir(mode=0o700)  # Never reuse stale tokens or mounts.
+            private_directory(directory)
             labels = {
                 "sa.managed": "1",
                 "sa.session": str(cfg.session_id),
@@ -288,8 +290,7 @@ class DockerManager:
                     ),
                 }.items():
                     path = directory / name
-                    path.write_text(data, encoding="utf-8")
-                    path.chmod(0o444)  # Host parent is private; guest UID can read the bind.
+                    private_file(path, data)
                 try:
                     volume = self.client.volumes.get(volume_name)
                     if (volume.attrs.get("Labels") or {}).get("sa.managed") != "1":
@@ -338,6 +339,19 @@ class DockerManager:
                     stop_signal="SIGTERM",
                     use_config_proxy=False,
                 )
+                if os.name == "posix":
+                    # Docker's archive API sets the fixed guest UID without a root
+                    # helper process or host sudo. The staging container never starts.
+                    # Only this private staging bind is writable; final mounts are ro.
+                    staging_args = dict(create_args)
+                    staging_args["volumes"] = {
+                        str(directory): {"bind": "/sa-secrets", "mode": "rw"}
+                    }
+                    staging_args["read_only"] = False
+                    container = self.client.containers.create(cfg.image, **staging_args)
+                    self._credential_ownership(container, directory)
+                    container.remove(force=True)
+                    container = None
                 container = self.client.containers.create(cfg.image, **create_args)
                 if created:
                     # Docker's archive API initializes ownership while stopped;
@@ -365,7 +379,9 @@ class DockerManager:
                         container.remove(force=True)
                         create_args["read_only"] = True
                         container = self.client.containers.create(cfg.image, **create_args)
-                self._records[container.id] = _Record(cfg, directory, volume_name, created)
+                self._records[container.id] = _Record(
+                    replace(cfg, token=""), directory, volume_name, created
+                )
                 return str(container.id)
             except Exception:
                 if container is not None:
@@ -377,6 +393,17 @@ class DockerManager:
                 self._remove_files(directory)
                 raise
 
+    def _credential_ownership(self, container: Any, directory: Path) -> None:
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for name in ("token", "config.json"):
+                data = (directory / name).read_bytes()
+                entry = tarfile.TarInfo(name)
+                entry.uid, entry.gid, entry.mode, entry.size = 10001, 10001, 0o600, len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        if not container.put_archive("/sa-secrets", archive.getvalue()):
+            raise DockerFailure(DockerCode.OPERATION_FAILED, "credentials")
+
     def _remove_files(self, directory: Path) -> None:
         # Only two known files under our resolved per-session directory; no
         # recursive deletion or shell-built paths, including on Windows.
@@ -387,12 +414,15 @@ class DockerManager:
             or not resolved.is_relative_to(self.state_dir)
         ):
             raise DockerFailure(DockerCode.INVALID_CONFIG, "cleanup")
+        if not directory.exists():
+            return
         for name in ("token", "config.json"):
             path = directory / name
             if path.is_symlink():
                 raise DockerFailure(DockerCode.INVALID_CONFIG, "cleanup")
             if path.exists():
-                path.chmod(0o600)
+                if os.name == "nt":
+                    path.chmod(0o600)
                 path.unlink()
         directory.rmdir()
 
@@ -412,10 +442,14 @@ class DockerManager:
             if record is not None and record.removed:
                 return
             container = self._get(container_id)
-            if container.status in {"running", "paused", "restarting"}:
-                if container.status == "paused":
-                    container.unpause()
-                container.stop(timeout=timeout)
+            try:
+                if container.status in {"running", "paused", "restarting"}:
+                    if container.status == "paused":
+                        container.unpause()
+                    container.stop(timeout=timeout)
+            finally:
+                if record is not None:
+                    self._remove_files(record.directory)
             if record is not None and record.config.fresh:
                 self.remove(container_id)
 
@@ -425,10 +459,14 @@ class DockerManager:
             if record is not None and record.removed:
                 return
             container = self._get(container_id)
-            if container.status in {"running", "paused", "restarting"}:
-                if container.status == "paused":
-                    container.unpause()
-                container.kill(signal="SIGKILL")
+            try:
+                if container.status in {"running", "paused", "restarting"}:
+                    if container.status == "paused":
+                        container.unpause()
+                    container.kill(signal="SIGKILL")
+            finally:
+                if record is not None:
+                    self._remove_files(record.directory)
             if record is not None and record.config.fresh:
                 self.remove(container_id)
 
