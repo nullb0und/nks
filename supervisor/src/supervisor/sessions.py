@@ -1,5 +1,8 @@
 """In-memory lifecycle for a single supervisor process."""
 
+import base64
+import hashlib
+import hmac
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,6 +32,7 @@ class Session(BaseModel):
 class CreatedSession(Session):
     # Disclosed once to the authenticated control client, never to list/get callers.
     runtime_token: str = Field(repr=False)
+    runtime_port: int | None = None
 
 
 class SessionNotFound(LookupError):
@@ -42,7 +46,8 @@ class SessionConflict(ValueError):
 @dataclass
 class _Entry:
     session: Session
-    token: str = field(repr=False)
+    token_hash: bytes = field(repr=False)
+    failed_attempts: int = 0
 
 
 class SessionManager:
@@ -66,8 +71,8 @@ class SessionManager:
             session = Session(
                 id=uuid4(), state=SessionState.CREATED, created_at=now, updated_at=now
             )
-            token = secrets.token_urlsafe(32)
-            self._sessions[session.id] = _Entry(session, token)
+            token = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+            self._sessions[session.id] = _Entry(session, hashlib.sha256(token.encode()).digest())
             self._active = session.id
             return CreatedSession(**session.model_dump(), runtime_token=token)
 
@@ -99,22 +104,36 @@ class SessionManager:
                     update={"state": target, "updated_at": datetime.now(UTC)}
                 )
             if target == SessionState.STOPPED:
-                entry.token = ""
+                entry.token_hash = b""
                 if self._active == session_id:
                     self._active = None
             return entry.session
 
     def authorize(self, session_id: UUID, token: str) -> bool:
+        return bool(
+            token
+            and token.isascii()
+            and self.authorize_hash(session_id, hashlib.sha256(token.encode()).digest())
+        )
+
+    def authorize_hash(self, session_id: UUID, token_hash: bytes) -> bool:
         with self._lock:
             entry = self._sessions.get(session_id)
             return bool(
                 not self._closed
                 and entry is not None
                 and entry.session.state in {SessionState.RUNNING, SessionState.PAUSED}
-                and token
-                and token.isascii()
-                and secrets.compare_digest(entry.token, token)
+                and entry.failed_attempts < 5
+                and hmac.compare_digest(entry.token_hash, token_hash)
             )
+
+    def authentication_failed(self, session_id: UUID) -> int:
+        with self._lock:
+            entry = self._sessions.get(session_id)
+            if entry is None:
+                return 0
+            entry.failed_attempts = min(6, entry.failed_attempts + 1)
+            return entry.failed_attempts
 
     def shutdown(self) -> None:
         with self._lock:

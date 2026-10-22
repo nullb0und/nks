@@ -76,6 +76,7 @@ with open("/run/sa/probe", "w") as stream: stream.write("tmpfs")
     )
     assert (root_write.exit_code != 0) is read_only
     assert token not in rig.manager.logs(container_id)
+    assert token not in json.dumps(rig.docker.containers.get(container_id).attrs)
 
 
 def test_pids_limit_bounds_a_fork_bomb(managed_runtime: ManagedRuntime) -> None:

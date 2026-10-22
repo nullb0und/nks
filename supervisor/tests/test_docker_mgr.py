@@ -1,5 +1,9 @@
 """SDK fault injection and launch boundary tests; real hardening is tested in Docker."""
 
+import io
+import json
+import os
+import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -72,7 +76,18 @@ def test_create_contract_and_fresh_stop_cleanup(tmp_path: Path) -> None:
     assert "size=64m" in args["tmpfs"]["/tmp"] and "size=1m" in args["tmpfs"]["/run/sa"]
     assert args["ulimits"][0]["Name"] == "nofile"
     assert cfg.token not in repr(args)
-    client.containers.create.return_value.put_archive.assert_called_once()
+    archives = client.containers.create.return_value.put_archive.call_args_list
+    assert len(archives) == (2 if os.name == "posix" else 1)
+    if os.name == "posix":
+        assert archives[0].args[0] == "/sa-secrets"
+        with tarfile.open(fileobj=io.BytesIO(archives[0].args[1])) as tar:
+            for entry in tar.getmembers():
+                assert entry.uid == entry.gid == 10001
+                assert entry.mode == 0o600
+    assert cfg.token not in repr(mgr._records)
+    assert mgr._records[container_id].config.token == ""
+    assert cfg.token not in json.dumps(args)
+    client.containers.create.return_value.remove.reset_mock()
     mgr.start(container_id)
     container = client.containers.get.return_value
     container.status = "running"
@@ -123,6 +138,7 @@ def test_capability_override_and_readonly_are_explicit(tmp_path: Path) -> None:
     client.containers.get.return_value.remove.reset_mock()
     mgr.stop(container_id)
     client.containers.get.return_value.remove.assert_not_called()
+    assert not (tmp_path / "state" / str(cfg.session_id) / "token").exists()
     with pytest.raises(DockerFailure) as error:
         mgr.commit(container_id)
     assert error.value.code == DockerCode.NOT_SUPPORTED
@@ -229,3 +245,17 @@ def test_session_creation_waits_for_stop_and_retries_failed_stop(
         mgr.stop.side_effect = None
         assert client.post(base + "/stop", headers=auth).status_code == 200
         assert client.post("/sessions", headers=auth).status_code == 201
+
+
+@pytest.mark.parametrize("action", ["stop", "kill"])
+def test_failed_physical_stop_still_deletes_host_credentials(tmp_path: Path, action: str) -> None:
+    cfg = replace(config(tmp_path), fresh=False)
+    client = client_for(cfg)
+    mgr = DockerManager(tmp_path / "state", client=client)
+    container_id = mgr.create(cfg)
+    container = client.containers.get.return_value
+    container.status = "running"
+    getattr(container, action).side_effect = docker.errors.APIError("private daemon error")
+    with pytest.raises(DockerFailure):
+        getattr(mgr, action)(container_id)
+    assert not (tmp_path / "state" / str(cfg.session_id) / "token").exists()
