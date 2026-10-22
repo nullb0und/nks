@@ -148,7 +148,8 @@ Evaluation order for every event:
 
 ## 4. Localhost channel
 
-- WebSocket (JSON messages) on `127.0.0.1:<free port>`, one port per session, bound to loopback only, with a random 256-bit session token required on every message.
+- WebSocket (JSON messages), with a random 256-bit session token in the handshake header and its authorization rechecked before every message. [SA-10](docs/design/supervisor-sessions.md) assigns each session a distinct OS-selected loopback port, retains only the token hash, and rejects/logs missing or wrong credentials.
+- The [ADR-0006 platform adapter](docs/adr/ADR-0006-container-host-channel.md) uses a per-session Unix socket on native Linux and `127.0.0.1:<free port>` on Windows Desktop; no wildcard TCP bind is used.
 - Container reaches the host via `host.docker.internal` (Docker Desktop) or the host-gateway address (Linux). Linux binding to the bridge address vs a mounted Unix socket is decided in Spike A.
 - Message types: `model.request`, `file.request`, `file.submit`, `host.request`, `net.connect`, `exec.request`, `verdict`, `event`, `heartbeat`.
 - All envelopes carry `schema_version: 1`; typed payloads and shared examples are defined in the [v1 contract](schemas/README.md). Audit `event` messages go only to the trusted UI.

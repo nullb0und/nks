@@ -1,13 +1,16 @@
 """Authenticated control API and fail-closed SA-7 runtime WebSocket."""
 
 import asyncio
+import hashlib
 import json
+import logging
 import math
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, WebSocket
@@ -20,6 +23,7 @@ from starlette.websockets import WebSocketDisconnect
 from supervisor import __version__
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.runtime_v0 import SUBPROTOCOL, RuntimeConnection, RuntimeV0, envelope
 from supervisor.sessions import (
     CreatedSession,
@@ -29,7 +33,8 @@ from supervisor.sessions import (
     SessionNotFound,
 )
 
-MAX_MESSAGE_BYTES = 1024 * 1024
+security_log = logging.getLogger("supervisor.security")
+HEARTBEAT_TIMEOUT = 5.0
 
 
 class LaunchRequest(BaseModel):
@@ -75,6 +80,7 @@ def create_app(
     runtime_mock: bool = False,
     docker_manager: DockerManager | None = None,
     runtime_launch: RuntimeLaunch | None = None,
+    on_channel_event: Callable[[str, UUID, str], None] | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
@@ -86,9 +92,30 @@ def create_app(
     runtime_validator = message_validator(2)
     runtime = RuntimeV0(enabled=runtime_mock)
     channels: dict[UUID, set[WebSocket]] = {}
+    listeners: dict[UUID, SessionListener] = {}
+    used_ports: set[int] = set()
     containers: dict[UUID, str] = {}
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
+
+    def channel_event(kind: str, session_id: UUID, reason: str) -> None:
+        security_log.warning(
+            "%s session=%s reason=%s",
+            kind,
+            session_id,
+            reason,
+            extra={"event": kind, "session": str(session_id), "reason": reason},
+        )
+        if on_channel_event is not None:
+            with suppress(Exception):
+                on_channel_event(kind, session_id, reason)
+
+    def reject(session_id: UUID, reason: str) -> None:
+        security_log.warning(
+            "auth.failed transport=websocket session=%s reason=%s", session_id, reason
+        )
+        if manager.authentication_failed(session_id) == 5:
+            channel_event("auth.failed", session_id, "attempt_limit")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -102,6 +129,8 @@ def create_app(
                 pending = [channel for group in channels.values() for channel in group]
                 channels.clear()
             await _close_channels(pending)
+            await asyncio.gather(*(listener.close() for listener in listeners.values()))
+            listeners.clear()
             if docker_manager is not None:
                 for container_id in containers.values():
                     try:
@@ -116,6 +145,14 @@ def create_app(
     )
     bearer = HTTPBearer(auto_error=False)
 
+    @app.middleware("http")
+    async def protect_browser_boundary(request: Request, call_next: Any) -> Response:
+        if "origin" in request.headers or not expected_host(request.scope):
+            security_log.warning("auth.failed transport=http reason=invalid_origin_or_host")
+            return Response(status_code=403)
+        response: Response = await call_next(request)
+        return response
+
     @app.exception_handler(DockerFailure)
     async def docker_error(_request: Request, error: DockerFailure) -> JSONResponse:
         status = {"invalid_config": 422, "not_found": 404, "conflict": 409}.get(error.code, 503)
@@ -127,13 +164,16 @@ def create_app(
         )
 
     async def require_control(
+        request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> None:
         if (
             credentials is None
+            or len(request.headers.getlist("authorization")) != 1
             or not credentials.credentials.isascii()
             or not secrets.compare_digest(credentials.credentials, control_token)
         ):
+            security_log.warning("auth.failed transport=http reason=invalid_control_credential")
             raise HTTPException(
                 status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"}
             )
@@ -161,28 +201,49 @@ def create_app(
             if unsettled_containers:
                 raise SessionConflict("Retry stop or kill for the previous container first")
             created = manager.create()
-            if docker_manager is not None and runtime_launch is not None:
-                options = launch or LaunchRequest()
-                try:
+            session_id = created.id
+            listener: SessionListener | None = None
+            try:
+                listener = SessionListener(used_ports)
+                channel_socket = None
+                if runtime_launch is not None and runtime_launch.channel_socket is not None:
+                    channel_socket = (
+                        runtime_launch.channel_socket.parent / created.id.hex[:16] / "c"
+                    )
+                await listener.start(
+                    app, session_id, channel_socket, lambda reason: reject(session_id, reason)
+                )
+                created = created.model_copy(update={"runtime_port": listener.port})
+                if docker_manager is not None and runtime_launch is not None:
+                    options = launch or LaunchRequest()
+                    endpoint = urlsplit(runtime_launch.channel_base_url)
+                    host = endpoint.hostname or "host.docker.internal"
+                    if ":" in host:
+                        host = f"[{host}]"
                     config = ContainerConfig(
                         session_id=created.id,
                         image=options.image or runtime_launch.image,
                         runtime_dir=runtime_launch.runtime_dir,
                         token=created.runtime_token,
-                        channel_url=f"{runtime_launch.channel_base_url.rstrip('/')}/sessions/{created.id}/ws",
+                        channel_url=f"ws://{host}:{listener.port}/sessions/{created.id}/ws",
                         fresh=options.fresh,
                         read_only=options.read_only,
                         mem_limit=options.mem_limit,
-                        channel_socket=runtime_launch.channel_socket,
+                        channel_socket=channel_socket,
                         network=runtime_launch.network,
                     )
                     containers[created.id] = await asyncio.to_thread(docker_manager.create, config)
-                except Exception:
-                    manager.transition(created.id, "stop")
-                    raise
-            elif launch is not None:
+                elif launch is not None:
+                    raise HTTPException(
+                        status_code=409, detail="Docker lifecycle is not configured"
+                    )
+            except BaseException:
                 manager.transition(created.id, "stop")
-                raise HTTPException(status_code=409, detail="Docker lifecycle is not configured")
+                if listener is not None:
+                    await listener.close()
+                raise
+            listeners[created.id] = listener
+            used_ports.add(listener.port)
             return created
 
     @api.get("", response_model=list[Session])
@@ -195,16 +256,20 @@ def create_app(
 
     async def transition(session_id: UUID, action: str) -> Session:
         pending: list[WebSocket] = []
+        listener: SessionListener | None = None
         try:
             async with gate:
                 stopping = action in {"stop", "kill"}
                 session = manager.transition(session_id, "stop" if stopping else action)
+                if stopping:
+                    listener = listeners.pop(session_id, None)
                 container_id = containers.get(session_id)
                 if action == "start" and docker_manager is not None and container_id is not None:
                     try:
                         await asyncio.to_thread(docker_manager.start, container_id)
                     except DockerFailure:
                         manager.transition(session_id, "stop")
+                        listener = listeners.pop(session_id, None)
                         unsettled_containers.add(session_id)
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.remove, container_id, force=True)
@@ -229,6 +294,8 @@ def create_app(
                     unsettled_containers.discard(session_id)
         finally:
             await _close_channels(pending)
+            if listener is not None:
+                await listener.close()
         return session
 
     @api.post("/{session_id}/start", response_model=Session)
@@ -316,24 +383,57 @@ def create_app(
         scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
         offered = websocket.headers.get("sec-websocket-protocol", "")
         version2 = SUBPROTOCOL in [item.strip() for item in offered.split(",")]
-        if websocket.headers.get("origin") is not None or scheme.lower() != "bearer":
+        if (
+            websocket.headers.get("origin") is not None
+            or not expected_host(
+                websocket.scope,
+                {f"host.docker.internal:{listener.port}" for listener in listeners.values()},
+            )
+            or websocket.scope.get("query_string")
+            or len(websocket.headers.getlist("authorization")) != 1
+            or scheme.lower() != "bearer"
+        ):
+            reject(session_id, "invalid_handshake")
             await websocket.close(code=1008)
             return
         async with gate:
             if not manager.authorize(session_id, token):
+                reject(session_id, "invalid_runtime_credential")
                 await websocket.close(code=1008)
                 return
-            if version2 and session_id in runtime.active:
+            if channels.get(session_id):
+                reject(session_id, "runtime_already_connected")
                 await websocket.close(code=1008)
                 return
             await websocket.accept(subprotocol=SUBPROTOCOL if version2 else None)
             channels.setdefault(session_id, set()).add(websocket)
             if version2:
                 runtime.active[session_id] = RuntimeConnection(websocket)
+        credential_hash = hashlib.sha256(token.encode()).digest()
+        websocket.scope["headers"][:] = [
+            (name, value)
+            for name, value in websocket.scope["headers"]
+            if name.lower() != b"authorization"
+        ]
+        del token
+        loop = asyncio.get_running_loop()
+        last_heartbeat = loop.time()
         try:
             while True:
-                frame = await websocket.receive()
+                try:
+                    frame = await asyncio.wait_for(
+                        websocket.receive(),
+                        max(0, last_heartbeat + HEARTBEAT_TIMEOUT - loop.time()),
+                    )
+                except TimeoutError:
+                    channel_event("connection.dead", session_id, "heartbeat_timeout")
+                    await websocket.close(code=1008)
+                    return
                 if frame["type"] == "websocket.disconnect":
+                    return
+                if not manager.authorize_hash(session_id, credential_hash):
+                    reject(session_id, "revoked_runtime_credential")
+                    await websocket.close(code=1008)
                     return
                 text = frame.get("text")
                 if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
@@ -356,7 +456,8 @@ def create_app(
                 async with gate:
                     # Authentication remains bound to the connection and is rechecked
                     # against current session state before handling every message.
-                    if not manager.authorize(session_id, token):
+                    if not manager.authorize_hash(session_id, credential_hash):
+                        reject(session_id, "revoked_runtime_credential")
                         raise ValueError("Session is no longer active")
                     if version2:
                         if kind == "model.request" and manager.get(session_id).state != "running":
@@ -371,7 +472,11 @@ def create_app(
                                 container_id = containers.get(session_id)
                                 if container_id is not None:
                                     await asyncio.to_thread(docker_manager.mark_ready, container_id)
+                        if kind == "heartbeat":
+                            last_heartbeat = loop.time()
                         continue
+                    if kind == "heartbeat":
+                        last_heartbeat = loop.time()
                     if kind in REQUEST_TYPES:
                         # No policy/broker exists in SA-9: nothing is executed.
                         await websocket.send_json(
@@ -385,6 +490,9 @@ def create_app(
                             }
                         )
         except (ValueError, ValidationError, RecursionError, UnicodeError, TimeoutError):
+            security_log.warning(
+                "message_rejected transport=websocket session=%s reason=invalid_message", session_id
+            )
             with suppress(RuntimeError, WebSocketDisconnect):
                 await websocket.close(code=1008)
         except WebSocketDisconnect:

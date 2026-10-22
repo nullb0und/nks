@@ -59,12 +59,17 @@ def live_supervisor() -> Iterator[tuple[httpx.Client, int]]:
 def test_real_runtime_heartbeat_echo_and_stop(
     binary: Path, live_supervisor: tuple[httpx.Client, int], tmp_path: Path, action: str
 ) -> None:
-    client, port = live_supervisor
+    client, _port = live_supervisor
     session = client.post("/sessions", headers=AUTH).json()
     base = f"/sessions/{session['id']}"
     assert client.post(base + "/start", headers=AUTH).status_code == 200
     (tmp_path / "config.json").write_text(
-        json.dumps({"session": session["id"], "channel_url": f"ws://127.0.0.1:{port}{base}/ws"}),
+        json.dumps(
+            {
+                "session": session["id"],
+                "channel_url": f"ws://127.0.0.1:{session['runtime_port']}{base}/ws",
+            }
+        ),
         encoding="utf-8",
     )
     (tmp_path / "token").write_text(session["runtime_token"], encoding="utf-8")

@@ -166,18 +166,19 @@ def test_heartbeat_and_pause_resume_on_open_channel(client: TestClient) -> None:
             assert ws.receive_json()["payload"]["allow"] is False
 
 
-def test_stop_closes_all_runtime_channels_and_revokes_old_token(client: TestClient) -> None:
+def test_stop_closes_runtime_channel_and_revokes_old_token(client: TestClient) -> None:
     session = start(client)
     path = f"/sessions/{session['id']}/ws"
-    with (
-        client.websocket_connect(path, headers=runtime_auth(session)) as first,
-        client.websocket_connect(path, headers=runtime_auth(session)) as second,
-    ):
+    with client.websocket_connect(path, headers=runtime_auth(session)) as first:
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(path, headers=runtime_auth(session)),
+        ):
+            pytest.fail("A second runtime connection was accepted")
         assert client.post(f"/sessions/{session['id']}/stop").status_code == 200
-        for ws in (first, second):
-            with pytest.raises(WebSocketDisconnect) as error:
-                ws.receive_json()
-            assert error.value.code == 1000
+        with pytest.raises(WebSocketDisconnect) as error:
+            first.receive_json()
+        assert error.value.code == 1000
     with (
         pytest.raises(WebSocketDisconnect),
         client.websocket_connect(path, headers=runtime_auth(session)),

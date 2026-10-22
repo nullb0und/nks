@@ -10,8 +10,10 @@ from pathlib import Path
 
 import uvicorn
 
-from supervisor.app import MAX_MESSAGE_BYTES, create_app
+from supervisor.app import create_app
 from supervisor.docker_mgr import DockerManager, RuntimeLaunch
+from supervisor.listeners import MAX_MESSAGE_BYTES, bind_loopback
+from supervisor.private_files import private_directory
 
 
 def main() -> None:
@@ -23,7 +25,9 @@ def main() -> None:
     parser.add_argument("--runtime-dir", type=Path, help="Dedicated directory containing agent")
     parser.add_argument("--state-dir", type=Path, help="Private per-session state directory")
     parser.add_argument("--image", default="ubuntu:24.04")
-    parser.add_argument("--channel-socket", type=Path, help="Linux container channel socket path")
+    parser.add_argument(
+        "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"
+    )
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
@@ -34,33 +38,20 @@ def main() -> None:
         parser.error("--channel-socket requires a Linux runtime configuration")
 
     with ExitStack() as stack:
-        listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        listener.bind(("127.0.0.1", args.port))
+        listener = stack.enter_context(bind_loopback(args.port))
         listeners = [listener]
         docker_manager = None
         runtime_launch = None
         if args.runtime_dir is not None:
             state_dir = args.state_dir.resolve()
-            state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            state_dir.chmod(0o700)
+            private_directory(state_dir)
             channel_socket = None
             if os.name == "posix":
-                channel_socket = (args.channel_socket or state_dir / "channel.sock").resolve()
-                if channel_socket.exists():
-                    parser.error(
-                        "Channel socket already exists; check for an active supervisor first"
-                    )
-                unix = stack.enter_context(
-                    socket.socket(socket.AddressFamily["AF_UNIX"], socket.SOCK_STREAM)
-                )
-                unix.bind(str(channel_socket))
-                # The private host parent protects this file; the mounted socket
-                # must permit the fixed non-root UID in an arbitrary guest image.
-                channel_socket.chmod(0o666)
-                stack.callback(channel_socket.unlink, missing_ok=True)
-                listeners.append(unix)
+                # A template parent; each session creates/remounts its own inode.
+                channel_socket = (
+                    args.channel_socket or state_dir / "channels" / "channel.sock"
+                ).resolve()
+                private_directory(channel_socket.parent)
             docker_manager = DockerManager(state_dir)
             runtime_launch = RuntimeLaunch(
                 runtime_dir=args.runtime_dir.resolve(),

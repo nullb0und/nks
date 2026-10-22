@@ -1,5 +1,6 @@
 """Lifecycle transitions, immutable snapshots and the single-session invariant."""
 
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
@@ -74,6 +75,11 @@ def test_tokens_are_scoped_revoked_and_never_in_snapshots() -> None:
     manager = SessionManager()
     first = manager.create()
     assert len(first.runtime_token) == 43
+    assert (
+        manager._sessions[first.id].token_hash
+        == hashlib.sha256(first.runtime_token.encode()).digest()
+    )
+    assert not hasattr(manager._sessions[first.id], "token")
     assert not manager.authorize(first.id, first.runtime_token)
     manager.transition(first.id, "start")
     assert manager.authorize(first.id, first.runtime_token)
