@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from supervisor.app import create_app
 from supervisor.listeners import SessionListener, bind_loopback
-from supervisor.private_files import private_directory, private_file
+from supervisor.private_files import _user_sid, private_directory, private_file
 from supervisor.sessions import SessionManager
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
 from websockets.sync.client import connect
@@ -299,4 +299,23 @@ def test_token_file_is_private_and_cannot_overwrite_an_existing_file(tmp_path: P
         )
         descriptor = acl.read_text(encoding="utf-16-le")
         assert len(re.findall(r"\(A;", descriptor)) == 1
-        assert "S-1-5-21-" in descriptor
+        sddl = next(line for line in descriptor.splitlines() if line.startswith("D:"))
+        assert sddl.startswith("D:P")
+        # Windows may serialize well-known accounts using aliases (e.g. LA).
+        # Resolve the actual SID rather than assuming its textual representation.
+        identity = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[System.Security.AccessControl.RawSecurityDescriptor]::new("
+                "$env:SA10_TEST_ACL).DiscretionaryAcl[0].SecurityIdentifier.Value",
+            ],
+            env={**os.environ, "SA10_TEST_ACL": sddl},
+            check=True,
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert identity.stdout.strip() == _user_sid()
