@@ -72,7 +72,9 @@ with open("/run/sa/probe", "w") as stream: stream.write("tmpfs")
     result = rig.docker.containers.get(container_id).exec_run(["python3", "-c", code])
     assert result.exit_code == 0, result.output
     root_write = rig.docker.containers.get(container_id).exec_run(
-        ["python3", "-c", 'open("/home/sa/root-layer-probe", "w").write("ok")']
+        # /var/tmp is writable by the runtime UID and belongs to the root
+        # filesystem, unlike the /tmp and /workspace mounts.
+        ["python3", "-c", 'open("/var/tmp/root-layer-probe", "w").write("ok")']
     )
     assert (root_write.exit_code != 0) is read_only
     assert token not in rig.manager.logs(container_id)
@@ -148,9 +150,10 @@ def test_startup_cleanup_removes_managed_orphan_but_keeps_unrelated_container(
     rig = managed_runtime
     base, container_id, _ = rig.create("ubuntu-python", fresh=True)
     rig.start(base)
-    unrelated = rig.docker.containers.create(
-        "alpine:3.22", ["true"], name="sa-control-" + uuid4().hex
-    )
+    # Reuse the image already provisioned for this session; the control
+    # container needs no managed labels or extra registry dependency.
+    image = rig.docker.containers.get(container_id).image.id
+    unrelated = rig.docker.containers.create(image, ["true"], name="sa-control-" + uuid4().hex)
     try:
         restart = DockerManager(rig.manager.state_dir, client=rig.docker)
         assert container_id in restart.cleanup_orphans()

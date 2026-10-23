@@ -231,6 +231,9 @@ jobs:
       - name: Build test images
         run: bash infra/dev/build-images.sh
 
+      - name: Build selectable catalog images
+        run: bash infra/dev/build-catalog.sh
+
       - name: Docker-dependent tests (harness + e2e)
         env:
           SA_AGENT_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent

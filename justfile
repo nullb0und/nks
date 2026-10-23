@@ -107,5 +107,5 @@ test: py-test rust-test ui-test
 build: rust-build ui-build
 
 # Run all Docker-dependent tests (harness + e2e; requires Docker, Linux or WSL2)
-e2e: images-build
+e2e: images-build catalog-build
     uv run pytest tests/harness tests/e2e -m docker
