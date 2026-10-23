@@ -184,7 +184,7 @@ class _Record:
 class RuntimeLaunch:
     runtime_dir: Path
     channel_base_url: str
-    image: str = "ubuntu:24.04"
+    image_id: str = "ubuntu-python"
     channel_socket: Path | None = None
     network: str = "bridge"
 

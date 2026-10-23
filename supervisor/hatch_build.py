@@ -19,3 +19,15 @@ class CustomBuildHook(BuildHookInterface):
         for schema in schemas:
             relative = schema.relative_to(schema_dir).as_posix()
             build_data["force_include"][str(schema)] = f"{prefix}/{relative}"
+
+        catalog = Path(self.root) / "infra" / "docker" / "catalog.yaml"
+        if not catalog.is_file():
+            catalog = Path(self.root).parent / "infra" / "docker" / "catalog.yaml"
+        if not catalog.is_file():
+            raise RuntimeError("Image catalog is missing")
+        destination = (
+            "supervisor/_catalog.yaml"
+            if self.target_name != "sdist"
+            else "infra/docker/catalog.yaml"
+        )
+        build_data["force_include"][str(catalog)] = destination

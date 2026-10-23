@@ -47,7 +47,7 @@ continues to work when no Docker launch configuration is supplied to the app.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `POST /sessions` | Reserve one session and create its container; optional image/fresh/read_only/mem_limit body |
+| `POST /sessions` | Reserve one session and create its container; optional `image_id`/fresh/read_only/mem_limit body |
 | `POST /sessions/{id}/start` | Start the mounted runtime; startup readiness is confirmed by its first valid heartbeat |
 | `POST /sessions/{id}/stop` | Revoke runtime credential, send stop, SIGTERM container and force kill after at most 10 s |
 | `POST /sessions/{id}/kill` | Revoke credential and force termination |
@@ -114,6 +114,7 @@ Run the real probes only against the labelled test containers:
 
 ```sh
 bash infra/dev/build-images.sh
+bash infra/dev/build-catalog.sh
 SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" \
   uv run pytest tests/harness tests/e2e -m docker
 ```

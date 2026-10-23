@@ -28,9 +28,9 @@ class ManagedRuntime:
     ids: list[str] = field(default_factory=list)
     volume_names: list[str] = field(default_factory=list)
 
-    def create(self, image: str, **options: Any) -> tuple[str, str, str]:
+    def create(self, image_id: str, **options: Any) -> tuple[str, str, str]:
         response = self.client.post(
-            "/sessions", headers=AUTH, json={"image": image, "fresh": False, **options}
+            "/sessions", headers=AUTH, json={"image_id": image_id, "fresh": False, **options}
         )
         assert response.status_code == 201, response.text
         session = response.json()

@@ -1,4 +1,4 @@
-"""Five unmodified images launched through SA-9 + production SA-11 + SA-12."""
+"""Catalog images launched through SA-9 + production SA-11 + SA-12."""
 
 import json
 
@@ -8,11 +8,9 @@ from e2e.runtime_fixture import AUTH, wait_stats
 
 pytestmark = pytest.mark.docker
 IMAGES = [
-    "ubuntu:24.04",
-    "alpine:3.22",
-    "debian:12-slim",
-    "python:3.12-slim",
-    "gcr.io/distroless/static-debian12:nonroot",
+    "ubuntu-python",
+    "node",
+    "build-tools",
 ]
 
 

@@ -35,7 +35,7 @@ jobs:
           SA_AGENT_BINARY="$binary" uv run pytest tests/e2e/test_agent_native.py
 
   static:
-    name: static musl and five-image compatibility
+    name: static musl and catalog image compatibility
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -65,7 +65,9 @@ jobs:
           if-no-files-found: error
       - name: Build SA-2 hardening test images
         run: bash infra/dev/build-images.sh
-      - name: Production lifecycle, hardening and five-image compatibility
+      - name: Build selectable catalog images
+        run: bash infra/dev/build-catalog.sh
+      - name: Production lifecycle, hardening and catalog compatibility
         run: |
           docker info
           SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" uv run pytest tests/harness tests/e2e -m docker --junitxml=artifacts/runtime-tests.xml

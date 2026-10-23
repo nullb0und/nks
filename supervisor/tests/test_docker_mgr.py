@@ -209,6 +209,29 @@ def test_supervisor_uses_lifecycle_and_sanitizes_create_failures(tmp_path: Path)
         mgr.stop.assert_called_with("managed-id")
 
 
+def test_session_creation_resolves_only_catalog_image_ids(tmp_path: Path) -> None:
+    mgr = MagicMock(spec=DockerManager)
+    mgr.create.return_value = "managed-id"
+    launch = RuntimeLaunch(tmp_path, "ws://host.docker.internal:1234")
+    auth = {"Authorization": "Bearer control"}
+    with TestClient(create_app("control", docker_manager=mgr, runtime_launch=launch)) as client:
+        unknown = client.post("/sessions", headers=auth, json={"image_id": "registry.example/evil"})
+        assert unknown.status_code == 422
+        assert unknown.json()["detail"] == "Unknown image ID"
+        mgr.create.assert_not_called()
+
+        arbitrary_reference = client.post(
+            "/sessions", headers=auth, json={"image": "registry.example/evil:latest"}
+        )
+        assert arbitrary_reference.status_code == 422
+        mgr.create.assert_not_called()
+
+        response = client.post("/sessions", headers=auth, json={"image_id": "node"})
+        assert response.status_code == 201
+        cfg = mgr.create.call_args.args[0]
+        assert cfg.image == "saw/node:1.0.0"
+
+
 def test_session_creation_waits_for_stop_and_retries_failed_stop(
     tmp_path: Path,
 ) -> None:
