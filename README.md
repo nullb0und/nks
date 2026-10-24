@@ -134,7 +134,7 @@ Evaluation order for every event:
 
 ### 3.6 Container and agent runtime
 
-- Catalog images (Ubuntu+Python, Node, build tools, ML stack). The app injects a static agent runtime binary and the sentinel into any image at start (bind-mounted read-only), so images stay plain.
+- Catalog images (Ubuntu+Python, Node, build tools; ML stack is future scope). Build the v1 catalog with `bash infra/dev/build-catalog.sh`; the app injects a static agent runtime binary and the sentinel into any image at start (bind-mounted read-only), so images stay plain.
 - Hardening: non-root agent user, `no_new_privs`, all capabilities dropped, resource limits, no Docker socket, no privileged mode. SA-11's MVP uses a writable root by default for user-owned installs/state, with an explicit `read_only` switch; the Sprint 1 harness remains read-only. See the [Docker lifecycle guide](docs/runbooks/docker-lifecycle.md) for enforced flags and limits.
 - Agent loop: model call (via proxy) -> tool calls -> results -> repeat. Tools: shell, file request/submit, host request, HTTP.
 - State: container is committed or kept stopped between sessions by default. Toggle for fresh.

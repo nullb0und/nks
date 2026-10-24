@@ -24,7 +24,7 @@ def main() -> None:
     )
     parser.add_argument("--runtime-dir", type=Path, help="Dedicated directory containing agent")
     parser.add_argument("--state-dir", type=Path, help="Private per-session state directory")
-    parser.add_argument("--image", default="ubuntu:24.04")
+    parser.add_argument("--image-id", default="ubuntu-python")
     parser.add_argument(
         "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"
     )
@@ -56,7 +56,7 @@ def main() -> None:
             runtime_launch = RuntimeLaunch(
                 runtime_dir=args.runtime_dir.resolve(),
                 channel_base_url=f"ws://host.docker.internal:{listener.getsockname()[1]}",
-                image=args.image,
+                image_id=args.image_id,
                 channel_socket=channel_socket,
                 network="none" if channel_socket is not None else "bridge",
             )

@@ -22,6 +22,7 @@ dev = [
     "rfc3339-validator>=0.1.4,<1",
     "types-jsonschema>=4.23,<5",
     "httpx2>=2,<3",
+    "types-PyYAML>=6.0,<7",
 ]
 
 [tool.uv]

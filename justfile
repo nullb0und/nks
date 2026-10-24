@@ -84,6 +84,10 @@ schema-check:
 images-build:
     bash infra/dev/build-images.sh
 
+# Build selectable catalog images (requires Docker)
+catalog-build:
+    bash infra/dev/build-catalog.sh
+
 # Run the Docker harness smoke tests (starts and removes containers)
 test-docker: images-build
     uv run pytest tests/harness -m docker
@@ -103,5 +107,5 @@ test: py-test rust-test ui-test
 build: rust-build ui-build
 
 # Run all Docker-dependent tests (harness + e2e; requires Docker, Linux or WSL2)
-e2e: images-build
+e2e: images-build catalog-build
     uv run pytest tests/harness tests/e2e -m docker

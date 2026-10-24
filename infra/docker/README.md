@@ -1,12 +1,20 @@
-# infra/docker (planned)
+# infra/docker image catalog
 
-Dockerfiles land here with Spike A/B and the container stories (README §3.6):
+This directory contains the three selectable v1 catalog images and their
+metadata in [`catalog.yaml`](catalog.yaml):
 
-- **Catalog images** — Ubuntu+Python, Node, build tools, ML stack. Kept plain;
-  the app injects the static agent runtime binary and sentinel at start
-  (bind-mounted read-only).
-- **Hardened runtime image** — non-root agent user, `no_new_privs`, caps
-  dropped, read-only root where possible, resource limits, no Docker socket.
+- `ubuntu-python/` — Ubuntu 24.04 and Python 3.12.
+- `node/` — Node.js 22 on Debian Bookworm slim.
+- `build-tools/` — general native tooling: GCC/G++, make, Git and pkg-config.
 
-Until then this directory is a placeholder. The smaller *test* images used by
-the Docker harness today live in [`../images/`](../images/).
+Base images are pinned by digest and Ubuntu packages come from a dated snapshot
+with explicit versions. Rebuild all three from the repository root with:
+
+```sh
+bash infra/dev/build-catalog.sh
+```
+
+The outputs are tagged `saw/<catalog-id>:1.0.0`, matching the metadata. The
+smaller `sa-test-*` harness images live in [`../images/`](../images/) and are
+built separately with `bash infra/dev/build-images.sh`. Catalog images remain
+plain; the supervisor mounts the static runtime separately at session start.

@@ -8,6 +8,6 @@ Development infrastructure: dev scripts, Dockerfiles, CI helpers.
   `run-hardened.sh` (hardened container flags, reused by SA-3/SA-4)
 - `images/` — test images for the Docker harness (`sa-test-ubuntu`,
   `sa-test-alpine`); setup guide: [docs/dev-setup.md](../docs/dev-setup.md)
-- `docker/` — Dockerfiles for the agent catalog images and the hardened runtime
-  image (land with Spike A/B and the container stories; see README §3.6)
+- `docker/` — selectable catalog Dockerfiles and their YAML metadata; build
+  them with `bash infra/dev/build-catalog.sh` (README §3.6)
 - `ci/` — CI helper scripts, if any grow beyond what fits in the workflow files

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketDisconnect
 
 from supervisor import __version__
+from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
@@ -39,7 +40,7 @@ HEARTBEAT_TIMEOUT = 5.0
 
 class LaunchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    image: str | None = Field(default=None, min_length=1, max_length=255)
+    image_id: str | None = Field(default=None, min_length=1, max_length=63)
     fresh: bool = True
     read_only: bool = False
     mem_limit: str = Field(default="2g", pattern=r"^[1-9][0-9]{0,4}[mMgG]$")
@@ -80,6 +81,7 @@ def create_app(
     runtime_mock: bool = False,
     docker_manager: DockerManager | None = None,
     runtime_launch: RuntimeLaunch | None = None,
+    image_catalog: ImageCatalog | None = None,
     on_channel_event: Callable[[str, UUID, str], None] | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
@@ -87,6 +89,7 @@ def create_app(
         raise ValueError("A nonempty ASCII control token is required")
     if (docker_manager is None) != (runtime_launch is None):
         raise ValueError("Docker manager and runtime launch settings must be supplied together")
+    catalog = image_catalog or ImageCatalog.load()
     manager = sessions if sessions is not None else SessionManager()
     validator = message_validator()
     runtime_validator = message_validator(2)
@@ -216,13 +219,18 @@ def create_app(
                 created = created.model_copy(update={"runtime_port": listener.port})
                 if docker_manager is not None and runtime_launch is not None:
                     options = launch or LaunchRequest()
+                    image_id = options.image_id or runtime_launch.image_id
+                    try:
+                        image = catalog.resolve(image_id)
+                    except KeyError:
+                        raise HTTPException(status_code=422, detail="Unknown image ID") from None
                     endpoint = urlsplit(runtime_launch.channel_base_url)
                     host = endpoint.hostname or "host.docker.internal"
                     if ":" in host:
                         host = f"[{host}]"
                     config = ContainerConfig(
                         session_id=created.id,
-                        image=options.image or runtime_launch.image,
+                        image=image.image,
                         runtime_dir=runtime_launch.runtime_dir,
                         token=created.runtime_token,
                         channel_url=f"ws://{host}:{listener.port}/sessions/{created.id}/ws",

@@ -1,0 +1,17 @@
+version: 1
+images:
+  - id: ubuntu-python
+    name: Ubuntu + Python
+    description: Ubuntu 24.04 with Python 3.12 for general scripting and development.
+    dockerfile: ubuntu-python/Dockerfile
+    image: saw/ubuntu-python:1.0.0
+  - id: node
+    name: Node.js
+    description: Node.js 22 on Debian Bookworm slim.
+    dockerfile: node/Dockerfile
+    image: saw/node:1.0.0
+  - id: build-tools
+    name: Native build tools
+    description: Ubuntu 24.04 with GCC, G++, make, Git and pkg-config.
+    dockerfile: build-tools/Dockerfile
+    image: saw/build-tools:1.0.0

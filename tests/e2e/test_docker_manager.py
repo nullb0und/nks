@@ -47,7 +47,7 @@ def test_flags_uid_mount_sysctl_and_writable_layer(
     managed_runtime: ManagedRuntime, read_only: bool
 ) -> None:
     rig = managed_runtime
-    base, container_id, token = rig.create("sa-test-ubuntu:latest", read_only=read_only)
+    base, container_id, token = rig.create("ubuntu-python", read_only=read_only)
     assert rig.start(base) < 3
     inspect_flags(rig, container_id, read_only=read_only)
     code = r"""
@@ -72,7 +72,9 @@ with open("/run/sa/probe", "w") as stream: stream.write("tmpfs")
     result = rig.docker.containers.get(container_id).exec_run(["python3", "-c", code])
     assert result.exit_code == 0, result.output
     root_write = rig.docker.containers.get(container_id).exec_run(
-        ["python3", "-c", 'open("/home/sa/root-layer-probe", "w").write("ok")']
+        # /var/tmp is writable by the runtime UID and belongs to the root
+        # filesystem, unlike the /tmp and /workspace mounts.
+        ["python3", "-c", 'open("/var/tmp/root-layer-probe", "w").write("ok")']
     )
     assert (root_write.exit_code != 0) is read_only
     assert token not in rig.manager.logs(container_id)
@@ -81,7 +83,7 @@ with open("/run/sa/probe", "w") as stream: stream.write("tmpfs")
 
 def test_pids_limit_bounds_a_fork_bomb(managed_runtime: ManagedRuntime) -> None:
     rig = managed_runtime
-    base, container_id, _ = rig.create("sa-test-ubuntu:latest")
+    base, container_id, _ = rig.create("ubuntu-python")
     rig.start(base)
     # Bounded probe: at most 300 attempts, children only sleep, parent always
     # kills/reaps them. The real cgroup pids_limit=256 stops growth first.
@@ -115,7 +117,7 @@ finally:
 
 def test_oom_kill_produces_a_typed_event(managed_runtime: ManagedRuntime) -> None:
     rig = managed_runtime
-    base, container_id, _ = rig.create("sa-test-ubuntu:latest", mem_limit="64m")
+    base, container_id, _ = rig.create("ubuntu-python", mem_limit="64m")
     rig.start(base)
     since = int(time.time()) - 1
     result = rig.docker.containers.get(container_id).exec_run(
@@ -130,7 +132,7 @@ def test_fresh_stop_removes_container_workspace_and_session_files(
     managed_runtime: ManagedRuntime,
 ) -> None:
     rig = managed_runtime
-    base, container_id, _ = rig.create("alpine:3.22", fresh=True)
+    base, container_id, _ = rig.create("ubuntu-python", fresh=True)
     rig.start(base)
     session = base.rsplit("/", 1)[1]
     assert rig.client.post(base + "/stop", headers=AUTH).status_code == 200
@@ -146,11 +148,12 @@ def test_startup_cleanup_removes_managed_orphan_but_keeps_unrelated_container(
     managed_runtime: ManagedRuntime,
 ) -> None:
     rig = managed_runtime
-    base, container_id, _ = rig.create("alpine:3.22", fresh=True)
+    base, container_id, _ = rig.create("ubuntu-python", fresh=True)
     rig.start(base)
-    unrelated = rig.docker.containers.create(
-        "alpine:3.22", ["true"], name="sa-control-" + uuid4().hex
-    )
+    # Reuse the image already provisioned for this session; the control
+    # container needs no managed labels or extra registry dependency.
+    image = rig.docker.containers.get(container_id).image.id
+    unrelated = rig.docker.containers.create(image, ["true"], name="sa-control-" + uuid4().hex)
     try:
         restart = DockerManager(rig.manager.state_dir, client=rig.docker)
         assert container_id in restart.cleanup_orphans()
@@ -163,7 +166,7 @@ def test_startup_cleanup_removes_managed_orphan_but_keeps_unrelated_container(
 
 def test_stop_forces_kill_after_requested_grace(managed_runtime: ManagedRuntime) -> None:
     rig = managed_runtime
-    base, container_id, _ = rig.create("alpine:3.22")
+    base, container_id, _ = rig.create("ubuntu-python")
     rig.start(base)
     container = rig.docker.containers.get(container_id)
     container.kill(signal="SIGSTOP")
