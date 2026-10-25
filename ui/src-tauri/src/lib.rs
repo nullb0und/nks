@@ -31,6 +31,7 @@ pub fn run() {
         }))
         // Shell tracks JS-spawned children and kills them on RunEvent::Exit.
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_http::init())
         .run(context)
         .expect("error while running tauri application");
 }

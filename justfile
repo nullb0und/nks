@@ -66,6 +66,15 @@ ui-test:
     pnpm install --frozen-lockfile
     pnpm test
 
+# Build the production Python supervisor sidecar for this native target
+sidecar-build:
+    uv run --project . --python 3.12 --with pyinstaller==6.22.3 python infra/dev/build_supervisor_sidecar.py
+
+# Run Tauri in dev mode (build the sidecar first with `just sidecar-build`)
+[working-directory: 'ui']
+ui-dev:
+    pnpm tauri dev
+
 # Build the UI (tsc + vite)
 [working-directory: 'ui']
 ui-build:

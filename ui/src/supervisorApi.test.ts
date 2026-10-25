@@ -36,8 +36,13 @@ describe('supervisor HTTP client', () => {
     await expect(client.listSessions()).resolves.toEqual([])
 
     const [url, init] = fetcher.mock.calls[0]
+    const sentHeaders = new Headers(init?.headers)
     expect(url).toBe('http://127.0.0.1:51234/sessions')
-    expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${token}`)
+    expect([...sentHeaders.entries()]).toEqual([
+      ['authorization', `Bearer ${token}`],
+      ['origin', ''],
+    ])
+    expect(init).toMatchObject({ maxRedirections: 0 })
     expect(String(url)).not.toContain(token)
   })
 
@@ -50,6 +55,7 @@ describe('supervisor HTTP client', () => {
     const [url, init] = fetcher.mock.calls[0]
     expect(url).toBe('http://127.0.0.1:4000/health')
     expect(new Headers(init?.headers).has('Authorization')).toBe(false)
+    expect(new Headers(init?.headers).get('Origin')).toBe('')
   })
 
   it('turns HTTP failures into errors with their status code', async () => {
@@ -67,12 +73,13 @@ describe('supervisor HTTP client', () => {
 
   it('reports connection failures with status zero', async () => {
     const client = new SupervisorApiClient(4000, token, async () => {
-      throw new TypeError('network down')
+      throw new TypeError('connection refused')
     })
 
     await expect(client.listSessions()).rejects.toMatchObject({
       name: 'SupervisorApiError',
       status: 0,
+      message: 'Could not reach the supervisor: TypeError: connection refused',
     })
   })
 })

@@ -1,3 +1,5 @@
+import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
+
 export interface Ready {
   port: number
   token: string
@@ -47,7 +49,10 @@ export function parseReady(line: string): Ready {
   return ready as Ready
 }
 
-export type Fetcher = typeof fetch
+export type Fetcher = (
+  input: RequestInfo | URL,
+  init?: RequestInit & { maxRedirections?: number },
+) => Promise<Response>
 
 export class SupervisorApiClient {
   private readonly baseUrl: string
@@ -55,7 +60,7 @@ export class SupervisorApiClient {
   constructor(
     port: number,
     private readonly token: string,
-    private readonly fetcher: Fetcher = fetch,
+    private readonly fetcher: Fetcher = tauriFetch,
   ) {
     this.baseUrl = `http://127.0.0.1:${port}`
   }
@@ -70,6 +75,9 @@ export class SupervisorApiClient {
 
   private async request<T = void>(path: string, options: { auth?: boolean } = {}): Promise<T> {
     const headers = new Headers()
+    // The HTTP plugin derives Origin from the webview unless unsafe-headers
+    // is enabled and Origin is explicitly empty; its Rust side then removes it.
+    headers.set('Origin', '')
     if (options.auth !== false) headers.set('Authorization', `Bearer ${this.token}`)
 
     let response: Response
@@ -77,9 +85,10 @@ export class SupervisorApiClient {
       response = await this.fetcher(`${this.baseUrl}${path}`, {
         method: 'GET',
         headers,
+        maxRedirections: 0,
       })
-    } catch {
-      throw new SupervisorApiError('Could not reach the supervisor', 0)
+    } catch (error) {
+      throw new SupervisorApiError(`Could not reach the supervisor: ${String(error)}`, 0)
     }
     if (!response.ok) {
       throw new SupervisorApiError(

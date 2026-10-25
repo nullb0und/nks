@@ -1,5 +1,5 @@
 import { Command } from '@tauri-apps/plugin-shell'
-import { parseReady, SupervisorApiClient } from './supervisorApi'
+import { parseReady, SupervisorApiClient, type Fetcher } from './supervisorApi'
 
 export interface SupervisorState {
   phase: 'stopped' | 'starting' | 'connecting' | 'connected' | 'stopping' | 'failed'
@@ -17,7 +17,7 @@ export interface SupervisorProcess {
 
 export interface SupervisorControllerOptions {
   spawn?: () => Promise<SupervisorProcess>
-  fetcher?: typeof fetch
+  fetcher?: Fetcher
 }
 
 async function spawnSidecar(): Promise<SupervisorProcess> {
@@ -61,7 +61,7 @@ export class SupervisorController {
   private api?: SupervisorApiClient
   private exited: Promise<void> = Promise.resolve()
   private readonly spawn: () => Promise<SupervisorProcess>
-  private readonly fetcher?: typeof fetch
+  private readonly fetcher?: Fetcher
 
   constructor(options: SupervisorControllerOptions = {}) {
     this.spawn = options.spawn ?? spawnSidecar
@@ -145,7 +145,11 @@ export class SupervisorController {
         this.child = undefined
       }
       this.api = undefined
-      this.update({ phase: 'failed', error: String(error), pid: undefined, port: undefined })
+      const message =
+        error instanceof Error && error.name === 'SupervisorApiError'
+          ? `Supervisor API request failed: ${error.message}`
+          : `Supervisor failed to start: ${String(error)}`
+      this.update({ phase: 'failed', error: message, pid: undefined, port: undefined })
     } finally {
       clearTimeout(timeout)
     }
@@ -156,7 +160,7 @@ export class SupervisorController {
     try {
       return await this.api.listSessions()
     } catch (error) {
-      this.update({ phase: 'failed', error: String(error) })
+      this.update({ phase: 'failed', error: `Supervisor API request failed: ${String(error)}` })
       throw error
     }
   }

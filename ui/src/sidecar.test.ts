@@ -88,7 +88,46 @@ describe('supervisor connection UI state', () => {
     expect(process.killed).toBe(true)
     expect(controller.snapshot()).toMatchObject({
       phase: 'failed',
-      error: expect.stringContaining('401'),
+      error: expect.stringContaining(
+        'Supervisor API request failed: Supervisor request failed (401)',
+      ),
+    })
+  })
+
+  it('distinguishes a sidecar start failure from an API request failure', async () => {
+    const controller = new SupervisorController({
+      spawn: async () => {
+        throw new Error('sidecar executable not found')
+      },
+    })
+
+    await controller.start()
+
+    expect(controller.snapshot()).toMatchObject({
+      phase: 'failed',
+      error: 'Supervisor failed to start: Error: sidecar executable not found',
+    })
+  })
+
+  it('includes the underlying API transport reason in the displayed error', async () => {
+    const process = new FakeProcess()
+    const controller = new SupervisorController({
+      spawn: async () => process,
+      fetcher: async () => {
+        throw new TypeError('connection refused')
+      },
+    })
+    const starting = controller.start()
+    await Promise.resolve()
+    await Promise.resolve()
+    process.ready()
+    await starting
+
+    expect(controller.snapshot()).toMatchObject({
+      phase: 'failed',
+      error: expect.stringContaining(
+        'Supervisor API request failed: Could not reach the supervisor: TypeError: connection refused',
+      ),
     })
   })
 })
