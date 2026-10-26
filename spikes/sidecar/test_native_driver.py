@@ -9,7 +9,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from native_test import session_capabilities, webdriver_request
+from native_test import session_capabilities, wait_connected, webdriver_request
+
+
+def test_connected_production_supervisor_needs_no_legacy_pong():
+    wait_connected(lambda: "connected", lambda: None)
+
+
+def test_startup_failure_reports_the_ui_error_instead_of_timing_out():
+    with pytest.raises(AssertionError, match="Supervisor API request failed"):
+        wait_connected(lambda: "failed", lambda: "Supervisor API request failed (403)")
 
 
 @pytest.fixture

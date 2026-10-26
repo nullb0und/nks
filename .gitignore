@@ -32,7 +32,7 @@ ui/src-tauri/gen/
 .DS_Store
 Thumbs.db
 
-# Local SA-6 build tools and generated sidecar artifacts
+# Local build tools and generated sidecar artifacts
 .tools/
 ui/src-tauri/binaries/supervisor-*
 spikes/sidecar/scaffold/

@@ -1,6 +1,7 @@
 """Native WebDriver smoke test, driven through tauri-driver on Windows/Linux.
 
-Run under xvfb-run on Linux. Only operates on the supplied demo executable.
+Run under xvfb-run on Linux. Exercises the production HTTP supervisor bundled
+with the supplied executable.
 """
 
 import argparse
@@ -84,6 +85,16 @@ def wait_for(check, timeout=20):
     raise AssertionError("Condition did not become true within timeout")
 
 
+def wait_connected(phase, error):
+    def connected():
+        value = phase()
+        if value == "failed":
+            raise AssertionError(f"Supervisor connection failed: {error()}")
+        return value == "connected"
+
+    wait_for(connected, timeout=40)
+
+
 def gone(processes):
     for process in processes:
         with contextlib.suppress(psutil.NoSuchProcess):
@@ -161,9 +172,6 @@ def main():
             read_only=True,
         )
 
-    def click(name):
-        script(f"document.querySelector('[data-testid=\"{name}\"]').click()")
-
     def sidecar_tree():
         process = psutil.Process(int(text("pid")))
         tree = [process, *process.children(recursive=True)]
@@ -213,9 +221,13 @@ def main():
             timeout=args.session_timeout,
         )
         session = value["sessionId"]
-        progress("wait for authenticated supervisor connection and pong")
-        wait_for(lambda: text("phase") == "connected", timeout=40)
-        wait_for(lambda: int(text("pongs") or 0) > 0)
+        progress("wait for production supervisor READY and authenticated HTTP API")
+        wait_connected(
+            lambda: text("phase"),
+            lambda: script(
+                "return document.querySelector('[role=alert]')?.textContent", read_only=True
+            ),
+        )
 
     try:
 
@@ -229,8 +241,7 @@ def main():
 
         wait_for(driver_ready)
         start_session()
-        checks.append("native shell spawn + READY + authenticated WebSocket + automatic pong")
-        initial_pid = text("pid")
+        checks.append("native shell spawn + production READY + authenticated HTTP /sessions")
         tree = sidecar_tree()
         app_process = next(
             p
@@ -238,41 +249,8 @@ def main():
             if p.info["exe"] and Path(p.info["exe"]).resolve() == application
         )
         tracked.append(app_process)
-        progress("kill renderer and verify heartbeat expiry")
-        renderers = []
-        for child in app_process.children(recursive=True):
-            with contextlib.suppress(psutil.NoSuchProcess):
-                if "--type=renderer" in child.cmdline() or child.name() == "WebKitWebProcess":
-                    renderers.append(child)
-        assert renderers, "No native webview renderer found"
-        for renderer in renderers:
-            renderer.kill()
-        started = time.monotonic()
-        wait_for(lambda: gone(tree), timeout=14)
-        renderer_exit_s = round(time.monotonic() - started, 2)
-        checks.append("real webview renderer crash expires sidecar heartbeat lease")
-        app_process.kill()
-        with contextlib.suppress(Exception):
-            request("DELETE", f"/session/{session}")
-        session = None
-        start_session()
-        tree = sidecar_tree()
-        app_process = next(
-            p
-            for p in psutil.process_iter(["exe"])
-            if p.info["exe"] and Path(p.info["exe"]).resolve() == application
-        )
-        tracked.append(app_process)
-        app_tree = [app_process, *app_process.children(recursive=True)]
         initial_pid = text("pid")
-        app_rss = sum(p.memory_info().rss for p in app_tree)
-        ui_ready_ms = float(text("ready-ms").split()[0])
-        progress("repeated Start and second application launch")
-        for _ in range(4):
-            click("start")
-        time.sleep(1)
-        assert text("pid") == initial_pid
-        checks.append("repeated Start keeps same process")
+        progress("second application launch")
         second = subprocess.Popen(
             [str(application)],
             creationflags=flags,
@@ -280,6 +258,7 @@ def main():
             stderr=subprocess.DEVNULL,
         )
         second.wait(timeout=10)
+        assert second.returncode == 0
         assert text("pid") == initial_pid
         same_apps = [
             p
@@ -292,30 +271,23 @@ def main():
             p.pid for p in app_process.children(recursive=True) if p.name().startswith("supervisor")
         } == expected_supervisors
         checks.append("second app exits; no extra supervisor")
-        before = int(text("pongs"))
-        click("ping")
-        wait_for(lambda: int(text("pongs")) > before)
+        progress("navigate Status, Sessions and Settings")
+        for page in ("Sessions", "Settings", "Status"):
+            script(
+                "[...document.querySelectorAll('nav button')]"
+                f".find(button => button.textContent.trim() === {json.dumps(page)}).click()"
+            )
+            wait_for(
+                lambda: (
+                    script("return document.querySelector('h1')?.textContent", read_only=True)
+                    == page
+                )
+            )
+            assert text("connection-state") == "Connected"
+        assert text("pid") == initial_pid
+        checks.append("navigation keeps the authenticated supervisor connection")
         screenshot = request("GET", f"/session/{session}/screenshot")
         args.output.with_suffix(".png").write_bytes(base64.b64decode(screenshot))
-        progress("explicit Stop")
-        click("stop")
-        wait_for(lambda: text("phase") == "stopped")
-        wait_for(lambda: gone(tree), timeout=5)
-        checks.append("explicit Stop reaps launcher and worker")
-        click("start")
-        wait_for(lambda: text("phase") == "connected")
-        tree = sidecar_tree()
-        progress("paused heartbeat expiry")
-        click("crash")
-        started = time.monotonic()
-        wait_for(lambda: gone(tree), timeout=14)
-        heartbeat_exit_s = round(time.monotonic() - started, 2)
-        assert 7 <= heartbeat_exit_s <= 13
-        checks.append("paused renderer heartbeat reaps entire sidecar within 10s + shutdown grace")
-        wait_for(lambda: text("phase") == "stopped")
-        click("start")
-        wait_for(lambda: text("phase") == "connected")
-        tree = sidecar_tree()
         progress("native window close")
         # Exercise the real Tauri close event and the UI's async shutdown handler.
         script(
@@ -334,24 +306,29 @@ def main():
             if p.info["exe"] and Path(p.info["exe"]).resolve() == application
         )
         tracked.append(app_process)
-        progress("abrupt host death")
-        # Abrupt host death bypasses the UI close handler and plugin Exit event.
-        app_process.kill()
-        started = time.monotonic()
-        wait_for(lambda: gone(tree), timeout=14)
-        crash_exit_s = round(time.monotonic() - started, 2)
-        checks.append("abrupt app crash leaves no sidecar after deadline")
+        progress("unexpected supervisor exit is visible")
+        # Killing the complete frozen process tree simulates a service crash.
+        for process in reversed(tree):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+        wait_for(lambda: gone(tree), timeout=8)
+        wait_for(lambda: text("phase") == "failed")
+        assert text("connection-state") == "Connection failed"
+        assert "Supervisor process exited" in script(
+            "return document.querySelector('[role=alert]')?.textContent", read_only=True
+        )
+        checks.append("unexpected supervisor exit displays connection failure")
+        script(
+            "window.__TAURI_INTERNALS__.invoke('plugin:window|close', {label: 'main'}); return true"
+        )
+        wait_for(lambda: gone([app_process, *tree]), timeout=8)
+        checks.append("window closes cleanly after a supervisor failure")
         report = {
             "measured_at": datetime.now(UTC).isoformat(),
             "platform": platform.platform(),
             "status": "passed",
             "driver_mode": "webview2-attach" if windows else "tauri-driver",
             "checks": checks,
-            "ui_spawn_to_ready_ms": ui_ready_ms,
-            "app_tree_rss_bytes": app_rss,
-            "heartbeat_exit_seconds": heartbeat_exit_s,
-            "renderer_crash_exit_seconds": renderer_exit_s,
-            "abrupt_app_exit_seconds": crash_exit_s,
         }
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))
