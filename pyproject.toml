@@ -23,6 +23,8 @@ dev = [
     "types-jsonschema>=4.23,<5",
     "httpx2>=2,<3",
     "types-PyYAML>=6.0,<7",
+    "hypothesis>=6,<7",
+    "pytest-cov>=6,<8",
 ]
 
 [tool.uv]

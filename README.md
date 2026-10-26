@@ -113,6 +113,10 @@ Run it with `uv run saw-supervisor`; Docker and policy execution remain separate
 
 ### 3.3 Policy engine
 
+The [SA-13 pure policy core](docs/policy-semantics.md) provides immutable rule
+snapshots, confined glob matching, default deny and opt-in v1 supervisor integration.
+Policy-file loading/reload and broker execution remain separate work.
+
 Evaluation order for every event:
 
 1. Hard-deny rules (never overridable by the judge).

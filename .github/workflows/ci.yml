@@ -124,6 +124,12 @@ jobs:
       - name: Python tests (pytest)
         run: uv run pytest
 
+      - name: Policy safety coverage
+        run: uv run pytest supervisor/tests/test_policy.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
+
+      - name: Policy latency benchmark
+        run: uv run python infra/scripts/benchmark_policy.py
+
       - name: Rust tests (cargo test)
         run: cargo test --workspace
         working-directory: runtime
