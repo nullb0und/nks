@@ -1,12 +1,21 @@
-//! The v0 registry deliberately contains no shell, file or network tools.
+//! Runtime tools: explicit approval before effects, brokered host operations.
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
+mod channel_tools;
+mod http;
+mod shell;
+
+pub use channel_tools::ToolChannel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolError {
     UnknownTool,
     InvalidArguments,
+    Denied,
+    Unavailable,
+    Timeout,
+    Failed,
 }
 
 #[async_trait]
@@ -51,6 +60,13 @@ impl Default for Registry {
     }
 }
 impl Registry {
+    pub fn with_channel(channel: Arc<dyn ToolChannel>) -> Self {
+        let mut registry = Self::default();
+        for tool in channel_tools::tools(channel) {
+            registry.tools.insert(tool.name(), tool);
+        }
+        registry
+    }
     pub fn definitions(&self) -> Value {
         Value::Array(
             self.tools
@@ -67,6 +83,9 @@ impl Registry {
             .await
     }
 }
+
+#[cfg(test)]
+mod channel_tests;
 
 #[cfg(test)]
 mod tests {

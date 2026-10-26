@@ -3,6 +3,9 @@
 SA-12 adds an explicitly negotiated [runtime protocol v2](v2/README.md) for
 tasks/model replies/stop. Existing v1 resources and consumers remain unchanged.
 
+SA-16 adds [runtime protocol v3](v3/README.md) for approval-gated tool requests
+and broker results, reusing the unchanged v1/v2 payload resources.
+
 These JSON Schemas are the single source of truth for the UI, supervisor,
 Rust runtime/sentinel and model gateway. Payload definitions are reused by
 the message envelope and audit records through `$ref`; do not maintain separate

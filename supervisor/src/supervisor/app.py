@@ -25,7 +25,13 @@ from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
-from supervisor.runtime_v0 import SUBPROTOCOL, RuntimeConnection, RuntimeV0, envelope
+from supervisor.runtime_v0 import (
+    SUBPROTOCOL,
+    TOOLS_SUBPROTOCOL,
+    RuntimeConnection,
+    RuntimeV0,
+    envelope,
+)
 from supervisor.sessions import (
     CreatedSession,
     Session,
@@ -93,6 +99,7 @@ def create_app(
     manager = sessions if sessions is not None else SessionManager()
     validator = message_validator()
     runtime_validator = message_validator(2)
+    tools_validator = message_validator(3)
     runtime = RuntimeV0(enabled=runtime_mock)
     channels: dict[UUID, set[WebSocket]] = {}
     listeners: dict[UUID, SessionListener] = {}
@@ -289,7 +296,7 @@ def create_app(
                     with suppress(RuntimeError, OSError, WebSocketDisconnect, TimeoutError):
                         await asyncio.wait_for(
                             connection.websocket.send_json(
-                                envelope(session_id, "session.stop", {})
+                                envelope(session_id, "session.stop", {}, version=connection.version)
                             ),
                             1,
                         )
@@ -380,6 +387,7 @@ def create_app(
             if connection is None or connection.task_sent:
                 raise HTTPException(status_code=409, detail="Runtime is not ready for a task")
             connection.task_sent = True
+            task["schema_version"] = connection.version
             await asyncio.wait_for(connection.websocket.send_json(task), timeout=1)
         return {"status": "submitted"}
 
@@ -390,7 +398,13 @@ def create_app(
         # Runtime clients can send headers; the browser-side spike protocol is separate.
         scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
         offered = websocket.headers.get("sec-websocket-protocol", "")
-        version2 = SUBPROTOCOL in [item.strip() for item in offered.split(",")]
+        offered_protocols = [item.strip() for item in offered.split(",")]
+        version = (
+            3
+            if TOOLS_SUBPROTOCOL in offered_protocols
+            else (2 if SUBPROTOCOL in offered_protocols else 1)
+        )
+        managed_runtime = version >= 2
         if (
             websocket.headers.get("origin") is not None
             or not expected_host(
@@ -413,10 +427,14 @@ def create_app(
                 reject(session_id, "runtime_already_connected")
                 await websocket.close(code=1008)
                 return
-            await websocket.accept(subprotocol=SUBPROTOCOL if version2 else None)
+            await websocket.accept(
+                subprotocol=TOOLS_SUBPROTOCOL
+                if version == 3
+                else (SUBPROTOCOL if managed_runtime else None)
+            )
             channels.setdefault(session_id, set()).add(websocket)
-            if version2:
-                runtime.active[session_id] = RuntimeConnection(websocket)
+            if managed_runtime:
+                runtime.active[session_id] = RuntimeConnection(websocket, version=version)
         credential_hash = hashlib.sha256(token.encode()).digest()
         websocket.scope["headers"][:] = [
             (name, value)
@@ -452,12 +470,18 @@ def create_app(
                     parse_constant=_reject_constant,
                     parse_float=_finite_float,
                 )
-                (runtime_validator if version2 else validator).validate(message)
+                (
+                    tools_validator
+                    if version == 3
+                    else (runtime_validator if managed_runtime else validator)
+                ).validate(message)
                 if message["session"] != str(session_id):
                     raise ValueError("Wrong session")
                 kind = message["type"]
                 allowed = (
-                    {"model.request", "heartbeat"} if version2 else REQUEST_TYPES | {"heartbeat"}
+                    {"model.request", "heartbeat"}
+                    if version == 2
+                    else REQUEST_TYPES | {"heartbeat"}
                 )
                 if kind not in allowed:
                     raise ValueError("Wrong message direction")
@@ -467,11 +491,16 @@ def create_app(
                     if not manager.authorize_hash(session_id, credential_hash):
                         reject(session_id, "revoked_runtime_credential")
                         raise ValueError("Session is no longer active")
-                    if version2:
-                        if kind == "model.request" and manager.get(session_id).state != "running":
+                    if managed_runtime:
+                        if kind not in {"model.request", "heartbeat"} or (
+                            kind == "model.request" and manager.get(session_id).state != "running"
+                        ):
                             await websocket.send_json(
                                 envelope(
-                                    session_id, "verdict", {"id": message["id"], "allow": False}
+                                    session_id,
+                                    "verdict",
+                                    {"id": message["id"], "allow": False},
+                                    version=version,
                                 )
                             )
                         else:
@@ -507,7 +536,7 @@ def create_app(
             pass
         finally:
             async with gate:
-                if version2:
+                if managed_runtime:
                     runtime.active.pop(session_id, None)
                 group = channels.get(session_id)
                 if group is not None:

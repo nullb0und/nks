@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v3/message.schema.json",
+  "title": "Runtime message v3",
+  "description": "SA-16 tool channel; explicitly negotiated as sa.runtime.v3. V1 and v2 resources are unchanged.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "ts",
+    "session",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "id": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "ts": {
+      "$ref": "../v1/common.schema.json#/$defs/timestamp"
+    },
+    "session": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "type": {
+      "enum": [
+        "task",
+        "model.request",
+        "model.response",
+        "verdict",
+        "heartbeat",
+        "session.stop",
+        "exec.request",
+        "file.request",
+        "file.submit",
+        "host.request",
+        "net.connect",
+        "tool.response"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "task"
+        },
+        "payload": {
+          "$ref": "../v2/task.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "model.request"
+        },
+        "payload": {
+          "$ref": "../v1/model-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "model.response"
+        },
+        "payload": {
+          "$ref": "../v2/model-response.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "verdict"
+        },
+        "payload": {
+          "$ref": "../v1/verdict.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "payload": {
+          "$ref": "../v1/heartbeat.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.stop"
+        },
+        "payload": {
+          "$ref": "../v2/stop.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "exec.request"
+        },
+        "payload": {
+          "$ref": "../v1/exec-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.request"
+        },
+        "payload": {
+          "$ref": "../v1/file-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.submit"
+        },
+        "payload": {
+          "$ref": "../v1/file-submit.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "host.request"
+        },
+        "payload": {
+          "$ref": "../v1/host-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "net.connect"
+        },
+        "payload": {
+          "$ref": "../v1/net-connect.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "tool.response"
+        },
+        "payload": {
+          "$ref": "tool-response.schema.json"
+        }
+      }
+    }
+  ]
+}

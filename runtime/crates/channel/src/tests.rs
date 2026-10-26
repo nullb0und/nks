@@ -61,6 +61,128 @@ async fn respond(socket: &mut WebSocketStream<TcpStream>, kind: &str, payload: V
 }
 
 #[tokio::test]
+async fn broker_transactions_require_allow_before_a_correlated_result() {
+    for mode in ["allow", "deny", "unapproved", "stop"] {
+        let (listener, config, credentials) = setup().await;
+        let (client, actor) = Client::start(config, credentials);
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            loop {
+                let request = next(&mut socket).await;
+                if request.kind == "heartbeat" {
+                    respond(&mut socket, "heartbeat", request.payload).await;
+                    continue;
+                }
+                assert_eq!(request.kind, "file.request");
+                if mode == "stop" {
+                    respond(&mut socket, "session.stop", json!({})).await;
+                } else {
+                    if mode != "unapproved" {
+                        respond(
+                            &mut socket,
+                            "verdict",
+                            json!({"id":request.id,"allow":mode == "allow"}),
+                        )
+                        .await;
+                    }
+                    if mode != "deny" {
+                        respond(
+                            &mut socket,
+                            "tool.response",
+                            json!({"id":request.id,"result":{"content":"broker data"}}),
+                        )
+                        .await;
+                    }
+                }
+                // Keep the socket alive until the caller has consumed the reply.
+                std::future::pending::<()>().await;
+            }
+        });
+        let result = client
+            .request(
+                "file.request",
+                json!({"path":"/host/data"}),
+                "tool.response",
+            )
+            .await;
+        match mode {
+            "allow" => assert_eq!(result.unwrap().payload["result"]["content"], "broker data"),
+            "deny" => assert!(matches!(result, Err(Error::Denied))),
+            // The connection failure may win the cancellation select before
+            // the per-request error; neither path can return the result.
+            "unapproved" => assert!(matches!(result, Err(Error::Protocol | Error::Unavailable))),
+            "stop" => assert!(matches!(result, Err(Error::Stopped))),
+            _ => unreachable!(),
+        }
+        actor.abort();
+        server.abort();
+        let _ = actor.await;
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn broker_allow_is_not_a_success_without_the_result() {
+    let (listener, config, credentials) = setup().await;
+    let (client, actor) = Client::start(config, credentials);
+    let server = tokio::spawn(async move {
+        let mut socket = accept(&listener).await;
+        while let Some(Ok(Frame::Text(text))) = socket.next().await {
+            let request = Message::parse(&text, "session").unwrap();
+            if request.kind == "heartbeat" {
+                respond(&mut socket, "heartbeat", request.payload).await;
+            } else {
+                respond(
+                    &mut socket,
+                    "verdict",
+                    json!({"id":request.id,"allow":true}),
+                )
+                .await;
+            }
+        }
+    });
+    assert!(matches!(
+        client
+            .request(
+                "host.request",
+                json!({"command":"git status","cwd":"/host"}),
+                "tool.response"
+            )
+            .await,
+        Err(Error::Timeout)
+    ));
+    actor.abort();
+    server.abort();
+    let _ = actor.await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn invalid_outbound_tools_are_rejected_before_the_queue() {
+    let (listener, config, credentials) = setup().await;
+    let (client, actor) = Client::start(config, credentials);
+    assert!(matches!(
+        client
+            .request("file.submit", json!({"path":"/x"}), "tool.response")
+            .await,
+        Err(Error::Protocol)
+    ));
+    assert!(matches!(
+        client
+            .request(
+                "exec.request",
+                json!({"command":"pwd","cwd":"/workspace"}),
+                "model.response"
+            )
+            .await,
+        Err(Error::Protocol)
+    ));
+    actor.abort();
+    drop(listener);
+    let _ = actor.await;
+}
+
+#[tokio::test]
 async fn upgrade_header_heartbeats_and_correlated_requests() {
     let (listener, config, credentials) = setup().await;
     let (client, actor) = Client::start(config, credentials);

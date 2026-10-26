@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v3/tool-response.schema.json",
+  "title": "Broker result",
+  "description": "Sent only after an allow verdict for this request. File/host brokers supply the result; the runtime never performs host operations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "result"
+  ],
+  "properties": {
+    "id": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "result": {
+      "type": "object"
+    }
+  }
+}
