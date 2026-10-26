@@ -25,6 +25,7 @@ from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
+from supervisor.policy import PolicySet
 from supervisor.runtime_v0 import SUBPROTOCOL, RuntimeConnection, RuntimeV0, envelope
 from supervisor.sessions import (
     CreatedSession,
@@ -83,6 +84,7 @@ def create_app(
     runtime_launch: RuntimeLaunch | None = None,
     image_catalog: ImageCatalog | None = None,
     on_channel_event: Callable[[str, UUID, str], None] | None = None,
+    policy: PolicySet | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
@@ -486,7 +488,12 @@ def create_app(
                     if kind == "heartbeat":
                         last_heartbeat = loop.time()
                     if kind in REQUEST_TYPES:
-                        # No policy/broker exists in SA-9: nothing is executed.
+                        # Policy authorizes intent only; brokers execute separately.
+                        allow = (
+                            manager.get(session_id).state == "running"
+                            and policy is not None
+                            and policy.evaluate_message(message).allow
+                        )
                         await websocket.send_json(
                             {
                                 "schema_version": 1,
@@ -494,7 +501,7 @@ def create_app(
                                 "ts": datetime.now(UTC).isoformat(),
                                 "session": str(session_id),
                                 "type": "verdict",
-                                "payload": {"id": message["id"], "allow": False},
+                                "payload": {"id": message["id"], "allow": allow},
                             }
                         )
         except (ValueError, ValidationError, RecursionError, UnicodeError, TimeoutError):
