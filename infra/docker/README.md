@@ -18,3 +18,9 @@ The outputs are tagged `saw/<catalog-id>:1.0.0`, matching the metadata. The
 smaller `sa-test-*` harness images live in [`../images/`](../images/) and are
 built separately with `bash infra/dev/build-images.sh`. Catalog images remain
 plain; the supervisor mounts the static runtime separately at session start.
+
+Ubuntu builds use HTTPS snapshot URLs directly, disable HTTP request pipelining
+and retry failed APT downloads five times with 30-second connection/data timeouts.
+This handles transient snapshot-service 5xx failures without changing the snapshot
+or package versions. Index refreshes fail if any repository could not be fetched;
+persistent outages still fail the build rather than using incomplete indexes.
