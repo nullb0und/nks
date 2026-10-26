@@ -1,4 +1,4 @@
-name: SA-6 desktop sidecar
+name: Desktop supervisor
 
 on:
   workflow_dispatch:
@@ -6,6 +6,12 @@ on:
     paths:
       - "ui/**"
       - "spikes/sidecar/**"
+      - "supervisor/**"
+      - "schemas/**"
+      - "infra/docker/catalog.yaml"
+      - "infra/dev/build_supervisor_sidecar.py"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/sidecar-spike.yml"
 
 jobs:
@@ -41,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb webkit2gtk-driver
-      - name: Build one-file supervisor
+      - name: Build legacy spike fixture
         run: |
           uv sync --project spikes/sidecar --python 3.12 --locked
           uv run --project spikes/sidecar --locked python spikes/sidecar/build.py
@@ -59,6 +65,10 @@ jobs:
           export SIDECAR_EXECUTABLE="$PWD/ui/src-tauri/binaries/supervisor-x86_64-unknown-linux-gnu"
           uv run --project spikes/sidecar --locked pytest -q -o addopts= spikes/sidecar/test_sidecar.py spikes/sidecar/test_native_driver.py
           uv run --project spikes/sidecar --locked python spikes/sidecar/measure.py --output artifacts/linux-sidecar.json
+      # The spike tests above exercise their own WebSocket fixture. Replace it
+      # with the production HTTP supervisor before building either installer.
+      - name: Build production supervisor
+        run: uv run --project . --locked --python 3.12 --with pyinstaller==6.22.3 python infra/dev/build_supervisor_sidecar.py
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ui
@@ -107,11 +117,11 @@ jobs:
       - name: Linux native WebView lifecycle
         if: runner.os == 'Linux'
         run: |
-          dbus-run-session -- xvfb-run -a uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike --output artifacts/linux-native.json
+          xvfb-run -a dbus-run-session -- uv run --project spikes/sidecar --locked python spikes/sidecar/native_test.py --application ui/src-tauri/target/release/saw-sidecar-spike --output artifacts/linux-native.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sa6-${{ runner.os }}
+          name: desktop-${{ runner.os }}
           path: |
             artifacts/
             ui/src-tauri/target/release/bundle/
