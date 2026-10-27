@@ -45,11 +45,7 @@ jobs:
       - name: Export locked production dependencies
         run: uv export --locked --package gateway --no-dev --no-emit-workspace --output-file gateway-requirements.txt
       - name: Audit Python production dependencies
-        uses: pypa/gh-action-pip-audit@v1.1.0
-        with:
-          inputs: gateway-requirements.txt
-          require-hashes: true
-          no-deps: true
+        run: uv tool run --with pip pip-audit --require-hashes --no-deps --disable-pip -r gateway-requirements.txt
       - name: Build non-root gateway image
         run: docker build --file gateway/Dockerfile --tag saw-gateway:${{ github.sha }} .
       - name: Scan runtime image (fail on high or critical findings)
