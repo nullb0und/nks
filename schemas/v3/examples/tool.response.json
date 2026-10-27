@@ -1,0 +1,14 @@
+{
+  "schema_version": 3,
+  "id": "reply",
+  "session": "session",
+  "ts": "2026-10-27T12:00:00Z",
+  "type": "tool.response",
+  "payload": {
+    "id": "request",
+    "result": {
+      "stdout": "example",
+      "exit_code": 0
+    }
+  }
+}

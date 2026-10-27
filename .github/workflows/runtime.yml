@@ -32,7 +32,7 @@ jobs:
         run: |
           binary="$PWD/runtime/target/debug/sa-agent"
           if [ "$RUNNER_OS" = Windows ]; then binary="${binary}.exe"; fi
-          SA_AGENT_BINARY="$binary" uv run pytest tests/e2e/test_agent_native.py
+          SA_AGENT_BINARY="$binary" uv run pytest tests/e2e/test_agent_native.py tests/e2e/test_agent_tools.py
 
   static:
     name: static musl and catalog image compatibility

@@ -1,0 +1,8 @@
+{
+  "schema_version": 3,
+  "id": "message-1",
+  "ts": "2026-10-21T12:00:00Z",
+  "session": "session",
+  "type": "session.stop",
+  "payload": {}
+}

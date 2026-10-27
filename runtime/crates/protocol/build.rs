@@ -45,7 +45,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
     let out = env::var("OUT_DIR").unwrap();
     let mut bundled = Vec::new();
-    for directory in [&root, &root.join("v2")] {
+    for directory in [&root, &root.join("v2"), &root.join("v3")] {
         let mut paths: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -63,6 +63,24 @@ fn main() {
     fs::write(
         Path::new(&out).join("schemas.json"),
         serde_json::to_string(&bundled).unwrap(),
+    )
+    .unwrap();
+    let mut tools = serde_json::Map::new();
+    for (kind, file) in [
+        ("exec.request", "exec-request.schema.json"),
+        ("file.request", "file-request.schema.json"),
+        ("file.submit", "file-submit.schema.json"),
+        ("host.request", "host-request.schema.json"),
+        ("net.connect", "net-connect.schema.json"),
+        ("http", "v3/http-tool.schema.json"),
+    ] {
+        let path = root.join(file);
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        tools.insert(kind.into(), inline(&value, path.parent().unwrap(), &root));
+    }
+    fs::write(
+        Path::new(&out).join("tools.json"),
+        serde_json::to_string(&tools).unwrap(),
     )
     .unwrap();
     for (module, name, file) in [

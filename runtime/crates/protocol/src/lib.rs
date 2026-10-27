@@ -26,7 +26,8 @@ pub mod task {
     include!(concat!(env!("OUT_DIR"), "/task.rs"));
 }
 
-pub const SUBPROTOCOL: &str = "sa.runtime.v2";
+pub const SUBPROTOCOL: &str = "sa.runtime.v3";
+pub const VERSION: u8 = 3;
 pub const MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,7 +56,7 @@ fn validator() -> &'static jsonschema::Validator {
         }
         let root = schemas
             .iter()
-            .find(|v| v["$id"] == "https://saw.example/schemas/v2/message.schema.json")
+            .find(|v| v["$id"] == "https://saw.example/schemas/v3/message.schema.json")
             .unwrap();
         options
             .build(root)
@@ -66,7 +67,7 @@ fn validator() -> &'static jsonschema::Validator {
 impl Message {
     pub fn new(session: &str, kind: &str, payload: Value) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: VERSION,
             id: uuid::Uuid::new_v4().to_string(),
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             session: session.into(),
@@ -98,21 +99,55 @@ impl Message {
     }
 }
 
+/// Tool definitions are inlined from the shared files at build time.
+pub fn tool_schema(kind: &str) -> Value {
+    static SCHEMAS: OnceLock<Value> = OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/tools.json"))).unwrap()
+    })[kind]
+        .clone()
+}
+
+pub fn valid_tool_args(kind: &str, args: &Value) -> bool {
+    static SCHEMAS: OnceLock<std::collections::HashMap<String, jsonschema::Validator>> =
+        OnceLock::new();
+    SCHEMAS
+        .get_or_init(|| {
+            let schemas: serde_json::Map<String, Value> =
+                serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/tools.json")))
+                    .unwrap();
+            schemas
+                .into_iter()
+                .map(|(kind, schema)| {
+                    (
+                        kind,
+                        jsonschema::options()
+                            .should_validate_formats(true)
+                            .build(&schema)
+                            .unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .get(kind)
+        .is_some_and(|schema| schema.is_valid(args))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn shared_v2_examples_pass_the_rust_validator() {
+    fn shared_v3_examples_pass_the_rust_validator() {
         let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/v2/examples");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/v3/examples");
         let mut count = 0;
         for entry in std::fs::read_dir(directory).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(Message::parse(&text, "session").is_ok());
             count += 1;
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 12);
     }
     #[test]
     fn schema_rejects_wrong_version_direction_payload_and_session() {

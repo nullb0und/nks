@@ -35,7 +35,7 @@ repos:
       # Rust formatting (requires the Rust toolchain on PATH)
       - id: cargo-fmt
         name: cargo fmt
-        entry: cargo fmt --all --
+        entry: cargo fmt --manifest-path runtime/Cargo.toml --all --
         language: system
         types: [rust]
         pass_filenames: false

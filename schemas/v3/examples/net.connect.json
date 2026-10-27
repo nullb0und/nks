@@ -1,0 +1,13 @@
+{
+  "schema_version": 3,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session",
+  "id": "net.connect-1",
+  "type": "net.connect",
+  "payload": {
+    "host": "pypi.org",
+    "port": 443,
+    "protocol": "tcp",
+    "sni": "pypi.org"
+  }
+}

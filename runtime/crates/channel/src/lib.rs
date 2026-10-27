@@ -125,6 +125,7 @@ struct Pending {
     expected: &'static str,
     deadline: Instant,
     reply: oneshot::Sender<Result<Message, Error>>,
+    allowed: bool,
 }
 
 #[derive(Clone)]
@@ -199,10 +200,27 @@ impl Client {
         payload: Value,
         expected: &'static str,
     ) -> Result<Message, Error> {
+        if !matches!(
+            kind,
+            "model.request"
+                | "exec.request"
+                | "file.request"
+                | "file.submit"
+                | "host.request"
+                | "net.connect"
+        ) || !matches!(expected, "verdict" | "model.response" | "tool.response")
+            || (expected == "model.response" && kind != "model.request")
+            || (expected == "tool.response"
+                && !matches!(kind, "file.request" | "file.submit" | "host.request"))
+        {
+            return Err(Error::Protocol);
+        }
+        let message = Message::new(&self.session, kind, payload);
+        message.encode().map_err(|_| Error::Protocol)?;
         self.connected().await?;
         let (tx, rx) = oneshot::channel();
         let command = Command {
-            message: Message::new(&self.session, kind, payload),
+            message,
             expected,
             reply: tx,
         };
@@ -348,9 +366,24 @@ async fn run(
                         "session.stop" => return Err(Error::Stopped),
                         "task" => { tasks.try_send(message).map_err(|_| Error::Protocol)?; },
                         "heartbeat" => {},
-                        "verdict" | "model.response" => {
+                        "verdict" | "model.response" | "tool.response" => {
                             let id = message.payload["id"].as_str().ok_or(Error::Protocol)?;
+                            if let Some(waiter) = pending.get_mut(id) {
+                                if waiter.deadline <= Instant::now() {
+                                    if let Some(waiter) = pending.remove(id) { let _ = waiter.reply.send(Err(Error::Timeout)); }
+                                    continue;
+                                }
+                                if waiter.expected == "tool.response" && message.kind == "verdict" && message.payload["allow"] == true {
+                                    if waiter.allowed { return Err(Error::Protocol); }
+                                    waiter.allowed = true;
+                                    continue;
+                                }
+                            }
                             if let Some(waiter) = pending.remove(id) {
+                                if waiter.expected == "tool.response" && message.kind == "tool.response" && !waiter.allowed {
+                                    let _ = waiter.reply.send(Err(Error::Protocol));
+                                    return Err(Error::Protocol);
+                                }
                                 let response = if message.kind == waiter.expected { Ok(message) }
                                     else if message.kind == "verdict" && message.payload["allow"] == false { Err(Error::Denied) }
                                     else { Err(Error::Protocol) };
@@ -367,9 +400,10 @@ async fn run(
                 },
                 command = commands.recv() => {
                     let Some(command) = command else { return Err(Error::Stopped); };
+                    if command.reply.is_closed() { continue; }
                     if pending.len() >= 16 { let _ = command.reply.send(Err(Error::Protocol)); continue; }
                     let id = command.message.id.clone();
-                    pending.insert(id, Pending { expected: command.expected, deadline: Instant::now() + REQUEST_TIMEOUT, reply: command.reply });
+                    pending.insert(id, Pending { expected: command.expected, deadline: Instant::now() + REQUEST_TIMEOUT, reply: command.reply, allowed: false });
                     // Never replay a request after an uncertain send/disconnect.
                     if send(&mut socket, &command.message, last_live + LOSS_WINDOW).await.is_err() { break; }
                 },

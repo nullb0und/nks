@@ -8,11 +8,14 @@ from uuid import UUID, uuid4
 from fastapi import WebSocket
 
 SUBPROTOCOL = "sa.runtime.v2"
+TOOLS_SUBPROTOCOL = "sa.runtime.v3"
 
 
-def envelope(session_id: UUID, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+def envelope(
+    session_id: UUID, kind: str, payload: dict[str, Any], *, version: int = 2
+) -> dict[str, Any]:
     return {
-        "schema_version": 2,
+        "schema_version": version,
         "id": str(uuid4()),
         "ts": datetime.now(UTC).isoformat(),
         "session": str(session_id),
@@ -24,6 +27,7 @@ def envelope(session_id: UUID, kind: str, payload: dict[str, Any]) -> dict[str, 
 @dataclass
 class RuntimeConnection:
     websocket: WebSocket
+    version: int = 2
     call_id: str | None = None
     task_sent: bool = False
     model_requests: int = 0
@@ -62,11 +66,18 @@ class RuntimeV0:
             stats["last_sequence"] = payload["sequence"]
             # Application acknowledgement detects silent/half-open links; it is
             # not a new supervisor-originated sequence or an authentication token.
-            await connection.websocket.send_json(envelope(session_id, "heartbeat", payload))
+            await connection.websocket.send_json(
+                envelope(session_id, "heartbeat", payload, version=connection.version)
+            )
         elif kind == "model.request":
             if not self.enabled or not connection.task_sent:
                 await connection.websocket.send_json(
-                    envelope(session_id, "verdict", {"id": message["id"], "allow": False})
+                    envelope(
+                        session_id,
+                        "verdict",
+                        {"id": message["id"], "allow": False},
+                        version=connection.version,
+                    )
                 )
                 return
             connection.model_requests += 1
@@ -87,6 +98,8 @@ class RuntimeV0:
                 connection.tool_results += 1
                 stats["tool_results"] += 1
                 result = {"id": message["id"], "content": "Echo complete.", "tool_calls": []}
-            await connection.websocket.send_json(envelope(session_id, "model.response", result))
+            await connection.websocket.send_json(
+                envelope(session_id, "model.response", result, version=connection.version)
+            )
         else:
             raise ValueError("Wrong message direction")

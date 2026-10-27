@@ -2,14 +2,16 @@
 
 `sa-agent` is a static Linux x86-64 binary injected into an existing image. It
 needs no shell, Python, dynamic loader or package installation in the guest.
-The only registered tool is `echo`; shell/file/network tools belong to SA-16.
+SA-16 registers shell, file-request/submit, host-request and HTTP tools alongside
+`echo`. Shell execution additionally requires `/bin/sh` in the selected image;
+agent startup and the channel do not. See [tool behavior and limits](../docs/runbooks/sa16-runtime-tools.md).
 
 | Crate | Responsibility |
 | --- | --- |
 | `sa-protocol` (`crates/protocol`) | Build-time Rust bindings from shared schemas, strict bounded JSON and offline runtime validation |
 | `sa-channel` (`crates/channel`) | WebSocket upgrade authentication, heartbeat/ack, correlation, timeout and reconnect ownership |
 | `sa-agent-core` (`crates/agent-core`) | Task/model/tool loop, stop cancellation and 50-turn limit; mock-channel unit tests |
-| `sa-tools` (`crates/tools`) | Async tool trait, schemas and echo-only registry |
+| `sa-tools` (`crates/tools`) | Shared tool schemas, approval-gated shell/HTTP and brokered file/host operations |
 | `sa-agent` (`crates/agent`) | Process entrypoint, configuration, signals and structured stdout logs |
 
 The original `agent-runtime`, `launcher` and `sentinel` skeleton crates remain
@@ -111,10 +113,10 @@ SIGINT/SIGTERM and `session.stop` cancel pending work.
 ## Channel and loop behavior
 
 The client upgrades `/sessions/{id}/ws` with `Authorization: Bearer <token>`
-and requires `Sec-WebSocket-Protocol: sa.runtime.v2`. No token appears in a
+and requires `Sec-WebSocket-Protocol: sa.runtime.v3`. No token appears in a
 JSON message. Version/session/format/schema/direction errors fail closed.
-The [v2 contract](../schemas/v2/README.md) is negotiated explicitly; legacy
-SA-9 v1 clients retain their existing contract and default-deny behavior.
+The [v3 contract](../schemas/v3/README.md) is negotiated explicitly; legacy
+v1/v2 clients retain their existing contracts and default-deny behavior.
 
 Heartbeats start at sequence zero and continue every two seconds independently
 of model requests. The supervisor acknowledges them and exposes authenticated
