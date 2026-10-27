@@ -1,0 +1,24 @@
+name: Gateway staging uptime
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  uptime:
+    if: vars.GATEWAY_STAGING_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Check public HTTPS health, readiness and HSTS
+        env:
+          GATEWAY_STAGING_URL: ${{ vars.GATEWAY_STAGING_URL }}
+        run: uv run --locked --package gateway python -m gateway.ops check-uptime

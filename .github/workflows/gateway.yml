@@ -1,0 +1,85 @@
+name: Gateway
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway:
+    name: Gateway tests, Postgres and image security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: gateway_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway_test"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      SAW_GATEWAY_TEST_DATABASE_URL: postgresql+psycopg://gateway:ephemeral-ci-only@127.0.0.1:5432/gateway_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Unit, privacy and real Postgres migration tests
+        run: uv run pytest gateway/tests -m "docker or not docker"
+      - name: Export locked production dependencies
+        run: uv export --locked --package gateway --no-dev --no-emit-workspace --output-file gateway-requirements.txt
+      - name: Audit Python production dependencies
+        uses: pypa/gh-action-pip-audit@v1.1.0
+        with:
+          inputs: gateway-requirements.txt
+          require-hashes: true
+          no-deps: true
+      - name: Build non-root gateway image
+        run: docker build --file gateway/Dockerfile --tag saw-gateway:${{ github.sha }} .
+      - name: Scan runtime image (fail on high or critical findings)
+        uses: anchore/scan-action@v7
+        with:
+          image: saw-gateway:${{ github.sha }}
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+      - name: Verify image user and executable
+        run: |
+          test "$(docker image inspect saw-gateway:${{ github.sha }} --format '{{.Config.User}}')" = "10001:10001"
+          docker run --rm saw-gateway:${{ github.sha }} python -c 'from gateway.api.app import create_app; from gateway.config import Settings; assert create_app(Settings(environment="test")).openapi()["info"]["title"] == "SAW model gateway"'
+      - name: Migrate and smoke-test the real image entrypoint
+        env:
+          SAW_GATEWAY_DATABASE_URL: ${{ env.SAW_GATEWAY_TEST_DATABASE_URL }}
+        run: |
+          docker run --rm --network host -e SAW_GATEWAY_DATABASE_URL saw-gateway:${{ github.sha }} alembic -c gateway/alembic.ini upgrade head
+          trap 'docker rm -f gateway-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name gateway-ci --network host -e SAW_GATEWAY_DATABASE_URL -e SAW_GATEWAY_ENVIRONMENT=test saw-gateway:${{ github.sha }}
+          curl --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/healthz
+          curl --fail http://127.0.0.1:8000/readyz
+          code=$(curl -s -o /tmp/gateway-chat-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{"provider":"openai","model":"stub","messages":[{"role":"user","content":"gateway-image-prompt-canary"}]}' http://127.0.0.1:8000/v1/chat)
+          test "$code" = 501
+          if docker logs gateway-ci 2>&1 | grep -q gateway-image-prompt-canary; then
+            echo 'Request body appeared in gateway logs' >&2
+            exit 1
+          fi
+
+# render.yaml uses autoDeployTrigger: checksPass on main. Render builds this same
+# Dockerfile, runs Alembic at startup before HTTP binding, and switches traffic after /readyz.
+# GitHub jobs have no staging/provider credentials; fork PRs cannot access them.

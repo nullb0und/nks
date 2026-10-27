@@ -53,6 +53,18 @@ rust-build:
 
 # ------------------------------------------------------------------ UI ---
 
+# Run the model gateway locally (Postgres URL comes from your environment)
+gateway-dev:
+    uv run saw-gateway
+
+# Apply gateway migrations using the configured environment/secret-store URL
+gateway-migrate:
+    uv run alembic -c gateway/alembic.ini upgrade head
+
+# Restore a known Render deployment; RENDER_SERVICE_ID/API_KEY come from your secret store
+gateway-rollback deploy_id:
+    uv run --package gateway python -m gateway.ops rollback {{deploy_id}}
+
 # Lint the UI (eslint + prettier --check)
 [working-directory: 'ui']
 ui-lint:
