@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from httpx2 import Client
+from httpx2 import Client, Timeout
 
 
 def check_uptime(url: str) -> None:
@@ -14,7 +14,8 @@ def check_uptime(url: str) -> None:
         raise ValueError("A public HTTPS staging URL is required")
     if parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
         raise ValueError("Expected an HTTPS origin")
-    with Client(timeout=10, follow_redirects=False, trust_env=False) as client:
+    # Free Render instances can take 50+ seconds to wake after inactivity.
+    with Client(timeout=Timeout(75, connect=5), follow_redirects=False, trust_env=False) as client:
         for path, state in (("/healthz", "ok"), ("/readyz", "ready")):
             response = client.get(url.rstrip("/") + path)
             if (

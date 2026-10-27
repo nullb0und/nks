@@ -180,6 +180,9 @@ The configuration and local tests alone do not satisfy those staging acceptance
 criteria. The confirmed target workspace, Sentry configuration and the
 provider-account checklist require the account owner's action.
 
+The external uptime check allows 75 seconds per response (5 seconds to connect)
+so normal free-tier cold starts do not produce false outage alerts.
+
 Free-tier limits: [Render free services](https://render.com/docs/free).
 
 References: [Render auto-deploys](https://render.com/docs/deploys),
