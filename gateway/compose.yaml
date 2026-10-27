@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a local development password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - gateway-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  migrate:
+    build:
+      context: ..
+      dockerfile: gateway/Dockerfile
+    environment:
+      SAW_GATEWAY_DATABASE_URL: ${SAW_GATEWAY_DATABASE_URL:?set the local Postgres URL}
+    command: ["alembic", "-c", "gateway/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  gateway:
+    build:
+      context: ..
+      dockerfile: gateway/Dockerfile
+    environment:
+      SAW_GATEWAY_DATABASE_URL: ${SAW_GATEWAY_DATABASE_URL:?set the local Postgres URL}
+      SAW_GATEWAY_METRICS_TOKEN: ${SAW_GATEWAY_METRICS_TOKEN:?set a local metrics token}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+volumes:
+  gateway-postgres:

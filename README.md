@@ -132,6 +132,9 @@ Evaluation order for every event:
 
 ### 3.5 Model proxy and gateway
 
+The [SA-17 gateway runbook](docs/runbooks/gateway-staging.md) covers the FastAPI
+skeleton, Postgres migrations, pass-through logging rules and Render staging.
+
 - Agent calls `http://host:<port>/v1/...` with the session token. The supervisor adds the user's gateway credential and forwards. No provider keys exist on the host or in the container.
 - Gateway (server): user auth, provider adapters (OpenAI, Gemini, Anthropic behind one internal interface), per-user rate limits and usage metering, pass-through by default (store usage metadata only). Billing is a plug-in module, decided later.
 - Provider terms to respect: use API keys under your own commercial accounts. Do not route consumer-subscription logins through the product.
