@@ -25,6 +25,7 @@ from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
+from supervisor.policy import PolicySet
 from supervisor.runtime_v0 import (
     SUBPROTOCOL,
     TOOLS_SUBPROTOCOL,
