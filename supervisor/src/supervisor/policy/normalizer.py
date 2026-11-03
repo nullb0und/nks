@@ -150,6 +150,10 @@ class _Normalizer:
         background: bool = False,
     ) -> None:
         self.check(depth)
+        # The Bash scanner calls C isdigit on Unicode lookahead when scanning
+        # brace ranges. Its argument must fit in an unsigned byte.
+        if any(ord(char) > 255 for char in data.decode("utf-8")):
+            raise _Rejected("character outside native scanner range")
         parser = Parser(_LANGUAGE)
         # Callback input enables the native parser's progress callback.
         tree = parser.parse(

@@ -49,6 +49,11 @@ def test_arbitrary_text_returns_a_result(source: str) -> None:
     assert isinstance(normalize_command(source), (ParseResult, Unparseable))
 
 
+@pytest.mark.parametrize("source", ["{\U000e875eT", r"bash -c $'\u0100'"])
+def test_native_scanner_range_is_checked_before_parsing(source: str) -> None:
+    assert normalize_command(source) == Unparseable("character outside native scanner range")
+
+
 def test_limits_and_guest_path_resolution() -> None:
     assert isinstance(normalize_command("a" * 65537), Unparseable)
     assert isinstance(normalize_command("é" * 32769), Unparseable)

@@ -186,6 +186,10 @@ their enclosing command span. A caller can supply an executable index from a
 trusted guest PATH to resolve bare names. The policy adapter preserves literal
 binary matching until the supervisor supplies such an index.
 
+Shell text containing code points above U+00FF returns `Unparseable` before
+native parsing, including in decoded nested scripts. This bounds inputs to
+the byte-oriented character checks used by the pinned Bash scanner.
+
 Inline interpreter text is available as `SimpleCommand.inline_code` for a
 content scanner. Authorization currently denies the known interpreters because
 the content scanner is not wired into this path. External sourced scripts,
