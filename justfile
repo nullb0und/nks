@@ -25,7 +25,7 @@ py-test:
 
 # Check policy safety coverage and run the explicit SA-13 latency benchmark
 policy-check:
-    uv run pytest supervisor/tests/test_policy.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
+    uv run pytest supervisor/tests/test_policy.py supervisor/tests/test_command_normalizer.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
     uv run python infra/scripts/benchmark_policy.py
 
 # ----------------------------------------------------------------- Rust ---

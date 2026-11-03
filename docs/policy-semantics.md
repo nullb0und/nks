@@ -168,14 +168,30 @@ but is not a replacement for validating the complete envelope with SA-7 schemas.
 events and deny through `evaluate_message`. The sentinel can directly construct
 syscall events; SA-7 has no separate syscall wire message.
 
-The command adapter uses POSIX `shlex` tokenization and rejects scripts,
-assignments, `; | & < >`, dollar expansions, backticks and newlines, including
-these characters inside quotes. Unbalanced quoting and oversized commands deny.
-This conservative subset does not attempt shell decomposition, alias resolution,
-Windows cmd/PowerShell parsing or obfuscation expansion; SA-20 must produce all
-events for those cases. A file request with `destination` and a network request
-with a distinct SNI deny until their additional accesses can be independently
-authorized by brokers.
+The exec adapter uses the SA-20 Bash grammar normalizer for shell input. It
+checks every statically identified executable in a sequence, including both
+sides of conditional lists and the inner command of supported static wrappers
+such as `nice` and `timeout`. The current authorization path denies effects
+that need additional checks, including pipelines, groups, substitutions,
+environment changes, redirects, shell interpreters and inline code. The parser
+still returns inspection data for these constructs where possible. Host requests
+retain their existing literal subset pending SA-40. A file request with
+`destination` and a network request with a distinct SNI deny until their
+additional accesses can be independently authorized by brokers.
+
+`normalize_command` accepts `sh` and `bash`, bounds input to 64 KiB and
+nesting to eight, and uses a shared 50 ms deadline for native parsing and tree
+walking. Output spans use UTF-8 byte offsets. Decoded wrapper scripts inherit
+their enclosing command span. A caller can supply an executable index from a
+trusted guest PATH to resolve bare names. The policy adapter preserves literal
+binary matching until the supervisor supplies such an index.
+
+Inline interpreter text is available as `SimpleCommand.inline_code` for a
+content scanner. Authorization currently denies the known interpreters because
+the content scanner is not wired into this path. External sourced scripts,
+unsupported options and shell constructs the normalizer cannot represent
+return `Unparseable`. The fixture suite lives in
+`supervisor/tests/fixtures/command_normalizer.yaml` and awaits Dev B review.
 
 `create_app(..., policy=snapshot)` provides opt-in SA-9 integration. Existing
 schema/auth/session checks run first. Only a running v1 session can receive an
@@ -186,7 +202,7 @@ behavior is unchanged. Production startup does not load a policy file yet.
 ## Verification and performance
 
 ```sh
-uv run pytest supervisor/tests/test_policy.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
+uv run pytest supervisor/tests/test_policy.py supervisor/tests/test_command_normalizer.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
 uv run pytest supervisor/tests/test_policy_integration.py
 uv run python infra/scripts/benchmark_policy.py --samples 10000
 ```

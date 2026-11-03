@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from wcmatch import glob
 
-from .adapter import event_from_message
+from .adapter import events_from_message
 from .models import (
     Decision,
     ExecMatch,
@@ -297,7 +297,8 @@ class PolicySet:
 
     def evaluate_message(self, message: Mapping[str, object]) -> Decision:
         try:
-            return self.evaluate(event_from_message(message))
+            events = events_from_message(message)
+            return self.evaluate(events[0]) if len(events) == 1 else self.evaluate_all(events)
         except Exception as error:
             log.warning("policy_message_failed error_type=%s", type(error).__name__)
             return _deny(f"message_error:{type(error).__name__}")

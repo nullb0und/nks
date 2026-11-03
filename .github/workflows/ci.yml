@@ -125,7 +125,7 @@ jobs:
         run: uv run pytest
 
       - name: Policy safety coverage
-        run: uv run pytest supervisor/tests/test_policy.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
+        run: uv run pytest supervisor/tests/test_policy.py supervisor/tests/test_command_normalizer.py --cov=supervisor.policy --cov-branch --cov-fail-under=90
 
       - name: Policy latency benchmark
         run: uv run python infra/scripts/benchmark_policy.py
