@@ -76,7 +76,11 @@ def managed_server(binary: Path, directory: Path, docker_client: Any) -> Iterato
             network="none" if channel_socket else "bridge",
         )
         app = create_app(
-            "native-integration", runtime_mock=True, docker_manager=manager, runtime_launch=launch
+            "native-integration",
+            runtime_mock=True,
+            docker_manager=manager,
+            runtime_launch=launch,
+            audit_root=directory / "audit",
         )
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": listeners}, daemon=True)

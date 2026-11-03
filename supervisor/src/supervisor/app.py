@@ -9,10 +9,12 @@ import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+import rfc8785
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -21,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketDisconnect
 
 from supervisor import __version__
+from supervisor.audit import AuditError, AuditWriter
 from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
@@ -91,6 +94,7 @@ def create_app(
     image_catalog: ImageCatalog | None = None,
     on_channel_event: Callable[[str, UUID, str], None] | None = None,
     policy: PolicySet | None = None,
+    audit_root: Path | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
@@ -109,6 +113,43 @@ def create_app(
     containers: dict[UUID, str] = {}
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
+    audits: dict[UUID, AuditWriter] = {}
+    if audit_root is not None:
+        audit_root = audit_root.resolve()
+        if runtime_launch is not None:
+            mount = runtime_launch.runtime_dir.resolve()
+            if audit_root.is_relative_to(mount) or mount.is_relative_to(audit_root / "sessions"):
+                raise ValueError("Audit data must be outside the runtime bind mount")
+    policy_hash = (
+        hashlib.sha256(
+            rfc8785.dumps(
+                {
+                    "rules": [rule.model_dump(mode="json") for rule in policy.rules],
+                    "permitted_roots": policy.permitted_roots,
+                    "platform": policy.platform,
+                }
+            )
+        ).hexdigest()
+        if policy is not None and audit_root is not None
+        else None
+    )
+
+    def audit_event(session_id: UUID, event: dict[str, Any]) -> bool:
+        writer = audits.get(session_id)
+        if writer is None:
+            return audit_root is None
+        try:
+            writer.record(event)
+        except AuditError:
+            security_log.error("audit.write_failed session=%s", session_id)
+            return False
+        return True
+
+    async def finish_audit(session_id: UUID, action: str) -> None:
+        writer = audits.get(session_id)
+        if writer is not None:
+            await writer.close({"type": "session.stop", "action": action})
+            audits.pop(session_id, None)
 
     def channel_event(kind: str, session_id: UUID, reason: str) -> None:
         security_log.warning(
@@ -121,6 +162,8 @@ def create_app(
         if on_channel_event is not None:
             with suppress(Exception):
                 on_channel_event(kind, session_id, reason)
+        if session_id in audits:
+            audit_event(session_id, {"type": kind, "reason": reason})
 
     def reject(session_id: UUID, reason: str) -> None:
         security_log.warning(
@@ -151,6 +194,13 @@ def create_app(
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.kill, container_id)
                 docker_manager.close()
+            results = await asyncio.gather(
+                *(finish_audit(session_id, "shutdown") for session_id in tuple(audits)),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    security_log.error("audit.close_failed")
 
     app = FastAPI(
         title="Sandboxed Agent Workbench supervisor", version=__version__, lifespan=lifespan
@@ -215,6 +265,7 @@ def create_app(
             created = manager.create()
             session_id = created.id
             listener: SessionListener | None = None
+            image_digest = None
             try:
                 listener = SessionListener(used_ports)
                 channel_socket = None
@@ -250,12 +301,32 @@ def create_app(
                         network=runtime_launch.network,
                     )
                     containers[created.id] = await asyncio.to_thread(docker_manager.create, config)
+                    if audit_root is not None:
+                        image_digest = await asyncio.to_thread(
+                            docker_manager.image_digest, containers[created.id]
+                        )
                 elif launch is not None:
                     raise HTTPException(
                         status_code=409, detail="Docker lifecycle is not configured"
                     )
+                if audit_root is not None:
+                    audits[session_id] = await AuditWriter.open(
+                        audit_root,
+                        session_id,
+                        started_at=created.created_at.isoformat(),
+                        policy_hash=policy_hash,
+                        image_digest=image_digest,
+                    )
             except BaseException:
                 manager.transition(created.id, "stop")
+                container_id = containers.pop(session_id, None)
+                if docker_manager is not None and container_id is not None:
+                    unsettled_containers.add(session_id)
+                    containers[session_id] = container_id
+                    with suppress(DockerFailure):
+                        await asyncio.to_thread(docker_manager.remove, container_id, force=True)
+                        unsettled_containers.discard(session_id)
+                        containers.pop(session_id, None)
                 if listener is not None:
                     await listener.close()
                 raise
@@ -291,6 +362,7 @@ def create_app(
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.remove, container_id, force=True)
                             unsettled_containers.discard(session_id)
+                        await finish_audit(session_id, "start_failed")
                         raise
                 pending = list(channels.pop(session_id, set())) if stopping else []
                 connection = runtime.active.get(session_id)
@@ -309,6 +381,10 @@ def create_app(
                     # a competing create cannot overlap an old live container.
                     await asyncio.to_thread(method, container_id)
                     unsettled_containers.discard(session_id)
+                if stopping:
+                    await finish_audit(session_id, action)
+                else:
+                    audit_event(session_id, {"type": f"session.{action}"})
         finally:
             await _close_channels(pending)
             if listener is not None:
@@ -493,9 +569,17 @@ def create_app(
                     if not manager.authorize_hash(session_id, credential_hash):
                         reject(session_id, "revoked_runtime_credential")
                         raise ValueError("Session is no longer active")
+                    model_audited = kind != "model.request" or audit_event(
+                        session_id, {"type": kind, "input_bytes": len(text.encode())}
+                    )
                     if managed_runtime:
-                        if kind not in {"model.request", "heartbeat"} or (
-                            kind == "model.request" and manager.get(session_id).state != "running"
+                        if (
+                            not model_audited
+                            or kind not in {"model.request", "heartbeat"}
+                            or (
+                                kind == "model.request"
+                                and manager.get(session_id).state != "running"
+                            )
                         ):
                             await websocket.send_json(
                                 envelope(
@@ -506,7 +590,19 @@ def create_app(
                                 )
                             )
                         else:
-                            await asyncio.wait_for(runtime.handle(session_id, message), timeout=1)
+                            started = loop.time()
+                            size = await asyncio.wait_for(
+                                runtime.handle(session_id, message), timeout=1
+                            )
+                            if size is not None:
+                                audit_event(
+                                    session_id,
+                                    {
+                                        "type": "model.response",
+                                        "output_bytes": size,
+                                        "latency_ms": (loop.time() - started) * 1000,
+                                    },
+                                )
                             if kind == "heartbeat" and docker_manager is not None:
                                 container_id = containers.get(session_id)
                                 if container_id is not None:
@@ -520,9 +616,36 @@ def create_app(
                         # Policy authorizes intent only; brokers execute separately.
                         allow = (
                             manager.get(session_id).state == "running"
+                            and model_audited
                             and policy is not None
                             and policy.evaluate_message(message).allow
                         )
+                        if not audit_event(
+                            session_id,
+                            {
+                                "type": "policy.verdict",
+                                "request_type": kind,
+                                "request_id": message["id"],
+                                "allow": allow,
+                                "payload": {
+                                    key: value
+                                    for key, value in message["payload"].items()
+                                    if kind != "model.request"
+                                    and key
+                                    in {
+                                        "command",
+                                        "cwd",
+                                        "path",
+                                        "destination",
+                                        "host",
+                                        "port",
+                                        "protocol",
+                                        "timeout_ms",
+                                    }
+                                },
+                            },
+                        ):
+                            allow = False
                         await websocket.send_json(
                             {
                                 "schema_version": 1,

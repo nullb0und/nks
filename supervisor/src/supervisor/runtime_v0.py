@@ -1,5 +1,6 @@
 """Opt-in SA-12 echo fixture and heartbeat observation; no provider or tool execution."""
 
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -49,7 +50,7 @@ class RuntimeV0:
             ),
         }
 
-    async def handle(self, session_id: UUID, message: dict[str, Any]) -> None:
+    async def handle(self, session_id: UUID, message: dict[str, Any]) -> int | None:
         connection = self.active[session_id]
         stats = self.observations.setdefault(
             session_id,
@@ -79,7 +80,7 @@ class RuntimeV0:
                         version=connection.version,
                     )
                 )
-                return
+                return None
             connection.model_requests += 1
             stats["model_requests"] += 1
             if connection.call_id is None:
@@ -98,8 +99,9 @@ class RuntimeV0:
                 connection.tool_results += 1
                 stats["tool_results"] += 1
                 result = {"id": message["id"], "content": "Echo complete.", "tool_calls": []}
-            await connection.websocket.send_json(
-                envelope(session_id, "model.response", result, version=connection.version)
-            )
+            response = envelope(session_id, "model.response", result, version=connection.version)
+            await connection.websocket.send_json(response)
+            return len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode())
         else:
             raise ValueError("Wrong message direction")
+        return None

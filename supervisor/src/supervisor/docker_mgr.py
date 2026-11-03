@@ -503,6 +503,11 @@ class DockerManager:
                 "exit_code": state.get("ExitCode"),
             }
 
+    def image_digest(self, container_id: str) -> str:
+        with self._lock, operation("image_digest"):
+            digest: str = self._get(container_id).attrs["Image"]
+            return digest
+
     def logs(self, container_id: str, *, tail: int = 100) -> str:
         if not 1 <= tail <= 1000:
             raise DockerFailure(DockerCode.INVALID_CONFIG, "logs")
