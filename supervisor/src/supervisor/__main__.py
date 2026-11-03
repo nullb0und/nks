@@ -62,6 +62,7 @@ def main() -> None:
             )
         app = create_app(
             token,
+            audit_root=args.state_dir or Path.home() / ".saw",
             runtime_mock=args.runtime_mock,
             docker_manager=docker_manager,
             runtime_launch=runtime_launch,

@@ -1,10 +1,12 @@
 """Catalog images launched through SA-9 + production SA-11 + SA-12."""
 
 import json
+from pathlib import Path
 
 import pytest
 from e2e.managed_runtime import ManagedRuntime
 from e2e.runtime_fixture import AUTH, wait_stats
+from supervisor.audit import verify
 
 pytestmark = pytest.mark.docker
 IMAGES = [
@@ -12,6 +14,23 @@ IMAGES = [
     "node",
     "build-tools",
 ]
+
+
+def test_audit_log_stays_on_host(managed_runtime: ManagedRuntime) -> None:
+    rig = managed_runtime
+    base, container_id, _ = rig.create("ubuntu-python")
+    rig.start(base)
+    audit_root = rig.manager.state_dir.parent / "audit"
+    path = audit_root / base.removeprefix("/") / "audit.jsonl"
+    assert path.is_file()
+    container = rig.docker.containers.get(container_id)
+    for mount in container.attrs["Mounts"]:
+        assert not audit_root.is_relative_to(Path(mount["Source"]))
+    assert container.exec_run(["test", "!", "-e", str(path)]).exit_code == 0
+    assert rig.client.post(base + "/stop", headers=AUTH).status_code == 200
+    assert verify(path, anchor=True).valid
+    header = json.loads(path.read_bytes().splitlines()[0])
+    assert header["event"]["image_digest"] == container.attrs["Image"]
 
 
 @pytest.mark.parametrize("image", IMAGES)
