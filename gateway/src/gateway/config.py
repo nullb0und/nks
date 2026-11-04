@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +29,30 @@ class Settings(BaseSettings):
     forwarded_allow_ips: str = "127.0.0.1"
     migrate_on_start: bool = False
     alembic_config: Path = Path("gateway/alembic.ini")
+    # Inject via environment or _secrets_dir; never generate persistent server keys at startup.
+    auth_signing_key: SecretStr | None = None
+    auth_signing_kid: str = Field(default="", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
+    auth_verification_keys: dict[str, str] = Field(default_factory=dict, repr=False)
+    auth_pepper: SecretStr | None = None
+    auth_issuer: str = "saw-gateway"
+    auth_audience: str = "saw-gateway-v1"
+    registration_invite_required: bool = False
+    registration_invite_code: SecretStr | None = None
+    auth_rate_window_seconds: int = Field(default=300, ge=1, le=3600)
+    auth_ip_limit: int = Field(default=30, ge=1, le=1000)
+    auth_account_limit: int = Field(default=10, ge=1, le=100)
+    auth_lockout_failures: int = Field(default=5, ge=1, le=20)
+    auth_lockout_seconds: int = Field(default=900, ge=1, le=3600)
+    auth_public_url: str = "http://127.0.0.1:8000"
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: SecretStr | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from: str | None = None
+    mail_provider: Literal["smtp", "mailpit"] = "smtp"
+    mailpit_url: str | None = None
+    mailpit_username: SecretStr | None = None
+    mailpit_password: SecretStr | None = None
 
     @property
     def https_only(self) -> bool:
@@ -51,4 +76,48 @@ class Settings(BaseSettings):
             raise ValueError("Staging requires database credentials and a strong metrics token")
         if self.request_timeout_seconds <= self.upstream_timeout_seconds:
             raise ValueError("Request deadline must exceed the upstream deadline")
+        if self.auth_signing_key and (not self.auth_signing_kid or not self.auth_pepper):
+            raise ValueError("Auth signing requires a key ID and an abuse-protection secret")
+        if self.auth_pepper and len(self.auth_pepper.get_secret_value()) < 32:
+            raise ValueError("The abuse-protection secret must contain at least 32 characters")
+        if self.registration_invite_required and not self.registration_invite_code:
+            raise ValueError("Closed registration requires an invite secret")
+        if bool(self.smtp_username) != bool(self.smtp_password):
+            raise ValueError("SMTP username and password must be configured together")
+        public_origin = urlsplit(self.auth_public_url)
+        if (
+            public_origin.scheme not in {"http", "https"}
+            or not public_origin.hostname
+            or public_origin.username
+            or public_origin.password
+            or public_origin.query
+            or public_origin.fragment
+            or public_origin.path not in {"", "/"}
+        ):
+            raise ValueError("Auth public URL must be an origin")
+        if self.mail_provider == "mailpit":
+            origin = urlsplit(self.mailpit_url or "")
+            if (
+                self.environment not in {"test", "staging"}
+                or origin.scheme != "https"
+                or not origin.hostname
+                or origin.username
+                or origin.password
+                or origin.query
+                or origin.fragment
+                or origin.path not in {"", "/"}
+                or not self.mailpit_username
+                or not self.mailpit_password
+                or not self.smtp_from
+            ):
+                raise ValueError("Mailpit requires a secured HTTPS test/staging inbox")
+        if (
+            self.https_only
+            and self.auth_signing_key
+            and (
+                not self.auth_public_url.startswith("https://")
+                or (self.mail_provider == "smtp" and (not self.smtp_host or not self.smtp_from))
+            )
+        ):
+            raise ValueError("Staging auth requires an HTTPS public origin and an email provider")
         return self

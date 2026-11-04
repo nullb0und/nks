@@ -1,0 +1,73 @@
+{
+  "story": "SA-18",
+  "date": "2026-11-04",
+  "branch": "core/sa-18",
+  "base_commit": "3794ab0",
+  "gateway_tests": {
+    "command": "pytest gateway/tests -m 'docker or not docker'",
+    "backends": [
+      "SQLite",
+      "Postgres 17 (disposable local Docker database)"
+    ],
+    "passed": 106,
+    "skipped": 3,
+    "skip_reason": "The three SQLite variants for Postgres-only row locking, concurrent limits and migration-schema comparison",
+    "postgres_concurrent_refresh_reuse": "passed",
+    "postgres_atomic_rate_limits": "passed",
+    "alembic_metadata_comparison": "passed"
+  },
+  "workspace_python_regression": {
+    "command": "pytest",
+    "passed": 460,
+    "skipped": 17,
+    "deselected": 51,
+    "note": "Final non-Docker regression after security fixes and HTTPS email provider tests"
+  },
+  "static_checks": {
+    "ruff_gateway": "passed",
+    "ruff_format_gateway": "passed",
+    "mypy_workspace": "passed (73 source files)",
+    "git_diff_check": "passed"
+  },
+  "dependencies": {
+    "audit": "pip-audit --require-hashes --no-deps --disable-pip against locked gateway production export",
+    "result": "No known vulnerabilities found"
+  },
+  "argon2id_local_benchmark": {
+    "platform": "Windows, Python 3.12",
+    "memory_kib": 65536,
+    "time_cost": 3,
+    "parallelism": 4,
+    "verification_samples": 20,
+    "median_ms": 38.8,
+    "p95_ms": 39.7,
+    "maximum_concurrent_operations_per_process": 2,
+    "note": "Local measurement only; validate CPU, memory and concurrency on staging hardware"
+  },
+  "docker_image": {
+    "tag": "saw-gateway:sa18-local",
+    "build": "passed",
+    "entrypoint_migrations": "passed",
+    "http_smoke": {
+      "/healthz": 200,
+      "/readyz": 200,
+      "/v1/me_without_token": 401,
+      "/v1/chat_without_token": 401
+    },
+    "runtime_user": "10001:10001",
+    "prompt_canary_absent_from_logs": true
+  },
+  "external_acceptance": {
+    "real_mailbox_staging_password_reset": "passed in isolated HTTPS/Postgres/STARTTLS Mailpit staging; public hosted run pending GitHub repository authorization",
+    "second_developer_security_review": "pending; automated tests and self-review are not a second developer review",
+    "independent_ai_security_review": "completed; four confirmed findings fixed and independently rechecked; see ../security/sa18-review.md"
+  },
+  "security_followup": {
+    "date": "2026-11-04",
+    "independent_ai_review": "completed; four findings fixed and rechecked",
+    "local_smtp_inbox_staging": "passed; see sa18-staging-mail.json",
+    "human_security_signoff": "pending",
+    "hosted_staging": "Deployment-specific configuration is maintained outside the repository"
+  },
+  "initial_measurement_date": "2026-11-02"
+}

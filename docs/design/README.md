@@ -14,6 +14,11 @@ Rules of thumb:
 - [Session API and lifecycle (SA-9)](supervisor-sessions.md): local FastAPI service,
   single-session transitions, authentication and the SA-7 runtime channel.
 
+## Gateway
+
+- [User accounts and authentication (SA-18)](gateway-auth.md): versioned-route
+  protection, credential rotation, Postgres locking, email and abuse protection.
+
 ## Completed experiments
 
 - [Spike B — seccomp notification](spike-b-seccomp.md): measured Linux/WSL2
