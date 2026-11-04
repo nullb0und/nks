@@ -14,8 +14,20 @@ if TYPE_CHECKING:
 
 from gateway.config import Settings
 
-EVENTS = frozenset({"request_complete", "gateway_error", "configuration_invalid"})
-FIELDS = ("request_id", "method", "route", "status", "duration_ms", "error_type")
+EVENTS = frozenset(
+    {"request_complete", "model_request_complete", "gateway_error", "configuration_invalid"}
+)
+FIELDS = (
+    "request_id",
+    "method",
+    "route",
+    "status",
+    "duration_ms",
+    "error_type",
+    "model_alias",
+    "input_tokens",
+    "output_tokens",
+)
 log = logging.getLogger("gateway")
 
 
@@ -39,7 +51,7 @@ def configure_logging() -> None:
     root.handlers = [handler]
     root.setLevel(logging.WARNING)
     log.setLevel(logging.INFO)
-    for name in ("uvicorn.access", "httpx2", "httpcore2", "sqlalchemy.engine"):
+    for name in ("uvicorn.access", "httpx2", "httpcore2", "anthropic", "sqlalchemy.engine"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 

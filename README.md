@@ -134,6 +134,8 @@ Evaluation order for every event:
 
 The [SA-17 gateway runbook](docs/runbooks/gateway-staging.md) covers the FastAPI
 skeleton, Postgres migrations, pass-through logging rules and Render staging.
+The [SA-19 Claude runbook](docs/runbooks/gateway-claude.md) describes authenticated
+chat, normalized content blocks, SSE events and the optional staging tool smoke test.
 
 - Agent calls `http://host:<port>/v1/...` with the session token. The supervisor adds the user's gateway credential and forwards. No provider keys exist on the host or in the container.
 - Gateway (server): user auth, provider adapters (OpenAI, Gemini, Anthropic behind one internal interface), per-user rate limits and usage metering, pass-through by default (store usage metadata only). Billing is a plug-in module, decided later.

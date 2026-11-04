@@ -2,7 +2,8 @@
 
 The gateway is a separate server. Its environment/secret store is the future
 home of provider credentials; neither the supervisor nor the container receives
-those credentials. The skeleton makes no provider calls and needs no provider key.
+those credentials. Operational routes need no provider key. See the
+[SA-19 Claude runbook](gateway-claude.md) for chat configuration, auth and SSE contracts.
 
 ## Local development
 
@@ -33,21 +34,22 @@ run `just gateway-migrate`, then `just gateway-dev`. OpenAPI is published at
 | `GET /healthz` | Liveness: `200 {"status":"ok"}`; independent of Postgres |
 | `GET /readyz` | Checks Postgres connectivity and expected Alembic revision; 503 until ready |
 | `GET /version` | Package version and optional build revision, with no configuration/secrets |
-| `POST /v1/chat` | Validates the shared SA-7 normalized model request and returns 501 |
+| `POST /v1/chat` | Authenticated Claude chat (JSON/SSE); unsupported providers return 501 |
 | `GET /metrics` | Prometheus metrics; requires the metrics bearer credential |
 
 The chat request is the payload in `schemas/model-request.schema.json`: provider,
 model, messages, optional parameters and stream. Unknown top-level fields and
-invalid tool-call correlation fields reject with 422. SA-19 will validate
-provider-specific generation options and implement adapters; no provider-routing
-endpoint, credential forwarding or fake response is implemented here. SA-18 owns
-user/session authentication. The current 501 endpoint exposes no model capability.
+invalid tool-call correlation fields reject with 422. SA-19 also accepts normalized
+content blocks and validates provider generation options. No credential forwarding
+is supported. SA-18 owns user/session authentication; until it lands, chat uses a
+separate temporary bearer secret. See the Claude runbook for the handover behavior.
 
-Errors use exactly `{error:{code,message}}`; validation errors never echo input.
+Operational/validation errors use `{error:{code,message}}`; provider errors add a
+`retryable` flag. Validation errors never echo input.
 All responses have a canonical UUID `X-Request-ID`. Invalid incoming IDs are
 replaced. Request bodies are capped at **5 MiB**, including chunked requests and
 clients lying about Content-Length. CORS is disabled. The request deadline is
-40 seconds; the future outbound client's default read/write deadline is 30
+40 seconds; the outbound client's default read/write deadline is 30
 seconds with 5-second connect/pool limits, no redirects and no environment proxy.
 
 Readiness has a 3-second overall deadline, bounded connection/pool waits and a
@@ -56,7 +58,8 @@ Postgres statement timeout. A DB outage or migration mismatch never passes readi
 ## Pass-through telemetry
 
 Logs are JSON with only a fixed event name, request ID, normalized method,
-**route template**, response status, duration and exception class. Unknown paths
+**route template**, response status, duration and exception class. Model-completion
+events also include configured alias and input/output token counts. Unknown paths
 use the single `unmatched` label. Never log request/response bodies, query strings,
 headers, authorization values, SQL parameters, exception messages, stack locals,
 provider content or API keys. Uvicorn access logging is disabled; the JSON

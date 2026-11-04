@@ -1,11 +1,13 @@
-"""Gateway skeleton. The model provider path intentionally returns HTTP 501."""
+"""Gateway operations and authenticated provider-neutral chat API."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from time import perf_counter
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
 
 from gateway import __version__
 from gateway.auth import require_metrics_token
@@ -14,6 +16,17 @@ from gateway.db import Database
 from gateway.metering import Metrics
 from gateway.observability import ErrorTracker
 from gateway.providers import upstream_client
+from gateway.providers.access import chat_auth_dependency
+from gateway.providers.chat import ChatStreamResponse, connected, events, normalize, telemetry
+from gateway.providers.claude import ClaudeAdapter, make_client
+from gateway.providers.types import (
+    Adapter,
+    Completion,
+    ProviderError,
+    ProviderErrorResponse,
+    ProviderRequest,
+    Usage,
+)
 
 from .middleware import GatewayMiddleware, error_response
 from .models import ChatRequest, ErrorResponse
@@ -36,6 +49,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     readiness: Callable[[], Awaitable[bool]] | None = None,
+    adapter: Adapter | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     database = Database(settings)
@@ -44,8 +58,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        async with upstream_client(settings) as upstream:
-            app.state.upstream = upstream
+        async with AsyncExitStack() as stack:
+            app.state.upstream = await stack.enter_async_context(upstream_client(settings))
+            if adapter is None and settings.claude_api_key:
+                client = await stack.enter_async_context(make_client(settings))
+                app.state.adapter = ClaudeAdapter(client, settings)
             try:
                 yield
             finally:
@@ -61,6 +78,7 @@ def create_app(
     app.state.settings = settings
     app.state.database = database
     app.state.metrics = metrics
+    app.state.adapter = adapter
     app.add_middleware(GatewayMiddleware, settings=settings, metrics=metrics, tracker=tracker)
 
     @app.exception_handler(HTTPException)
@@ -75,6 +93,10 @@ def create_app(
     async def invalid_request(request: Request, error: RequestValidationError) -> Response:
         # No errors(), body, error text or offending values in replies or logs.
         return error_response(422, *ERRORS[422])
+
+    @app.exception_handler(ProviderError)
+    async def provider_error(request: Request, error: ProviderError) -> Response:
+        return JSONResponse({"error": error.detail.model_dump()}, status_code=error.status)
 
     @app.get("/healthz")
     async def health() -> dict[str, str]:
@@ -96,9 +118,51 @@ def create_app(
     async def version() -> dict[str, str]:
         return {"version": __version__, "revision": settings.build_revision}
 
-    @app.post("/v1/chat", response_model=ErrorResponse, status_code=501)
-    async def chat(request: ChatRequest) -> Response:
-        return error_response(501, *ERRORS[501])
+    @app.post(
+        "/v1/chat",
+        response_model=Completion,
+        dependencies=[Depends(chat_auth_dependency())],
+        responses={
+            200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
+            **{
+                code: {"model": ErrorResponse | ProviderErrorResponse}
+                for code in (422, 429, 502, 503, 504)
+            },
+        },
+    )
+    async def chat(payload: ProviderRequest | ChatRequest, request: Request) -> Response:
+        try:
+            normalized = normalize(payload)
+        except ValueError:
+            return error_response(422, *ERRORS[422])
+        if (
+            len(normalized.tools) > settings.chat_max_tools
+            or normalized.params.max_tokens > settings.chat_max_tokens
+        ):
+            return error_response(422, *ERRORS[422])
+        if normalized.params.model_alias not in settings.claude_model_aliases:
+            raise ProviderError("unknown_model", "Unknown model alias.", False, 422)
+        provider: Adapter | None = request.app.state.adapter
+        if provider is None:
+            raise ProviderError("provider_unconfigured", "Provider unavailable.", False, 503)
+        if normalized.stream:
+            stream = events(request, provider, normalized)
+            # Before response headers, upstream failures still have an HTTP error status.
+            first = await connected(request, anext(stream))
+            return ChatStreamResponse(request, stream, first)
+        started, usage = perf_counter(), Usage()
+        try:
+            completion = await connected(request, provider.complete(normalized))
+            usage = completion.usage
+            return JSONResponse(completion.model_dump(mode="json"))
+        except ProviderError:
+            raise
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise provider.map_error(error) from None
+        finally:
+            telemetry(request, normalized, started, usage)
 
     @app.get("/metrics", dependencies=[Depends(require_metrics_token)], include_in_schema=False)
     async def prometheus() -> Response:

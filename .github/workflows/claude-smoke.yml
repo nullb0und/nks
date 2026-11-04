@@ -1,0 +1,34 @@
+name: Optional Claude staging smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-staging-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    # Disabled until a spending-limited commercial key and staging auth are provisioned.
+    # No paid calls on PRs, and no deployment resource IDs or credentials in the repository.
+    if: vars.CLAUDE_SMOKE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --package gateway --no-dev
+      - name: Tiny text/tool round trip against staging
+        env:
+          SAW_CLAUDE_SMOKE_URL: ${{ secrets.CLAUDE_SMOKE_URL }}
+          SAW_CLAUDE_SMOKE_TOKEN: ${{ secrets.CLAUDE_SMOKE_TOKEN }}
+          SAW_CLAUDE_SMOKE_MODEL_ALIAS: ${{ vars.CLAUDE_SMOKE_MODEL_ALIAS || 'claude-default' }}
+        run: uv run --no-sync python -m gateway.providers.smoke

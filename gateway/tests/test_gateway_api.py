@@ -19,10 +19,16 @@ from pydantic import SecretStr, ValidationError
 
 PROMPT = "sensitive-prompt-canary-8f4e42"
 METRICS_TOKEN = "test-metrics-token-" + "a" * 32
+CHAT_TOKEN = "test-chat-token-" + "b" * 32
 
 
 def settings(**overrides: Any) -> Settings:
-    return Settings(environment="test", metrics_token=SecretStr(METRICS_TOKEN), **overrides)
+    return Settings(
+        environment="test",
+        metrics_token=SecretStr(METRICS_TOKEN),
+        chat_token=SecretStr(CHAT_TOKEN),
+        **overrides,
+    )
 
 
 def chat(**overrides: Any) -> dict[str, Any]:
@@ -39,7 +45,10 @@ def client() -> Iterator[TestClient]:
     async def available() -> bool:
         return True
 
-    with TestClient(create_app(settings(), readiness=available)) as connection:
+    with TestClient(
+        create_app(settings(), readiness=available),
+        headers={"Authorization": f"Bearer {CHAT_TOKEN}"},
+    ) as connection:
         yield connection
 
 
@@ -225,7 +234,10 @@ def test_request_and_response_bodies_never_reach_logs(caplog: pytest.LogCaptureF
     logger = logging.getLogger("gateway")
     logger.addHandler(handler)
     try:
-        with caplog.at_level(logging.INFO, logger="gateway"), TestClient(app) as client:
+        with (
+            caplog.at_level(logging.INFO, logger="gateway"),
+            TestClient(app, headers={"Authorization": f"Bearer {CHAT_TOKEN}"}) as client,
+        ):
             assert client.post("/v1/chat", json=chat()).status_code == 501
             assert client.post("/v1/chat", json={"unexpected": PROMPT}).status_code == 422
             response = client.post("/crash", json={"content": PROMPT})

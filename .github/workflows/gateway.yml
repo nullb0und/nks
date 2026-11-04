@@ -70,7 +70,7 @@ jobs:
           curl --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/healthz
           curl --fail http://127.0.0.1:8000/readyz
           code=$(curl -s -o /tmp/gateway-chat-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{"provider":"openai","model":"stub","messages":[{"role":"user","content":"gateway-image-prompt-canary"}]}' http://127.0.0.1:8000/v1/chat)
-          test "$code" = 501
+          test "$code" = 401
           if docker logs gateway-ci 2>&1 | grep -q gateway-image-prompt-canary; then
             echo 'Request body appeared in gateway logs' >&2
             exit 1
