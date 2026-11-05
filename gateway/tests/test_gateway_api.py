@@ -13,21 +13,19 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 from gateway.api.app import create_app
 from gateway.api.middleware import MAX_BODY_BYTES
-from gateway.auth import enforce_v1_auth
+from gateway.auth import enforce_v1_auth, require_user
 from gateway.config import Settings
 from gateway.observability import SafeJsonFormatter, sanitize_sentry_event
 from pydantic import SecretStr, ValidationError
 
 PROMPT = "sensitive-prompt-canary-8f4e42"
 METRICS_TOKEN = "test-metrics-token-" + "a" * 32
-CHAT_TOKEN = "test-chat-token-" + "b" * 32
 
 
 def settings(**overrides: Any) -> Settings:
     return Settings(
         environment="test",
         metrics_token=SecretStr(METRICS_TOKEN),
-        chat_token=SecretStr(CHAT_TOKEN),
         **overrides,
     )
 
@@ -49,6 +47,7 @@ def client() -> Iterator[TestClient]:
     app = create_app(settings(), readiness=available)
     # SA-17 payload/telemetry tests isolate auth; SA-18 exercises the real boundary separately.
     app.dependency_overrides[enforce_v1_auth] = lambda: None
+    app.dependency_overrides[require_user] = lambda: None
     with TestClient(app) as connection:
         yield connection
 
@@ -238,6 +237,7 @@ def test_staging_https_and_hsts() -> None:
 def test_request_and_response_bodies_never_reach_logs(caplog: pytest.LogCaptureFixture) -> None:
     app = create_app(settings())
     app.dependency_overrides[enforce_v1_auth] = lambda: None
+    app.dependency_overrides[require_user] = lambda: None
 
     @app.post("/crash")
     async def crash(request: Request) -> None:
@@ -256,7 +256,7 @@ def test_request_and_response_bodies_never_reach_logs(caplog: pytest.LogCaptureF
     try:
         with (
             caplog.at_level(logging.INFO, logger="gateway"),
-            TestClient(app, headers={"Authorization": f"Bearer {CHAT_TOKEN}"}) as client,
+            TestClient(app) as client,
         ):
             assert client.post("/v1/chat", json=chat()).status_code == 501
             assert client.post("/v1/chat", json={"unexpected": PROMPT}).status_code == 422

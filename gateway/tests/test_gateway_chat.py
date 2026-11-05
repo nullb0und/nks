@@ -10,15 +10,20 @@ from typing import Any
 
 import httpx2
 import pytest
-from fastapi import HTTPException, Request
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from gateway.api.app import create_app
 from gateway.config import Settings
+from gateway.db import Base, Database
 from gateway.observability import SafeJsonFormatter
 from gateway.providers.claude import ClaudeAdapter
 from gateway.providers.smoke import smoke
+from gateway.providers.types import Adapter
 from pydantic import SecretStr
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 from starlette.types import Message
+from test_auth import EMAIL, PASSWORD, Harness, Inbox, private_pem
 from test_claude_adapter import (
     CANARY,
     SSE,
@@ -31,23 +36,49 @@ from test_claude_adapter import (
     tool_events,
 )
 
-from gateway import auth
-
 TOKEN = "test-chat-credential-" + "a" * 32
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def settings(**overrides: Any) -> Settings:
-    return config(chat_token=SecretStr(TOKEN), **overrides)
+    return config(
+        auth_signing_key=SecretStr(private_pem(Ed25519PrivateKey.generate())),
+        auth_signing_kid="chat-test",
+        auth_pepper=SecretStr("chat-test-" + "p" * 32),
+        **overrides,
+    )
+
+
+@contextmanager
+def authenticated(configuration: Settings, adapter: Adapter | None = None) -> Iterator[TestClient]:
+    database = object.__new__(Database)
+    database.timeout = 3
+    database.engine = create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        hide_parameters=True,
+    )
+    Base.metadata.create_all(database.engine)
+    inbox = Inbox()
+    app = create_app(configuration, database=database, mailer=inbox, adapter=adapter)
+    try:
+        with TestClient(app) as browser:
+            harness = Harness(browser, app.state.auth, inbox)
+            harness.verified()
+            pair = harness.login()
+            browser.headers["Authorization"] = f"Bearer {pair['access_token']}"
+            yield browser
+    finally:
+        database.engine.dispose()
 
 
 @contextmanager
 def connection(events: list[dict[str, Any]], **overrides: Any) -> Iterator[TestClient]:
     client = sdk(httpx2.MockTransport(lambda request: httpx2.Response(200, stream=SSE(events))))
     configuration = settings(**overrides)
-    app = create_app(configuration, adapter=ClaudeAdapter(client, configuration))
     try:
-        with TestClient(app, headers=HEADERS) as browser:
+        with authenticated(configuration, ClaudeAdapter(client, configuration)) as browser:
             yield browser
     finally:
         asyncio.run(client.close())
@@ -147,13 +178,13 @@ def test_optional_smoke_roundtrip_with_mock_provider() -> None:
 
         async with sdk(httpx2.MockTransport(respond)) as provider:
             configuration = settings()
-            app = create_app(configuration, adapter=ClaudeAdapter(provider, configuration))
-            async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=app),
-                base_url="https://testserver",
-                headers=HEADERS,
-            ) as client:
-                await smoke(client, "claude-default")
+            with authenticated(configuration, ClaudeAdapter(provider, configuration)) as browser:
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=browser.app),
+                    base_url="https://testserver",
+                    headers={"Authorization": browser.headers["Authorization"]},
+                ) as client:
+                    await smoke(client, "claude-default")
         assert calls == 2
 
     asyncio.run(run())
@@ -161,44 +192,45 @@ def test_optional_smoke_roundtrip_with_mock_provider() -> None:
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong", "Basic test"])
 def test_auth_is_required(authorization: str | None) -> None:
-    app = create_app(settings())
-    with TestClient(app) as client:
+    with connection(text_events()) as client:
+        del client.headers["Authorization"]
         headers = {"Authorization": authorization} if authorization else {}
         assert client.post("/v1/chat", json=payload(), headers=headers).status_code == 401
 
 
 def test_duplicate_credentials_and_unconfigured_auth() -> None:
-    with TestClient(create_app(settings())) as client:
+    with connection(text_events()) as client:
+        valid = client.headers["Authorization"]
         assert (
             client.post(
                 "/v1/chat",
                 json=payload(),
                 headers=[
-                    ("Authorization", f"Bearer {TOKEN}"),
-                    ("Authorization", f"Bearer {TOKEN}"),
+                    ("Authorization", valid),
+                    ("Authorization", valid),
                 ],
             ).status_code
             == 401
         )
     with TestClient(create_app(config())) as client:
         assert client.post("/v1/chat", json=payload()).status_code == 401
-        assert client.post("/v1/chat", json=payload(), headers=HEADERS).status_code == 503
+        assert client.post("/v1/chat", json=payload(), headers=HEADERS).status_code == 401
 
 
-def test_sa18_dependency_supersedes_stub_without_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    def require_user(request: Request) -> None:
-        if request.headers.get("authorization") != "Bearer valid-user-session":
-            raise HTTPException(401)
-
-    monkeypatch.setattr(auth, "require_user", require_user, raising=False)
+def test_real_user_auth_and_revocation_protect_chat() -> None:
     with connection(text_events()) as client:
-        assert client.post("/v1/chat", json=payload()).status_code == 401
+        assert client.post("/v1/chat", json=payload()).status_code == 200
+        assert client.post("/v1/chat", json=payload(), headers=HEADERS).status_code == 401
+        pair = client.post("/v1/auth/login", json={"email": EMAIL, "password": PASSWORD}).json()
+        headers = {"Authorization": f"Bearer {pair['access_token']}"}
+        assert client.post("/v1/chat", json=payload(), headers=headers).status_code == 200
         assert (
             client.post(
-                "/v1/chat", json=payload(), headers={"Authorization": "Bearer valid-user-session"}
+                "/v1/auth/logout", json={"refresh_token": pair["refresh_token"]}
             ).status_code
-            == 200
+            == 204
         )
+        assert client.post("/v1/chat", json=payload(), headers=headers).status_code == 401
 
 
 @pytest.mark.parametrize(
@@ -221,7 +253,6 @@ def test_limits_and_invalid_inputs_do_not_call_provider(variant: str) -> None:
 
     client = sdk(httpx2.MockTransport(forbidden))
     configuration = settings(chat_max_tokens=32, chat_max_tools=0)
-    app = create_app(configuration, adapter=ClaudeAdapter(client, configuration))
     data = payload(params={"model_alias": "claude-default", "max_tokens": 32})
     if variant == "cap":
         data["params"]["max_tokens"] = 33
@@ -248,7 +279,7 @@ def test_limits_and_invalid_inputs_do_not_call_provider(variant: str) -> None:
             "parameters": {"api_key": CANARY},
         }
     try:
-        with TestClient(app, headers=HEADERS) as browser:
+        with authenticated(configuration, ClaudeAdapter(client, configuration)) as browser:
             response = browser.post("/v1/chat", json=data)
             assert response.status_code == 422
             assert CANARY not in response.text
@@ -257,7 +288,7 @@ def test_limits_and_invalid_inputs_do_not_call_provider(variant: str) -> None:
 
 
 def test_unconfigured_provider_is_generic() -> None:
-    with TestClient(create_app(settings()), headers=HEADERS) as client:
+    with authenticated(settings()) as client:
         response = client.post("/v1/chat", json=payload())
         assert response.status_code == 503
         assert response.json()["error"]["retryable"] is False
@@ -330,7 +361,6 @@ def test_disconnect_cancels_upstream(streaming: bool, after_first: bool) -> None
 
         async with sdk(httpx2.MockTransport(respond)) as client:
             configuration = settings()
-            app = create_app(configuration, adapter=ClaudeAdapter(client, configuration))
             body = json.dumps(payload(stream=streaming)).encode()
             delivered = False
 
@@ -359,10 +389,13 @@ def test_disconnect_cancels_upstream(streaming: bool, after_first: bool) -> None
                 "http_version": "1.1",
                 "headers": [
                     (b"content-type", b"application/json"),
-                    (b"authorization", f"Bearer {TOKEN}".encode()),
+                    (b"authorization", b""),
                 ],
             }
-            await asyncio.wait_for(app(scope, receive, send), timeout=2)
+            with authenticated(configuration, ClaudeAdapter(client, configuration)) as browser:
+                authorization = browser.headers["Authorization"]
+                scope["headers"][-1] = (b"authorization", authorization.encode())
+                await asyncio.wait_for(browser.app(scope, receive, send), timeout=2)
             assert upstream.closed
 
     asyncio.run(run())

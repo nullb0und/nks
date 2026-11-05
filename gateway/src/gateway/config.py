@@ -31,7 +31,6 @@ class Settings(BaseSettings):
     migrate_on_start: bool = False
     alembic_config: Path = Path("gateway/alembic.ini")
     # Gateway-only secrets. Never supplied through chat request payloads.
-    chat_token: SecretStr | None = None
     claude_api_key: SecretStr | None = None
     claude_model_aliases: dict[str, str] = Field(default_factory=dict)
     chat_max_tools: int = Field(default=32, ge=0, le=128)
@@ -93,8 +92,6 @@ class Settings(BaseSettings):
             and self.claude_total_timeout_seconds >= self.request_timeout_seconds
         ):
             raise ValueError("Request deadline must exceed the Claude deadline")
-        if self.chat_token and len(self.chat_token.get_secret_value()) < 32:
-            raise ValueError("The temporary chat credential must contain at least 32 characters")
         if any(
             not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", alias)
             or not re.fullmatch(r"[A-Za-z0-9._:-]{1,200}", model)

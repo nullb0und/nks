@@ -3,7 +3,6 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from time import perf_counter
-from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request, Response
@@ -22,7 +21,6 @@ from gateway.db import Database
 from gateway.metering import Metrics
 from gateway.observability import ErrorTracker
 from gateway.providers import upstream_client
-from gateway.providers.access import chat_auth_dependency
 from gateway.providers.chat import ChatStreamResponse, connected, events, normalize, telemetry
 from gateway.providers.claude import ClaudeAdapter, make_client
 from gateway.providers.types import (
@@ -144,7 +142,7 @@ def create_app(
     @app.post(
         "/v1/chat",
         response_model=Completion,
-        dependencies=[Depends(chat_auth_dependency())],
+        dependencies=[Depends(require_user)],
         responses={
             200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
             **{

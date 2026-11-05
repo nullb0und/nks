@@ -45,8 +45,8 @@ The chat request is the payload in `schemas/model-request.schema.json`: provider
 model, messages, optional parameters and stream. Unknown top-level fields and
 invalid tool-call correlation fields reject with 422. SA-19 also accepts normalized
 content blocks and validates provider generation options. No credential forwarding
-is supported. SA-18 owns user/session authentication; until it lands, chat uses a
-separate temporary bearer secret. See the Claude runbook for the handover behavior.
+is supported. Chat uses SA-18's real user/session authentication. See the Claude
+runbook for the chat contract and the auth runbook for obtaining an access token.
 
 Operational/validation errors use `{error:{code,message}}`; provider errors add a
 `retryable` flag. Validation errors never echo input.

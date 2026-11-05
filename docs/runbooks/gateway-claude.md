@@ -15,7 +15,6 @@ Supply settings through the deployment secret manager, never a repository `.env`
 | --- | --- |
 | `SAW_GATEWAY_CLAUDE_API_KEY` | Commercial provider key; set a spending limit in the provider console |
 | `SAW_GATEWAY_CLAUDE_MODEL_ALIASES` | JSON allowlist; empty by default, no model IDs in application code |
-| `SAW_GATEWAY_CHAT_TOKEN` | Temporary independent bearer credential, at least 32 characters, while on SA-17 |
 | `SAW_GATEWAY_CHAT_MAX_TOKENS` | Per-request output cap, default 4096 |
 | `SAW_GATEWAY_CHAT_MAX_TOOLS` | Tool count cap, default 32 |
 | `SAW_GATEWAY_CLAUDE_CONNECT_TIMEOUT_SECONDS` | Connect timeout, default 5 seconds |
@@ -31,11 +30,12 @@ cannot override a provider destination, model ID, credential, SDK options or hea
 The SDK targets `https://api.anthropic.com` and ignores environment proxy/base-URL
 overrides. Redirects, SDK retries and SDK content tracing are disabled.
 
-When SA-18's `gateway.auth.require_user` is available, FastAPI uses that dependency
-instead of the temporary credential, including its dependency chain. A rejected user
-token cannot fall back to `CHAT_TOKEN`. On SA-17, missing/invalid credentials return
-401; an absent temporary credential fails closed. Metrics credentials never grant chat
-access. SA-18 app/lifespan changes still require the ordinary merge conflict review.
+Chat uses SA-18's `gateway.auth.require_user` directly, alongside the app-wide
+authentication dependency. Supply a valid user access JWT obtained through the
+registration, verification and login flow. Missing, invalid or revoked sessions return
+401. The old temporary `CHAT_TOKEN` is no longer supported. Metrics credentials never
+grant chat access. Auth signing keys, mail and database settings follow the
+[SA-18 runbook](gateway-auth.md).
 
 The current official SDK uses API version `2026-10-21`, which removed sampling
 parameters. The normalized interface retains optional `temperature` for other
@@ -122,8 +122,8 @@ resource identifiers or concrete deployment bindings are needed by this feature.
 
 An optional nightly/manual workflow, `claude-smoke.yml`, stays skipped unless repository
 variable `CLAUDE_SMOKE_ENABLED` is `true`. Provision environment `staging` secrets
-`CLAUDE_SMOKE_URL` (HTTPS gateway origin), `CLAUDE_SMOKE_TOKEN` (a dedicated temporary
-chat credential or short-lived SA-18 user session) and optionally variable
+`CLAUDE_SMOKE_URL` (HTTPS gateway origin), `CLAUDE_SMOKE_TOKEN` (a short-lived SA-18
+user session) and optionally variable
 `CLAUDE_SMOKE_MODEL_ALIAS`. A short-lived user token must be refreshed by the staging
 secret-management flow before a run. Do not store a long-lived user access JWT.
 

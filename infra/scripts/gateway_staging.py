@@ -418,7 +418,7 @@ def main() -> None:
             compose("up", "--detach", "--build", "--wait", "--wait-timeout", "120")
         elif args.command == "verify":
             print(json.dumps(verify(), indent=2))
-        else:
+        elif (STATE / "postgres.env").is_file() and (STATE / "gateway.env").is_file():
             compose("down")  # Persistent test data is retained; no automatic volume deletion.
     except Exception:
         parser.exit(
