@@ -13,6 +13,7 @@ dependencies = [
     "prometheus-client>=0.21,<1",
     "sentry-sdk>=2,<3",
     "httpx2>=2,<3",
+    "anthropic>=1.17,<2",
     "argon2-cffi>=25.1,<26",
     "PyJWT[crypto]>=2.10,<3",
     "cryptography>=46,<51",

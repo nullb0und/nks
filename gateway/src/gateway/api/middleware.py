@@ -99,8 +99,14 @@ class GatewayMiddleware:
                 )
                 return
 
+            delivered = False
+
             async def replay() -> Message:
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await receive()
 
             await self.app(scope, replay, safe_send)
 
