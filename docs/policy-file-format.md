@@ -53,5 +53,29 @@ default: deny
 Rule IDs must match `^[a-z0-9][a-z0-9._-]{0,63}$`. IDs beginning `floor.` are
 reserved for built-in rules. Validation warnings do not invalidate a file.
 
+## Locations and active policy
+
+User policy files belong in `<data>/policies/*.yaml`; shipped presets are read
+from the supervisor app's `presets/` directory and are never written by the
+loader. A policy name is a lowercase file stem without an extension. Name lookup
+checks user files before shipped presets, so a user file can shadow a preset with
+the same name. Only `.yaml` files are listed or resolved by name.
+
+Session creation may include `policy_ref` in its request body. The selected
+policy is loaded and validated when the session is created, then captured as an
+immutable snapshot for that session. Omitting `policy_ref` preserves the existing
+in-memory policy behavior. An invalid named file rejects session creation with
+the loader's file/line/column diagnostics. Explicit file paths are supported by
+the location API only when a caller opts in; the session API accepts policy names.
+
 The README §6 sketch predates SA-13's discriminated matcher API and shows legacy
 keys such as `exec_glob` and `path_glob`; those keys are not accepted here.
+
+## Hot reload
+
+While a session uses a file policy, the supervisor watches that file's directory.
+A valid edit replaces the session's immutable policy snapshot for subsequent
+requests; each in-flight request keeps the snapshot it already read. An invalid,
+missing, or unreadable file leaves the active snapshot in place and records one
+deduplicated `policy.reload_warning` event in the trusted audit log. The warning
+contains only the filename, a short diagnostic, and the still-active policy hash.

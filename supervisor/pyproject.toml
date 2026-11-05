@@ -18,6 +18,7 @@ dependencies = [
     "tree-sitter-bash>=0.25,<0.26",
     "rfc8785>=0.1.4,<1",
     "ruamel.yaml>=0.18,<1",
+    "watchfiles>=1.1,<2",
 ]
 
 [project.scripts]
