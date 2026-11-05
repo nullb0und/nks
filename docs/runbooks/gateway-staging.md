@@ -1,5 +1,9 @@
 # Gateway development and staging (SA-17)
 
+SA-18 adds required signing/email secrets and protects `/v1/chat`. Follow the
+[auth deployment runbook](gateway-auth.md) alongside this operational baseline;
+its authentication requirements supersede the SA-17 skeleton notes below.
+
 The gateway is a separate server. Its environment/secret store is the future
 home of provider credentials; neither the supervisor nor the container receives
 those credentials. Operational routes need no provider key. See the

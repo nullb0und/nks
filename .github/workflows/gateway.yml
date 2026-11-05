@@ -75,6 +75,18 @@ jobs:
             echo 'Request body appeared in gateway logs' >&2
             exit 1
           fi
+      - name: Verify HTTPS and STARTTLS mailbox password reset
+        run: |
+          uv run python -m infra.scripts.gateway_staging up
+          uv run python -m infra.scripts.gateway_staging verify
+      - name: Save redacted staging evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-staging-mail-evidence
+          path: .tools/sa18-staging/verification.json
+      - name: Stop isolated staging
+        if: always()
+        run: uv run python -m infra.scripts.gateway_staging down
 
 # render.yaml uses autoDeployTrigger: checksPass on main. Render builds this same
 # Dockerfile, runs Alembic at startup before HTTP binding, and switches traffic after /readyz.

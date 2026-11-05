@@ -13,6 +13,7 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 from gateway.api.app import create_app
 from gateway.api.middleware import MAX_BODY_BYTES
+from gateway.auth import enforce_v1_auth
 from gateway.config import Settings
 from gateway.observability import SafeJsonFormatter, sanitize_sentry_event
 from pydantic import SecretStr, ValidationError
@@ -45,10 +46,10 @@ def client() -> Iterator[TestClient]:
     async def available() -> bool:
         return True
 
-    with TestClient(
-        create_app(settings(), readiness=available),
-        headers={"Authorization": f"Bearer {CHAT_TOKEN}"},
-    ) as connection:
+    app = create_app(settings(), readiness=available)
+    # SA-17 payload/telemetry tests isolate auth; SA-18 exercises the real boundary separately.
+    app.dependency_overrides[enforce_v1_auth] = lambda: None
+    with TestClient(app) as connection:
         yield connection
 
 
@@ -202,10 +203,28 @@ def test_readiness_failure_is_generic() -> None:
 
 
 def test_staging_https_and_hsts() -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = (
+        Ed25519PrivateKey.generate()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode()
+    )
     config = Settings(
         environment="staging",
         database_url=SecretStr("postgresql://user:test-only@db/gateway"),
         metrics_token=SecretStr(METRICS_TOKEN),
+        auth_signing_key=SecretStr(key),
+        auth_signing_kid="staging-test",
+        auth_pepper=SecretStr("test-only-" + "p" * 32),
+        auth_public_url="https://gateway.example",
+        smtp_host="smtp.example",
+        smtp_from="test@example.com",
     )
     with TestClient(create_app(config)) as client:
         assert client.get("/version").status_code == 400
@@ -218,6 +237,7 @@ def test_staging_https_and_hsts() -> None:
 
 def test_request_and_response_bodies_never_reach_logs(caplog: pytest.LogCaptureFixture) -> None:
     app = create_app(settings())
+    app.dependency_overrides[enforce_v1_auth] = lambda: None
 
     @app.post("/crash")
     async def crash(request: Request) -> None:
