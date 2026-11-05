@@ -16,11 +16,32 @@ services:
       - key: SAW_GATEWAY_MIGRATE_ON_START
         value: "true"
       - key: SAW_GATEWAY_DATABASE_URL
-        fromDatabase:
-          name: saw-gateway-staging-db
-          property: connectionString
+        sync: false
       - key: SAW_GATEWAY_METRICS_TOKEN
         generateValue: true
+      - key: SAW_GATEWAY_AUTH_SIGNING_KEY
+        sync: false
+      - key: SAW_GATEWAY_AUTH_SIGNING_KID
+        value: sa18-1
+      - key: SAW_GATEWAY_AUTH_PEPPER
+        generateValue: true
+      - key: SAW_GATEWAY_AUTH_PUBLIC_URL
+        sync: false
+      # Free Render blocks outbound SMTP. Captured staging mail uses verified HTTPS.
+      - key: SAW_GATEWAY_MAIL_PROVIDER
+        value: mailpit
+      - key: SAW_GATEWAY_MAILPIT_URL
+        sync: false
+      - key: SAW_GATEWAY_MAILPIT_USERNAME
+        value: reviewer
+      - key: SAW_GATEWAY_MAILPIT_PASSWORD
+        sync: false
+      - key: SAW_GATEWAY_SMTP_FROM
+        sync: false
+      - key: SAW_GATEWAY_REGISTRATION_INVITE_REQUIRED
+        value: "true"
+      - key: SAW_GATEWAY_REGISTRATION_INVITE_CODE
+        sync: false
       - key: SAW_GATEWAY_SENTRY_DSN
         sync: false
       - key: SAW_GATEWAY_PORT
@@ -28,10 +49,20 @@ services:
       # Render is the only public ingress. Do not use '*' on a directly exposed host.
       - key: SAW_GATEWAY_FORWARDED_ALLOW_IPS
         value: "*"
-databases:
-  - name: saw-gateway-staging-db
-    databaseName: saw_gateway_staging_db
-    user: saw_gateway_staging_db_user
+  - type: web
+    name: saw-gateway-staging-mailbox
+    runtime: docker
+    branch: main
+    dockerfilePath: ./gateway/Dockerfile.mailbox
+    dockerContext: .
     plan: free
     region: frankfurt
-    ipAllowList: []
+    autoDeployTrigger: checksPass
+    envVars:
+      # Format reviewer:<random-secret>. Missing authentication prevents startup.
+      - key: MP_UI_AUTH
+        sync: false
+      - key: MP_MAX_AGE
+        value: 1d
+      - key: MP_QUIET
+        value: "true"

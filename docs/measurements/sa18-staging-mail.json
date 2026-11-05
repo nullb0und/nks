@@ -1,0 +1,22 @@
+{
+  "date": "2026-11-04T18:01:51.683163+00:00",
+  "environment": "isolated local Docker staging",
+  "gateway_origin": "https://localhost:58443",
+  "mailbox_origin": "https://localhost:58025",
+  "https_certificate_verification": "passed",
+  "hsts": "passed",
+  "smtp": "Mailpit STARTTLS with certificate verification and SMTP authentication",
+  "smtp_plaintext_rejected": "passed",
+  "smtp_unauthenticated_rejected": "passed",
+  "smtp_hostname_mismatch_rejected": "passed",
+  "verification_email_delivery": "passed",
+  "password_reset_email_delivery": "passed",
+  "reset_confirm": "passed",
+  "reset_code_replay_rejected": "passed",
+  "old_password_rejected": "passed",
+  "all_old_sessions_revoked": "passed",
+  "new_password_login": "passed",
+  "uniform_unknown_account_response": "passed",
+  "credential_canaries_absent_from_logs": "passed",
+  "external_mailbox_deliverability": "not exercised; messages remain in the private Mailpit inbox"
+}

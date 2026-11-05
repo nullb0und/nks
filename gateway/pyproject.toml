@@ -13,6 +13,11 @@ dependencies = [
     "prometheus-client>=0.21,<1",
     "sentry-sdk>=2,<3",
     "httpx2>=2,<3",
+    "argon2-cffi>=25.1,<26",
+    "PyJWT[crypto]>=2.10,<3",
+    "cryptography>=46,<51",
+    "zxcvbn>=4.5,<5",
+    "email-validator>=2.2,<3",
 ]
 
 [project.scripts]

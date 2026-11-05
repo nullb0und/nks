@@ -132,6 +132,10 @@ Evaluation order for every event:
 
 ### 3.5 Model proxy and gateway
 
+The [SA-18 account/auth design](docs/design/gateway-auth.md) and
+[auth deployment runbook](docs/runbooks/gateway-auth.md) cover the gateway's
+Postgres accounts, verified email, rotating credentials, abuse limits and secrets.
+
 The [SA-17 gateway runbook](docs/runbooks/gateway-staging.md) covers the FastAPI
 skeleton, Postgres migrations, pass-through logging rules and Render staging.
 

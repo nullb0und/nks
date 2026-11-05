@@ -1,6 +1,7 @@
 """Alembic reads its URL only from the gateway's environment/secret configuration."""
 
 from alembic import context
+from gateway.auth import models as auth_models  # noqa: F401
 from gateway.config import Settings
 from gateway.db import Base
 from sqlalchemy import create_engine, pool

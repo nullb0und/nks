@@ -70,11 +70,23 @@ jobs:
           curl --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/healthz
           curl --fail http://127.0.0.1:8000/readyz
           code=$(curl -s -o /tmp/gateway-chat-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{"provider":"openai","model":"stub","messages":[{"role":"user","content":"gateway-image-prompt-canary"}]}' http://127.0.0.1:8000/v1/chat)
-          test "$code" = 501
+          test "$code" = 401
           if docker logs gateway-ci 2>&1 | grep -q gateway-image-prompt-canary; then
             echo 'Request body appeared in gateway logs' >&2
             exit 1
           fi
+      - name: Verify HTTPS and STARTTLS mailbox password reset
+        run: |
+          uv run python -m infra.scripts.gateway_staging up
+          uv run python -m infra.scripts.gateway_staging verify
+      - name: Save redacted staging evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-staging-mail-evidence
+          path: .tools/sa18-staging/verification.json
+      - name: Stop isolated staging
+        if: always()
+        run: uv run python -m infra.scripts.gateway_staging down
 
 # render.yaml uses autoDeployTrigger: checksPass on main. Render builds this same
 # Dockerfile, runs Alembic at startup before HTTP binding, and switches traffic after /readyz.

@@ -7,7 +7,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from gateway.config import Settings
 
-SCHEMA_REVISION = "0001_gateway"
+SCHEMA_REVISION = "0002_auth"
 
 
 class Base(DeclarativeBase):
