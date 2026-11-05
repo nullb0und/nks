@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -28,7 +29,16 @@ from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
-from supervisor.policy import PolicySet
+from supervisor.policy import (
+    PolicyFileError,
+    PolicyHolder,
+    PolicySet,
+    PolicySnapshot,
+    load_policy_file,
+)
+from supervisor.policy.locations import PolicyLocationError, PolicyLocations
+from supervisor.policy.paths import Platform
+from supervisor.policy.reload import ReloadService
 from supervisor.runtime_v0 import (
     SUBPROTOCOL,
     TOOLS_SUBPROTOCOL,
@@ -54,6 +64,7 @@ class LaunchRequest(BaseModel):
     fresh: bool = True
     read_only: bool = False
     mem_limit: str = Field(default="2g", pattern=r"^[1-9][0-9]{0,4}[mMgG]$")
+    policy_ref: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -94,6 +105,7 @@ def create_app(
     image_catalog: ImageCatalog | None = None,
     on_channel_event: Callable[[str, UUID, str], None] | None = None,
     policy: PolicySet | None = None,
+    policy_locations: PolicyLocations | None = None,
     audit_root: Path | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
@@ -120,19 +132,31 @@ def create_app(
             mount = runtime_launch.runtime_dir.resolve()
             if audit_root.is_relative_to(mount) or mount.is_relative_to(audit_root / "sessions"):
                 raise ValueError("Audit data must be outside the runtime bind mount")
-    policy_hash = (
-        hashlib.sha256(
-            rfc8785.dumps(
-                {
-                    "rules": [rule.model_dump(mode="json") for rule in policy.rules],
-                    "permitted_roots": policy.permitted_roots,
-                    "platform": policy.platform,
-                }
-            )
-        ).hexdigest()
-        if policy is not None and audit_root is not None
+    data_dir = audit_root if audit_root is not None else Path.home() / ".saw"
+    policy_locations = policy_locations or PolicyLocations(
+        data_dir=data_dir,
+        presets_dir=Path(__file__).resolve().parent / "presets",
+    )
+    legacy_snapshot = (
+        PolicySnapshot(
+            policy_set=policy,
+            policy_hash=hashlib.sha256(
+                rfc8785.dumps(
+                    {
+                        "rules": [rule.model_dump(mode="json") for rule in policy.rules],
+                        "permitted_roots": policy.permitted_roots,
+                        "platform": policy.platform,
+                    }
+                )
+            ).hexdigest(),
+            source_name="<memory>",
+            source_path=None,
+        )
+        if policy is not None
         else None
     )
+    policy_holders: dict[UUID, PolicyHolder] = {}
+    reload_services: dict[UUID, ReloadService] = {}
 
     def audit_event(session_id: UUID, event: dict[str, Any]) -> bool:
         writer = audits.get(session_id)
@@ -183,6 +207,9 @@ def create_app(
                 manager.shutdown()
                 pending = [channel for group in channels.values() for channel in group]
                 channels.clear()
+                stopping_services = tuple(reload_services.values())
+                reload_services.clear()
+            await asyncio.gather(*(service.stop() for service in stopping_services))
             await _close_channels(pending)
             await asyncio.gather(*(listener.close() for listener in listeners.values()))
             listeners.clear()
@@ -205,6 +232,8 @@ def create_app(
     app = FastAPI(
         title="Sandboxed Agent Workbench supervisor", version=__version__, lifespan=lifespan
     )
+    app.state.policy_holders = policy_holders
+    app.state.policy_reload_services = reload_services
     bearer = HTTPBearer(auto_error=False)
 
     @app.middleware("http")
@@ -262,9 +291,42 @@ def create_app(
         async with gate:
             if unsettled_containers:
                 raise SessionConflict("Retry stop or kill for the previous container first")
+            selected_snapshot = legacy_snapshot
+            selected_platform: Platform = "windows" if os.name == "nt" else "posix"
+            if launch is not None and launch.policy_ref is not None:
+                try:
+                    source_path = policy_locations.resolve_policy(launch.policy_ref)
+                    loaded = load_policy_file(source_path, platform=selected_platform)
+                except PolicyLocationError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from None
+                except PolicyFileError as error:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "diagnostics": [
+                                {
+                                    "file": item.file,
+                                    "line": item.line,
+                                    "column": item.column,
+                                    "message": item.message,
+                                    "severity": item.severity,
+                                }
+                                for item in error.diagnostics
+                            ]
+                        },
+                    ) from None
+                selected_snapshot = PolicySnapshot(
+                    policy_set=loaded.policy_set,
+                    policy_hash=loaded.policy_hash,
+                    source_name=source_path.stem,
+                    source_path=source_path,
+                )
             created = manager.create()
             session_id = created.id
+            if selected_snapshot is not None:
+                policy_holders[session_id] = PolicyHolder(selected_snapshot)
             listener: SessionListener | None = None
+            reload_service: ReloadService | None = None
             image_digest = None
             try:
                 listener = SessionListener(used_ports)
@@ -305,7 +367,7 @@ def create_app(
                         image_digest = await asyncio.to_thread(
                             docker_manager.image_digest, containers[created.id]
                         )
-                elif launch is not None:
+                elif launch is not None and launch.model_fields_set != {"policy_ref"}:
                     raise HTTPException(
                         status_code=409, detail="Docker lifecycle is not configured"
                     )
@@ -314,10 +376,33 @@ def create_app(
                         audit_root,
                         session_id,
                         started_at=created.created_at.isoformat(),
-                        policy_hash=policy_hash,
+                        policy_hash=(
+                            selected_snapshot.policy_hash if selected_snapshot is not None else None
+                        ),
                         image_digest=image_digest,
                     )
+                if (
+                    launch is not None
+                    and launch.policy_ref is not None
+                    and selected_snapshot is not None
+                    and selected_snapshot.source_path is not None
+                ):
+                    active_holder = policy_holders[session_id]
+                    reload_service = ReloadService(
+                        active_holder,
+                        selected_snapshot.source_path,
+                        load_fn=lambda path: load_policy_file(path, platform=selected_platform),
+                        emit_warning=lambda event: audit_event(session_id, event),
+                    )
+                    reload_service.start()
+                    reload_services[session_id] = reload_service
             except BaseException:
+                if reload_service is not None:
+                    reload_services.pop(session_id, None)
+                    await reload_service.stop()
+                policy_holders.pop(session_id, None)
+                with suppress(Exception):
+                    await finish_audit(session_id, "creation_failed")
                 manager.transition(created.id, "stop")
                 container_id = containers.pop(session_id, None)
                 if docker_manager is not None and container_id is not None:
@@ -358,6 +443,9 @@ def create_app(
                     except DockerFailure:
                         manager.transition(session_id, "stop")
                         listener = listeners.pop(session_id, None)
+                        reload_service = reload_services.pop(session_id, None)
+                        if reload_service is not None:
+                            await reload_service.stop()
                         unsettled_containers.add(session_id)
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.remove, container_id, force=True)
@@ -382,6 +470,9 @@ def create_app(
                     await asyncio.to_thread(method, container_id)
                     unsettled_containers.discard(session_id)
                 if stopping:
+                    reload_service = reload_services.pop(session_id, None)
+                    if reload_service is not None:
+                        await reload_service.stop()
                     await finish_audit(session_id, action)
                 else:
                     audit_event(session_id, {"type": f"session.{action}"})
@@ -613,12 +704,14 @@ def create_app(
                     if kind == "heartbeat":
                         last_heartbeat = loop.time()
                     if kind in REQUEST_TYPES:
+                        holder = policy_holders.get(session_id)
+                        snapshot = holder.get() if holder is not None else None
                         # Policy authorizes intent only; brokers execute separately.
                         allow = (
                             manager.get(session_id).state == "running"
                             and model_audited
-                            and policy is not None
-                            and policy.evaluate_message(message).allow
+                            and snapshot is not None
+                            and snapshot.policy_set.evaluate_message(message).allow
                         )
                         if not audit_event(
                             session_id,
@@ -627,6 +720,9 @@ def create_app(
                                 "request_type": kind,
                                 "request_id": message["id"],
                                 "allow": allow,
+                                "policy_hash": (
+                                    snapshot.policy_hash if snapshot is not None else None
+                                ),
                                 "payload": {
                                     key: value
                                     for key, value in message["payload"].items()

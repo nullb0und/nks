@@ -1,0 +1,305 @@
+{
+  "$defs": {
+    "ExecMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "exec",
+          "default": "exec",
+          "title": "Kind",
+          "type": "string"
+        },
+        "binary": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Binary",
+          "type": "string"
+        },
+        "argv": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Argv"
+        }
+      },
+      "required": [
+        "binary"
+      ],
+      "title": "ExecMatch",
+      "type": "object"
+    },
+    "FileRule": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "match": {
+          "discriminator": {
+            "mapping": {
+              "exec": "#/$defs/ExecMatch",
+              "host_tool": "#/$defs/HostToolMatch",
+              "network": "#/$defs/NetworkMatch",
+              "path": "#/$defs/PathMatch",
+              "syscall": "#/$defs/SyscallMatch"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ExecMatch"
+            },
+            {
+              "$ref": "#/$defs/PathMatch"
+            },
+            {
+              "$ref": "#/$defs/NetworkMatch"
+            },
+            {
+              "$ref": "#/$defs/SyscallMatch"
+            },
+            {
+              "$ref": "#/$defs/HostToolMatch"
+            }
+          ],
+          "title": "Match"
+        }
+      },
+      "required": [
+        "id",
+        "match"
+      ],
+      "title": "FileRule",
+      "type": "object"
+    },
+    "HostToolMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "host_tool",
+          "default": "host_tool",
+          "title": "Kind",
+          "type": "string"
+        },
+        "command": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Command",
+          "type": "string"
+        },
+        "argv": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Argv"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "title": "HostToolMatch",
+      "type": "object"
+    },
+    "HostTools": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "const": "deny",
+          "type": "string",
+          "title": "Default"
+        },
+        "allow": {
+          "items": {
+            "$ref": "#/$defs/FileRule"
+          },
+          "title": "Allow",
+          "type": "array"
+        }
+      },
+      "required": [
+        "default",
+        "allow"
+      ],
+      "title": "HostTools",
+      "type": "object"
+    },
+    "NetworkMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "network",
+          "default": "network",
+          "title": "Kind",
+          "type": "string"
+        },
+        "host": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Host",
+          "type": "string"
+        },
+        "ports": {
+          "items": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Ports",
+          "type": "array"
+        },
+        "protocol": {
+          "enum": [
+            "tcp",
+            "udp"
+          ],
+          "title": "Protocol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "ports",
+        "protocol"
+      ],
+      "title": "NetworkMatch",
+      "type": "object"
+    },
+    "PathMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "path",
+          "default": "path",
+          "title": "Kind",
+          "type": "string"
+        },
+        "glob": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Glob",
+          "type": "string"
+        }
+      },
+      "required": [
+        "glob"
+      ],
+      "title": "PathMatch",
+      "type": "object"
+    },
+    "SyscallMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "syscall",
+          "default": "syscall",
+          "title": "Kind",
+          "type": "string"
+        },
+        "names": {
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 128,
+          "minItems": 1,
+          "title": "Names",
+          "type": "array"
+        }
+      },
+      "required": [
+        "names"
+      ],
+      "title": "SyscallMatch",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "preset": {
+      "enum": [
+        "strict",
+        "balanced",
+        "permissive"
+      ],
+      "title": "Preset",
+      "type": "string"
+    },
+    "hard_deny": {
+      "items": {
+        "$ref": "#/$defs/FileRule"
+      },
+      "title": "Hard Deny",
+      "type": "array"
+    },
+    "allow": {
+      "items": {
+        "$ref": "#/$defs/FileRule"
+      },
+      "title": "Allow",
+      "type": "array"
+    },
+    "host_tools": {
+      "$ref": "#/$defs/HostTools"
+    },
+    "default": {
+      "const": "deny",
+      "type": "string",
+      "title": "Default"
+    }
+  },
+  "required": [
+    "version",
+    "preset",
+    "hard_deny",
+    "allow",
+    "host_tools",
+    "default"
+  ],
+  "title": "PolicyFile",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}
