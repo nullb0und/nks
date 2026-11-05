@@ -17,11 +17,13 @@ dependencies = [
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-bash>=0.25,<0.26",
     "rfc8785>=0.1.4,<1",
+    "ruamel.yaml>=0.18,<1",
 ]
 
 [project.scripts]
 saw-supervisor = "supervisor.__main__:main"
 sa-audit = "supervisor.audit:main"
+sa-policy = "supervisor.policy.cli:main"
 
 [build-system]
 requires = ["hatchling"]
