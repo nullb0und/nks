@@ -4,25 +4,16 @@ import json
 import os
 import secrets
 import time
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from e2e.credential_scan import assert_absent, assert_image_absent
 from e2e.managed_runtime import managed_server
 from e2e.model_gateway import MockGateway
 from e2e.runtime_fixture import AUTH
 
 pytestmark = pytest.mark.docker
-
-
-def assert_absent(chunks: Iterable[bytes], forbidden: list[bytes]) -> None:
-    tail = b""
-    overlap = max(map(len, forbidden))
-    for chunk in chunks:
-        data = tail + chunk
-        assert all(secret not in data for secret in forbidden), "Credential reached guest storage"
-        tail = data[-overlap:]
 
 
 def test_gateway_and_provider_credentials_never_enter_guest(
@@ -72,8 +63,7 @@ def test_gateway_and_provider_credentials_never_enter_guest(
                 continue  # A Unix socket has no stored file contents to archive.
             chunks, _ = container.get_archive(mount["Destination"])
             assert_absent(chunks, forbidden)
-        # Docker save emits all uncompressed layer.tar blobs, not only the merged rootfs.
-        assert_absent(container.image.save(named=True), forbidden)
+        assert_image_absent(container.image.save(named=True), forbidden)
         began = time.monotonic()
         assert rig.client.post(base + "/stop", headers=AUTH).status_code == 200
         assert gateway.streams[-1].closed, "Session stop left upstream work alive"

@@ -102,6 +102,8 @@ tool call returns its correlated result in a second model request. The test
 checks upstream closure within two seconds after stop/disconnect. The Docker
 test scans container environment entries, readable process environments, every
 mounted directory archive and saved image layers for gateway/provider canaries.
+The image scan checks plain and gzip-compressed historical layers, including
+deleted files. Unsupported layer compression fails the check.
 CI runs native tests on Windows/Linux and isolation tests on Linux.
 
 Live acceptance requires deployed SA-19 provider configuration, an alias and a
