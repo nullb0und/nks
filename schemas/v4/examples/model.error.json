@@ -1,0 +1,12 @@
+{
+  "schema_version": 4,
+  "id": "message-1",
+  "ts": "2026-10-21T12:00:00Z",
+  "session": "session",
+  "type": "model.error",
+  "payload": {
+    "id": "request",
+    "code": "gateway_unavailable",
+    "retryable": true
+  }
+}

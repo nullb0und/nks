@@ -26,9 +26,9 @@ pub mod task {
     include!(concat!(env!("OUT_DIR"), "/task.rs"));
 }
 
-pub const SUBPROTOCOL: &str = "sa.runtime.v3";
-pub const VERSION: u8 = 3;
-pub const MAX_BYTES: usize = 1024 * 1024;
+pub const SUBPROTOCOL: &str = "sa.runtime.v4";
+pub const VERSION: u8 = 4;
+pub const MAX_BYTES: usize = 2 * 1024 * 1024 + 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ fn validator() -> &'static jsonschema::Validator {
         }
         let root = schemas
             .iter()
-            .find(|v| v["$id"] == "https://saw.example/schemas/v3/message.schema.json")
+            .find(|v| v["$id"] == "https://saw.example/schemas/v4/message.schema.json")
             .unwrap();
         options
             .build(root)
@@ -138,16 +138,16 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn shared_v3_examples_pass_the_rust_validator() {
+    fn shared_v4_examples_pass_the_rust_validator() {
         let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/v3/examples");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/v4/examples");
         let mut count = 0;
         for entry in std::fs::read_dir(directory).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(Message::parse(&text, "session").is_ok());
             count += 1;
         }
-        assert_eq!(count, 12);
+        assert_eq!(count, 14);
     }
     #[test]
     fn schema_rejects_wrong_version_direction_payload_and_session() {

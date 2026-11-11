@@ -17,6 +17,7 @@ dependencies = [
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-bash>=0.25,<0.26",
     "rfc8785>=0.1.4,<1",
+    "httpx2>=2,<3",
     "ruamel.yaml>=0.18,<1",
     "watchfiles>=1.1,<2",
 ]

@@ -13,7 +13,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from supervisor.private_files import private_directory
 
-MAX_MESSAGE_BYTES = 1024 * 1024
+MAX_MESSAGE_BYTES = 2 * 1024 * 1024 + 4096
 
 
 def expected_host(scope: Scope, extra: set[str] | None = None) -> bool:

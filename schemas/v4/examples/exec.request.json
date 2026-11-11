@@ -1,0 +1,13 @@
+{
+  "schema_version": 4,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session",
+  "id": "exec.request-1",
+  "type": "exec.request",
+  "payload": {
+    "command": "python app.py",
+    "cwd": "/workspace",
+    "script": "print('hello')",
+    "timeout_ms": 30000
+  }
+}

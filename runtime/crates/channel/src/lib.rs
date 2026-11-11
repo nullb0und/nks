@@ -20,6 +20,7 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+mod model_stream;
 
 #[cfg(test)]
 mod tests;
@@ -126,6 +127,7 @@ struct Pending {
     deadline: Instant,
     reply: oneshot::Sender<Result<Message, Error>>,
     allowed: bool,
+    model: model_stream::ModelStream,
 }
 
 #[derive(Clone)]
@@ -366,6 +368,20 @@ async fn run(
                         "session.stop" => return Err(Error::Stopped),
                         "task" => { tasks.try_send(message).map_err(|_| Error::Protocol)?; },
                         "heartbeat" => {},
+                        "model.event" | "model.error" => {
+                            let id = message.payload["id"].as_str().ok_or(Error::Protocol)?.to_owned();
+                            let Some(waiter) = pending.get_mut(&id) else { continue; };
+                            if waiter.expected != "model.response" { return Err(Error::Protocol); }
+                            let result = if message.kind == "model.error" { Err(Error::Unavailable) }
+                                else { waiter.model.accept(&message.payload["event"], &id) };
+                            match result {
+                                Ok(None) => {},
+                                result => {
+                                    let waiter = pending.remove(&id).ok_or(Error::Protocol)?;
+                                    let _ = waiter.reply.send(result.and_then(|payload| payload.ok_or(Error::Protocol)).map(|payload| Message::new(&config.session, "model.response", payload)));
+                                }
+                            }
+                        },
                         "verdict" | "model.response" | "tool.response" => {
                             let id = message.payload["id"].as_str().ok_or(Error::Protocol)?;
                             if let Some(waiter) = pending.get_mut(id) {
@@ -403,7 +419,8 @@ async fn run(
                     if command.reply.is_closed() { continue; }
                     if pending.len() >= 16 { let _ = command.reply.send(Err(Error::Protocol)); continue; }
                     let id = command.message.id.clone();
-                    pending.insert(id, Pending { expected: command.expected, deadline: Instant::now() + REQUEST_TIMEOUT, reply: command.reply, allowed: false });
+                    let timeout = if command.expected == "model.response" { Duration::from_secs(305) } else { REQUEST_TIMEOUT };
+                    pending.insert(id, Pending { expected: command.expected, deadline: Instant::now() + timeout, reply: command.reply, allowed: false, model: model_stream::ModelStream::default() });
                     // Never replay a request after an uncertain send/disconnect.
                     if send(&mut socket, &command.message, last_live + LOSS_WINDOW).await.is_err() { break; }
                 },

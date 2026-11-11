@@ -1,0 +1,12 @@
+{
+  "schema_version": 4,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session",
+  "id": "host.request-1",
+  "type": "host.request",
+  "payload": {
+    "command": "git status --short",
+    "cwd": "C:\\work",
+    "timeout_ms": 5000
+  }
+}

@@ -29,6 +29,8 @@ from supervisor.catalog import ImageCatalog
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
+from supervisor.model_proxy import ModelProxy
+from supervisor.model_proxy.protocol import ProxyError, normalize
 from supervisor.policy import (
     PolicyFileError,
     PolicyHolder,
@@ -40,6 +42,7 @@ from supervisor.policy.locations import PolicyLocationError, PolicyLocations
 from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
 from supervisor.runtime_v0 import (
+    MODEL_SUBPROTOCOL,
     SUBPROTOCOL,
     TOOLS_SUBPROTOCOL,
     RuntimeConnection,
@@ -107,17 +110,21 @@ def create_app(
     policy: PolicySet | None = None,
     policy_locations: PolicyLocations | None = None,
     audit_root: Path | None = None,
+    model_proxy: ModelProxy | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
         raise ValueError("A nonempty ASCII control token is required")
     if (docker_manager is None) != (runtime_launch is None):
         raise ValueError("Docker manager and runtime launch settings must be supplied together")
+    if runtime_mock and model_proxy is not None:
+        raise ValueError("The model mock and gateway proxy are mutually exclusive")
     catalog = image_catalog or ImageCatalog.load()
     manager = sessions if sessions is not None else SessionManager()
     validator = message_validator()
     runtime_validator = message_validator(2)
     tools_validator = message_validator(3)
+    model_validator = message_validator(4)
     runtime = RuntimeV0(enabled=runtime_mock)
     channels: dict[UUID, set[WebSocket]] = {}
     listeners: dict[UUID, SessionListener] = {}
@@ -203,6 +210,8 @@ def create_app(
         try:
             yield
         finally:
+            if model_proxy is not None:
+                await model_proxy.close()
             async with gate:
                 manager.shutdown()
                 pending = [channel for group in channels.values() for channel in group]
@@ -268,6 +277,40 @@ def create_app(
             raise HTTPException(
                 status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"}
             )
+
+    @app.post("/gateway/credentials", dependencies=[Depends(require_control)], status_code=204)
+    async def gateway_credentials(request: Request) -> Response:
+        if model_proxy is None:
+            raise HTTPException(status_code=404, detail="Gateway proxy is not configured")
+        # Manual bounded parsing avoids FastAPI validation errors echoing the token.
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 32768:
+                raise HTTPException(status_code=413, detail="Credentials too large")
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_object)
+            if not isinstance(payload, dict) or set(payload) != {"access_token"}:
+                raise ValueError("Invalid credentials")
+            token = payload["access_token"]
+            if not isinstance(token, str):
+                raise ValueError("Invalid credentials")
+            model_proxy.credentials.set(token)
+        except (ValueError, TypeError, RecursionError):
+            raise HTTPException(status_code=422, detail="Invalid credentials") from None
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @app.get("/gateway/events", dependencies=[Depends(require_control)])
+    async def gateway_events(after: int = 0) -> JSONResponse:
+        if model_proxy is None:
+            raise HTTPException(status_code=404, detail="Gateway proxy is not configured")
+        return JSONResponse(
+            {
+                "events": [item for item in model_proxy.notifications if item["seq"] > after],
+                "cursor": model_proxy.sequence,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.exception_handler(SessionNotFound)
     async def not_found(_request: Request, _error: SessionNotFound) -> JSONResponse:
@@ -434,6 +477,8 @@ def create_app(
             async with gate:
                 stopping = action in {"stop", "kill"}
                 session = manager.transition(session_id, "stop" if stopping else action)
+                if stopping and model_proxy is not None:
+                    await model_proxy.cancel(session_id)
                 if stopping:
                     listener = listeners.pop(session_id, None)
                 container_id = containers.get(session_id)
@@ -535,7 +580,7 @@ def create_app(
 
     @api.post("/{session_id}/task", status_code=202)
     async def submit_task(session_id: UUID, request: Request) -> dict[str, str]:
-        if not runtime.enabled:
+        if not runtime.enabled and model_proxy is None:
             raise HTTPException(status_code=404, detail="Runtime mock is disabled")
         # Keep the fixture bounded before parsing; the shared schema validates content.
         raw = bytearray()
@@ -557,6 +602,13 @@ def create_app(
                 raise HTTPException(status_code=409, detail="Runtime is not ready for a task")
             connection.task_sent = True
             task["schema_version"] = connection.version
+            if connection.version == 4:
+                if model_proxy is None:
+                    task["payload"].update(provider="google", model="mock-echo-v0")
+                else:
+                    task["payload"].update(
+                        provider="anthropic", model=model_proxy.settings.model_alias
+                    )
             await asyncio.wait_for(connection.websocket.send_json(task), timeout=1)
         return {"status": "submitted"}
 
@@ -569,7 +621,9 @@ def create_app(
         offered = websocket.headers.get("sec-websocket-protocol", "")
         offered_protocols = [item.strip() for item in offered.split(",")]
         version = (
-            3
+            4
+            if MODEL_SUBPROTOCOL in offered_protocols
+            else 3
             if TOOLS_SUBPROTOCOL in offered_protocols
             else (2 if SUBPROTOCOL in offered_protocols else 1)
         )
@@ -597,7 +651,9 @@ def create_app(
                 await websocket.close(code=1008)
                 return
             await websocket.accept(
-                subprotocol=TOOLS_SUBPROTOCOL
+                subprotocol=MODEL_SUBPROTOCOL
+                if version == 4
+                else TOOLS_SUBPROTOCOL
                 if version == 3
                 else (SUBPROTOCOL if managed_runtime else None)
             )
@@ -631,7 +687,8 @@ def create_app(
                     await websocket.close(code=1008)
                     return
                 text = frame.get("text")
-                if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
+                limit = MAX_MESSAGE_BYTES if version == 4 else 1024 * 1024
+                if not isinstance(text, str) or len(text.encode("utf-8")) > limit:
                     raise ValueError("Expected a bounded JSON text message")
                 message = json.loads(
                     text,
@@ -639,8 +696,42 @@ def create_app(
                     parse_constant=_reject_constant,
                     parse_float=_finite_float,
                 )
+                if (
+                    version == 4
+                    and isinstance(message, dict)
+                    and message.get("type") == "model.request"
+                ):
+                    # Validate the envelope separately, then project the normalized payload.
+                    model_validator.validate(
+                        {
+                            **message,
+                            "payload": {
+                                "provider": "anthropic",
+                                "model": "validation",
+                                "messages": [{"role": "user", "content": "validation"}],
+                            },
+                        }
+                    )
+                    try:
+                        message["payload"] = normalize(message.get("payload"))
+                        model_validator.validate(message)
+                    except (ProxyError, ValidationError) as error:
+                        invalid_code = (
+                            error.code if isinstance(error, ProxyError) else "invalid_request"
+                        )
+                        await websocket.send_json(
+                            envelope(
+                                session_id,
+                                "model.error",
+                                {"id": message["id"], "code": invalid_code, "retryable": False},
+                                version=4,
+                            )
+                        )
+                        continue
                 (
-                    tools_validator
+                    model_validator
+                    if version == 4
+                    else tools_validator
                     if version == 3
                     else (runtime_validator if managed_runtime else validator)
                 ).validate(message)
@@ -654,6 +745,64 @@ def create_app(
                 )
                 if kind not in allowed:
                     raise ValueError("Wrong message direction")
+                if version == 4 and kind == "model.request" and not runtime.enabled:
+                    request_id = message["id"]
+
+                    async def send_model(kind: str, payload: dict[str, object]) -> None:
+                        await asyncio.wait_for(
+                            websocket.send_json(envelope(session_id, kind, payload, version=4)), 1
+                        )
+
+                    async with gate:
+                        connection = runtime.active[session_id]
+                        payload = message["payload"]
+                        code: str | None = None
+                        if not manager.authorize_hash(session_id, credential_hash):
+                            raise ValueError("Revoked runtime credential")
+                        if manager.get(session_id).state != "running" or not connection.task_sent:
+                            code = "request_denied"
+                        elif model_proxy is None:
+                            code = "gateway_unconfigured"
+                        elif (
+                            payload["provider"] != "anthropic"
+                            or payload["model"] != model_proxy.settings.model_alias
+                        ):
+                            code = "unknown_model"
+                        elif session_id in model_proxy.tasks:
+                            code = "request_in_flight"
+                        elif not audit_event(
+                            session_id,
+                            {
+                                "type": "model.request",
+                                "input_bytes": len(text.encode()),
+                                "model_alias": model_proxy.settings.model_alias,
+                            },
+                        ):
+                            code = "audit_unavailable"
+                        else:
+                            connection.model_requests += 1
+                            runtime.observations.setdefault(
+                                session_id,
+                                {
+                                    "heartbeats": 0,
+                                    "last_sequence": -1,
+                                    "model_requests": 0,
+                                    "tool_results": 0,
+                                },
+                            )["model_requests"] += 1
+                            model_proxy.start(
+                                session_id, request_id, payload, send_model, audit_event
+                            )
+                        if code is not None:
+                            await send_model(
+                                "model.error",
+                                {
+                                    "id": request_id,
+                                    "code": code,
+                                    "retryable": False,
+                                },
+                            )
+                    continue
                 async with gate:
                     # Authentication remains bound to the connection and is rechecked
                     # against current session state before handling every message.
@@ -762,6 +911,8 @@ def create_app(
             pass
         finally:
             async with gate:
+                if model_proxy is not None:
+                    await model_proxy.cancel(session_id)
                 if managed_runtime:
                     runtime.active.pop(session_id, None)
                 group = channels.get(session_id)

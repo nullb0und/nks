@@ -49,6 +49,8 @@ _MODEL_NUMBERS = {
     "completion_tokens",
     "input_tokens",
     "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
     "total_tokens",
     "latency_ms",
 }
@@ -306,6 +308,10 @@ def _sanitize(event: Mapping[str, Any]) -> dict[str, Any]:
                 if key in metadata and type(metadata[key]) in (int, float)
             },
         }
+        # Only the host's configured alias is supplied here by the model proxy.
+        alias = metadata.get("model_alias")
+        if isinstance(alias, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", alias):
+            event["model_alias"] = alias
     try:
         result: dict[str, Any] = clean(dict(event))
         if changed:

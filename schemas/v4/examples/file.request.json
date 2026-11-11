@@ -1,0 +1,11 @@
+{
+  "schema_version": 4,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session",
+  "id": "file.request-1",
+  "type": "file.request",
+  "payload": {
+    "path": "C:\\work\\input.txt",
+    "destination": "/workspace/input.txt"
+  }
+}
