@@ -67,6 +67,9 @@ def test_gateway_and_provider_credentials_never_enter_guest(
         assert_absent([result.output], forbidden)
         # Docker get_archive emits uncompressed tar data, including each mounted file.
         for mount in container.attrs["Mounts"]:
+            if mount["Destination"] == "/run/sa/channel.sock":
+                assert container.exec_run(["test", "-S", mount["Destination"]]).exit_code == 0
+                continue  # A Unix socket has no stored file contents to archive.
             chunks, _ = container.get_archive(mount["Destination"])
             assert_absent(chunks, forbidden)
         # Docker save emits all uncompressed layer.tar blobs, not only the merged rootfs.
