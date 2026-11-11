@@ -6,25 +6,36 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx2
 import pytest
 import uvicorn
-from e2e.model_gateway import MockGateway
+from e2e.model_gateway import MockGateway, https_gateway
 from e2e.runtime_fixture import AUTH, wait_stats
 from supervisor.app import create_app
+from supervisor.model_proxy import ModelProxy
+
+
+@pytest.fixture
+def https_proxy(tmp_path: Path, action: str) -> Iterator[tuple[MockGateway, ModelProxy]]:
+    if not (os.environ.get("SA_AGENT_NATIVE_BINARY") or os.environ.get("SA_AGENT_BINARY")):
+        pytest.skip("Build sa-agent and set SA_AGENT_NATIVE_BINARY for model proxy integration")
+    gateway = MockGateway("gateway-token-never-in-runtime", hang=action != "conversation")
+    with https_gateway(tmp_path / "tls", gateway) as proxy:
+        yield gateway, proxy
 
 
 @pytest.mark.parametrize("action", ["conversation", "stop", "disconnect"])
-def test_real_runtime_gateway_proxy_round_trip(tmp_path: Path, action: str) -> None:
+def test_real_runtime_gateway_proxy_round_trip(
+    tmp_path: Path, action: str, https_proxy: tuple[MockGateway, ModelProxy]
+) -> None:
     configured = os.environ.get("SA_AGENT_NATIVE_BINARY") or os.environ.get("SA_AGENT_BINARY")
     if not configured:
         pytest.skip("Build sa-agent and set SA_AGENT_NATIVE_BINARY for model proxy integration")
-    gateway = MockGateway("gateway-token-never-in-runtime", hang=action != "conversation")
-    app = create_app(
-        "native-integration", model_proxy=gateway.proxy(), audit_root=tmp_path / "audit"
-    )
+    gateway, proxy = https_proxy
+    app = create_app("native-integration", model_proxy=proxy, audit_root=tmp_path / "audit")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))

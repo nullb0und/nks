@@ -96,8 +96,9 @@ SA_AGENT_NATIVE_BINARY="$PWD/runtime/target/debug/sa-agent" uv run pytest tests/
 SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" uv run pytest tests/e2e/test_model_credentials.py -m docker
 ```
 
-The native test runs the real Rust process through a supervisor, mocked gateway
-stream, echo tool call, and correlated result in a second model request. It
+The native test runs the real Rust process through a supervisor and a mock
+gateway over real HTTPS/SSE with a test CA and certificate verification. An echo
+tool call returns its correlated result in a second model request. The test
 checks upstream closure within two seconds after stop/disconnect. The Docker
 test scans container environment entries, readable process environments, every
 mounted directory archive and saved image layers for gateway/provider canaries.
