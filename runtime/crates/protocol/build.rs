@@ -45,7 +45,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
     let out = env::var("OUT_DIR").unwrap();
     let mut bundled = Vec::new();
-    for directory in [&root, &root.join("v2"), &root.join("v3")] {
+    for directory in [&root, &root.join("v2"), &root.join("v3"), &root.join("v4")] {
         let mut paths: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -87,7 +87,7 @@ fn main() {
         ("model_request", "ModelRequest", "model-request.schema.json"),
         ("heartbeat", "Heartbeat", "heartbeat.schema.json"),
         ("verdict", "Verdict", "verdict.schema.json"),
-        ("task", "Task", "v2/task.schema.json"),
+        ("task", "Task", "v4/task.schema.json"),
         (
             "model_response",
             "ModelResponse",

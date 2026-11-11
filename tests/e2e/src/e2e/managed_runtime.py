@@ -16,6 +16,7 @@ import httpx2
 import uvicorn
 from supervisor.app import create_app
 from supervisor.docker_mgr import DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.model_proxy import ModelProxy
 
 from e2e.runtime_fixture import AUTH, wait_stats
 
@@ -48,7 +49,9 @@ class ManagedRuntime:
 
 
 @contextmanager
-def managed_server(binary: Path, directory: Path, docker_client: Any) -> Iterator[ManagedRuntime]:
+def managed_server(
+    binary: Path, directory: Path, docker_client: Any, *, model_proxy: ModelProxy | None = None
+) -> Iterator[ManagedRuntime]:
     runtime_dir = directory / "runtime"
     runtime_dir.mkdir()
     shutil.copyfile(binary, runtime_dir / "agent")
@@ -77,7 +80,8 @@ def managed_server(binary: Path, directory: Path, docker_client: Any) -> Iterato
         )
         app = create_app(
             "native-integration",
-            runtime_mock=True,
+            runtime_mock=model_proxy is None,
+            model_proxy=model_proxy,
             docker_manager=manager,
             runtime_launch=launch,
             audit_root=directory / "audit",

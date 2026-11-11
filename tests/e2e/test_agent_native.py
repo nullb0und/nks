@@ -120,7 +120,7 @@ def test_silent_link_exits_the_real_process_within_loss_window(
                 heartbeats.append(message["payload"]["sequence"])
         # No application acknowledgement: successful TCP sends cannot renew life.
 
-    with serve(silent, "127.0.0.1", 0, subprotocols=[Subprotocol("sa.runtime.v3")]) as server:
+    with serve(silent, "127.0.0.1", 0, subprotocols=[Subprotocol("sa.runtime.v4")]) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         port = server.socket.getsockname()[1]

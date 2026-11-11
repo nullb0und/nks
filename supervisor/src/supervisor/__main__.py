@@ -13,6 +13,7 @@ import uvicorn
 from supervisor.app import create_app
 from supervisor.docker_mgr import DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, bind_loopback
+from supervisor.model_proxy import ModelProxy, ProxySettings
 from supervisor.private_files import private_directory
 
 
@@ -66,6 +67,17 @@ def main() -> None:
             runtime_mock=args.runtime_mock,
             docker_manager=docker_manager,
             runtime_launch=runtime_launch,
+            model_proxy=(
+                ModelProxy(
+                    ProxySettings(
+                        gateway_url=os.environ["SAW_MODEL_GATEWAY_URL"],
+                        model_alias=os.environ.get("SAW_MODEL_ALIAS", "claude-default"),
+                    ),
+                    dev_token=os.environ.pop("SAW_MODEL_DEV_TOKEN", None),
+                )
+                if os.environ.get("SAW_MODEL_GATEWAY_URL") and not args.runtime_mock
+                else None
+            ),
         )
 
         class ReadyServer(uvicorn.Server):

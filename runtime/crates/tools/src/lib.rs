@@ -71,7 +71,7 @@ impl Registry {
         Value::Array(
             self.tools
                 .values()
-                .map(|tool| json!({"name":tool.name(),"parameters":tool.schema()}))
+                .map(|tool| json!({"name":tool.name(),"input_schema":tool.schema()}))
                 .collect(),
         )
     }

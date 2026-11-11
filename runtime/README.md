@@ -113,10 +113,10 @@ SIGINT/SIGTERM and `session.stop` cancel pending work.
 ## Channel and loop behavior
 
 The client upgrades `/sessions/{id}/ws` with `Authorization: Bearer <token>`
-and requires `Sec-WebSocket-Protocol: sa.runtime.v3`. No token appears in a
+and requires `Sec-WebSocket-Protocol: sa.runtime.v4`. No token appears in a
 JSON message. Version/session/format/schema/direction errors fail closed.
-The [v3 contract](../schemas/v3/README.md) is negotiated explicitly; legacy
-v1/v2 clients retain their existing contracts and default-deny behavior.
+The [v4 contract](../schemas/v4/README.md) is negotiated explicitly; legacy
+v1/v2/v3 clients retain their existing contracts and default-deny behavior.
 
 Heartbeats start at sequence zero and continue every two seconds independently
 of model requests. The supervisor acknowledges them and exposes authenticated
@@ -126,7 +126,8 @@ WebSocket ping alone does not. A silent, half-open or repeatedly reconnecting
 peer therefore cannot extend the ten-second monotonic deadline indefinitely.
 
 Reconnect attempts and handshakes fit within that original deadline. Requests
-are correlated by payload `id` with five-second response deadlines. Unknown
+are correlated by payload `id` with five-second tool deadlines and a 305-second
+model deadline. Unknown
 reply IDs cannot satisfy another caller. Requests with an uncertain outcome
 are never replayed. A normal close/explicit stop ends cleanly; authentication,
 protocol or liveness failures stop the process without executing more tools.
@@ -157,8 +158,10 @@ fresh mode, writable root and 2 GiB memory. Start it through
 credential. Only one task per connection is accepted. The fixture returns a
 canned `echo` call, validates result correlation and then a final answer. It
 never invokes a provider, executes tools on the host or reads provider keys.
-The default supervisor leaves this endpoint disabled and denies model requests.
-Real gateway/provider integration and continuation state remain SA-24 work.
+The supervisor enables the real host model proxy when `SAW_MODEL_GATEWAY_URL`
+is configured. See the [SA-24 runbook](../docs/runbooks/model-proxy.md) for model
+alias selection, in-memory user credentials, streaming and cancellation.
+Without a gateway configuration or the test mock, tasks remain disabled.
 
 ## Recorded validation
 

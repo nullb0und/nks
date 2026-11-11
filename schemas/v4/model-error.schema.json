@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v4/model-error.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "code",
+    "retryable"
+  ],
+  "properties": {
+    "id": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z_]+$"
+    },
+    "retryable": {
+      "type": "boolean"
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 4,
+  "id": "message-1",
+  "ts": "2026-10-21T12:00:00Z",
+  "session": "session",
+  "type": "model.request",
+  "payload": {
+    "provider": "google",
+    "model": "mock-echo-v0",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Echo hello"
+      }
+    ]
+  }
+}

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from supervisor.contracts import message_validator
-from supervisor.runtime_v0 import TOOLS_SUBPROTOCOL
+from supervisor.runtime_v0 import MODEL_SUBPROTOCOL
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import ServerConnection, serve
 from websockets.typing import Subprotocol
@@ -76,11 +76,11 @@ def test_real_tools_emit_requests_and_obey_decisions(
     requests: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     failures: list[BaseException] = []
-    validator = message_validator(3)
+    validator = message_validator(4)
 
     def reply(ws: ServerConnection, kind: str, payload: dict[str, Any]) -> None:
         message = {
-            "schema_version": 3,
+            "schema_version": 4,
             "id": secrets.token_hex(16),
             "ts": "2026-10-27T12:00:00Z",
             "session": session,
@@ -94,7 +94,7 @@ def test_real_tools_emit_requests_and_obey_decisions(
         try:
             assert ws.request is not None
             assert ws.request.headers["Authorization"] == f"Bearer {token}"
-            assert ws.subprotocol == TOOLS_SUBPROTOCOL
+            assert ws.subprotocol == MODEL_SUBPROTOCOL
             reply(ws, "task", {"content": "PRIVATE_TASK"})
             model_calls = 0
             for raw in ws:
@@ -151,7 +151,7 @@ def test_real_tools_emit_requests_and_obey_decisions(
         except BaseException as error:
             failures.append(error)
 
-    with serve(handle, "127.0.0.1", 0, subprotocols=[Subprotocol(TOOLS_SUBPROTOCOL)]) as server:
+    with serve(handle, "127.0.0.1", 0, subprotocols=[Subprotocol(MODEL_SUBPROTOCOL)]) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         port = server.socket.getsockname()[1]

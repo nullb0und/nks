@@ -47,9 +47,12 @@ pub async fn run<C: Channel>(channel: &C, tools: &Registry) -> Result<Outcome, E
         task = channel.task() => match task { Ok(task) => task, Err(error) => return stopped(error) },
     };
     let mut messages = vec![json!({"role":"user","content":task.content})];
+    let task = serde_json::to_value(task).map_err(|_| Error::Protocol)?;
+    let provider = task["provider"].as_str().unwrap_or("anthropic");
+    let model = task["model"].as_str().unwrap_or("claude-default");
     let mut seen_calls = HashSet::new();
     for _ in 0..MAX_TURNS {
-        let request: ModelRequest = serde_json::from_value(json!({"provider":"google","model":"mock-echo-v0","messages":messages,"parameters":{"tools":tools.definitions()},"stream":false})).map_err(|_| Error::Protocol)?;
+        let request: ModelRequest = serde_json::from_value(json!({"provider":provider,"model":model,"messages":messages,"parameters":{"tools":tools.definitions()},"stream":true})).map_err(|_| Error::Protocol)?;
         let response = tokio::select! { biased;
             error = channel.cancelled() => return stopped(error),
             result = channel.model(request) => match result { Ok(response) => response, Err(error) => return stopped(error) },

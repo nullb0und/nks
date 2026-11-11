@@ -10,6 +10,7 @@ from fastapi import WebSocket
 
 SUBPROTOCOL = "sa.runtime.v2"
 TOOLS_SUBPROTOCOL = "sa.runtime.v3"
+MODEL_SUBPROTOCOL = "sa.runtime.v4"
 
 
 def envelope(

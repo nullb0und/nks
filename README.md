@@ -141,7 +141,7 @@ skeleton, Postgres migrations, pass-through logging rules and Render staging.
 The [SA-19 Claude runbook](docs/runbooks/gateway-claude.md) describes authenticated
 chat, normalized content blocks, SSE events and the optional staging tool smoke test.
 
-- Agent calls `http://host:<port>/v1/...` with the session token. The supervisor adds the user's gateway credential and forwards. No provider keys exist on the host or in the container.
+- Agent sends `model.request` over the authenticated session WebSocket. The supervisor opens HTTPS `/v1/chat` with its in-memory user access token and streams normalized `model.event` replies. The [SA-24 runbook](docs/runbooks/model-proxy.md) covers configuration, credential refresh handoff and cancellation. Provider keys stay in the gateway.
 - Gateway (server): user auth, provider adapters (OpenAI, Gemini, Anthropic behind one internal interface), per-user rate limits and usage metering, pass-through by default (store usage metadata only). Billing is a plug-in module, decided later.
 - Provider terms to respect: use API keys under your own commercial accounts. Do not route consumer-subscription logins through the product.
 
@@ -165,7 +165,7 @@ chat, normalized content blocks, SSE events and the optional staging tool smoke 
 - The [ADR-0006 platform adapter](docs/adr/ADR-0006-container-host-channel.md) uses a per-session Unix socket on native Linux and `127.0.0.1:<free port>` on Windows Desktop; no wildcard TCP bind is used.
 - Container reaches the host via `host.docker.internal` (Docker Desktop) or the host-gateway address (Linux). Linux binding to the bridge address vs a mounted Unix socket is decided in Spike A.
 - Message types: `model.request`, `file.request`, `file.submit`, `host.request`, `net.connect`, `exec.request`, `verdict`, `event`, `heartbeat`.
-- All envelopes carry `schema_version: 1`; typed payloads and shared examples are defined in the [v1 contract](schemas/README.md). Audit `event` messages go only to the trusted UI.
+- Legacy envelopes use the [v1 contract](schemas/README.md). The current runtime explicitly negotiates the [v4 contract](schemas/v4/README.md) for model streaming and retains the v3 tool channel. Audit `event` messages go only to the trusted UI.
 - Verdict returned to the agent: `{id, allow: bool}` only. No reason, no rule name.
 - Heartbeat loss or sentinel death means the supervisor kills the container (fail closed).
 
