@@ -39,6 +39,7 @@ from supervisor.policy import (
 from supervisor.policy.locations import PolicyLocationError, PolicyLocations
 from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
+from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import (
     SUBPROTOCOL,
     TOOLS_SUBPROTOCOL,
@@ -126,6 +127,7 @@ def create_app(
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
     audits: dict[UUID, AuditWriter] = {}
+    request_handler = RequestHandler()
     if audit_root is not None:
         audit_root = audit_root.resolve()
         if runtime_launch is not None:
@@ -211,6 +213,9 @@ def create_app(
                 reload_services.clear()
             await asyncio.gather(*(service.stop() for service in stopping_services))
             await _close_channels(pending)
+            await asyncio.gather(
+                *(request_handler.forget_session(str(session.id)) for session in manager.list())
+            )
             await asyncio.gather(*(listener.close() for listener in listeners.values()))
             listeners.clear()
             if docker_manager is not None:
@@ -480,6 +485,8 @@ def create_app(
             await _close_channels(pending)
             if listener is not None:
                 await listener.close()
+            if action in {"stop", "kill"}:
+                await request_handler.forget_session(str(session_id))
         return session
 
     @api.post("/{session_id}/start", response_model=Session)
@@ -664,7 +671,28 @@ def create_app(
                         session_id, {"type": kind, "input_bytes": len(text.encode())}
                     )
                     if managed_runtime:
-                        if (
+                        if kind in {
+                            "exec.request",
+                            "file.request",
+                            "file.submit",
+                            "host.request",
+                            "net.connect",
+                        }:
+                            holder = policy_holders.get(session_id)
+                            verdict = await request_handler.handle(
+                                str(session_id),
+                                message,
+                                holder.get() if holder is not None else None,
+                                audit_writer=audits.get(session_id),
+                                audit_required=audit_root is not None,
+                                running=manager.get(session_id).state == "running",
+                                schema_version=version,
+                            )
+                            if verdict is not None:
+                                await websocket.send_json(
+                                    envelope(session_id, "verdict", verdict, version=version)
+                                )
+                        elif (
                             not model_audited
                             or kind not in {"model.request", "heartbeat"}
                             or (
@@ -706,42 +734,17 @@ def create_app(
                     if kind in REQUEST_TYPES:
                         holder = policy_holders.get(session_id)
                         snapshot = holder.get() if holder is not None else None
-                        # Policy authorizes intent only; brokers execute separately.
-                        allow = (
-                            manager.get(session_id).state == "running"
-                            and model_audited
-                            and snapshot is not None
-                            and snapshot.policy_set.evaluate_message(message).allow
+                        verdict = await request_handler.handle(
+                            str(session_id),
+                            message,
+                            snapshot,
+                            audit_writer=audits.get(session_id),
+                            audit_required=audit_root is not None,
+                            running=(manager.get(session_id).state == "running" and model_audited),
+                            legacy_policy_requests=version == 1,
                         )
-                        if not audit_event(
-                            session_id,
-                            {
-                                "type": "policy.verdict",
-                                "request_type": kind,
-                                "request_id": message["id"],
-                                "allow": allow,
-                                "policy_hash": (
-                                    snapshot.policy_hash if snapshot is not None else None
-                                ),
-                                "payload": {
-                                    key: value
-                                    for key, value in message["payload"].items()
-                                    if kind != "model.request"
-                                    and key
-                                    in {
-                                        "command",
-                                        "cwd",
-                                        "path",
-                                        "destination",
-                                        "host",
-                                        "port",
-                                        "protocol",
-                                        "timeout_ms",
-                                    }
-                                },
-                            },
-                        ):
-                            allow = False
+                        if verdict is None:
+                            continue
                         await websocket.send_json(
                             {
                                 "schema_version": 1,
@@ -749,7 +752,7 @@ def create_app(
                                 "ts": datetime.now(UTC).isoformat(),
                                 "session": str(session_id),
                                 "type": "verdict",
-                                "payload": {"id": message["id"], "allow": allow},
+                                "payload": verdict,
                             }
                         )
         except (ValueError, ValidationError, RecursionError, UnicodeError, TimeoutError):

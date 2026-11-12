@@ -1,6 +1,7 @@
 """SA-9 opt-in integration: schema validation precedes policy; no trace on wire."""
 
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,6 +38,7 @@ def test_policy_verdict_uses_only_running_session_and_minimal_payload(
             result = socket.receive_json()
             assert result["payload"] == {"id": request["id"], "allow": configured and not paused}
             assert "internal" not in str(result)
+            request["id"] = str(uuid4())
             request["payload"]["port"] = 80
             socket.send_json(request)
             assert socket.receive_json()["payload"] == {"id": request["id"], "allow": False}

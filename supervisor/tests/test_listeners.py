@@ -43,7 +43,7 @@ def assert_closed(port: int) -> None:
 def request(session_id: str) -> dict[str, Any]:
     return {
         "schema_version": 1,
-        "id": "request",
+        "id": str(uuid4()),
         "ts": "2026-10-22T12:00:00Z",
         "session": session_id,
         "type": "exec.request",
@@ -110,8 +110,12 @@ def test_real_session_listener_auth_and_cleanup(
         ):
             pytest.fail("A runtime port accepted another session path")
         with connect(url, additional_headers=headers, proxy=None, open_timeout=2) as ws:
-            ws.send(json.dumps(request(session["id"])))
-            assert json.loads(ws.recv(timeout=2))["payload"] == {"id": "request", "allow": False}
+            current_request = request(session["id"])
+            ws.send(json.dumps(current_request))
+            assert json.loads(ws.recv(timeout=2))["payload"] == {
+                "id": current_request["id"],
+                "allow": False,
+            }
             if action != "shutdown":
                 assert client.post(base + "/" + action, headers=AUTH).status_code == 200
                 with pytest.raises(ConnectionClosedOK):

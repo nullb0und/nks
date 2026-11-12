@@ -43,6 +43,7 @@ def start(client: TestClient) -> dict[str, Any]:
 def message(kind: str, session_id: str) -> dict[str, Any]:
     result: dict[str, Any] = json.loads((EXAMPLES / f"{kind}.json").read_text(encoding="utf-8"))
     result["session"] = session_id
+    result["id"] = str(uuid4())
     return result
 
 
