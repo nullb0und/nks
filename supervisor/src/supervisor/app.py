@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import rfc8785
+from anyio import BrokenResourceError, ClosedResourceError
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -90,7 +91,15 @@ def _finite_float(value: str) -> float:
 
 async def _close_channels(channels: list[WebSocket]) -> None:
     async def close(channel: WebSocket) -> None:
-        with suppress(RuntimeError, OSError, WebSocketDisconnect, TimeoutError):
+        # The peer can disconnect after the shutdown snapshot was taken.
+        with suppress(
+            RuntimeError,
+            OSError,
+            WebSocketDisconnect,
+            TimeoutError,
+            BrokenResourceError,
+            ClosedResourceError,
+        ):
             await asyncio.wait_for(channel.close(code=1000), timeout=1)
 
     await asyncio.gather(*(close(channel) for channel in channels))

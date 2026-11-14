@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Sandboxed Agent Workbench — host-side supervisor service"
 requires-python = ">=3.12"
 dependencies = [
+    "anyio>=4,<5",
     "docker>=7.1,<8",
     "fastapi>=0.151,<1",
     "pydantic>=2.10,<3",

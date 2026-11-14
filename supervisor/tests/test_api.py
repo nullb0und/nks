@@ -1,5 +1,6 @@
 """HTTP lifecycle and authenticated, schema-backed runtime channel."""
 
+import asyncio
 import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -8,9 +9,12 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from anyio import BrokenResourceError, ClosedResourceError
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from starlette.types import Message
 from starlette.websockets import WebSocketDisconnect
-from supervisor.app import create_app
+from supervisor.app import _close_channels, create_app
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.sessions import SessionConflict, SessionManager
 
@@ -122,6 +126,25 @@ def test_unknown_ids_and_invalid_transitions(client: TestClient) -> None:
     for action in ("pause", "resume"):
         assert client.post(f"/sessions/{session['id']}/{action}").status_code == 409
     assert client.get(f"/sessions/{session['id']}").json()["state"] == "created"
+
+
+@pytest.mark.parametrize("error", [BrokenResourceError, ClosedResourceError])
+def test_shutdown_tolerates_disconnected_transport(error: type[Exception]) -> None:
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def disconnected_send(message: Message) -> None:
+        raise error
+
+    async def connected_send(message: Message) -> None:
+        sent.append(message)
+
+    disconnected = WebSocket({"type": "websocket"}, receive, disconnected_send)
+    connected = WebSocket({"type": "websocket"}, receive, connected_send)
+    asyncio.run(_close_channels([disconnected, connected]))
+    assert sent == [{"type": "websocket.close", "code": 1000, "reason": ""}]
 
 
 def test_application_shutdown_revokes_the_active_session() -> None:
