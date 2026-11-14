@@ -56,13 +56,6 @@ jobs:
           mkdir -p artifacts
           uv run python infra/scripts/check_runtime_artifact.py runtime/target/x86_64-unknown-linux-musl/release/sa-agent > artifacts/runtime-static.json
           cat artifacts/runtime-static.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sa-agent-x86_64-unknown-linux-musl
-          path: |
-            runtime/target/x86_64-unknown-linux-musl/release/sa-agent
-            artifacts/runtime-static.json
-          if-no-files-found: error
       - name: Build SA-2 hardening test images
         run: bash infra/dev/build-images.sh
       - name: Build selectable catalog images
@@ -71,6 +64,15 @@ jobs:
         run: |
           docker info
           SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" uv run pytest tests/harness tests/e2e -m docker --junitxml=artifacts/runtime-tests.xml
+      # Validate compatibility before publishing: an upload outage must not
+      # prevent the Docker tests from running.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sa-agent-x86_64-unknown-linux-musl
+          path: |
+            runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+            artifacts/runtime-static.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
