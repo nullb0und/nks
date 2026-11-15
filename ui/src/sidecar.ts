@@ -74,6 +74,7 @@ export class SupervisorController {
   }
 
   snapshot = () => this.state
+  client = () => this.api
 
   private update(patch: Partial<SupervisorState>) {
     this.state = { ...this.state, ...patch }

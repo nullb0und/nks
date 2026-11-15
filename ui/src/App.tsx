@@ -1,16 +1,20 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { supervisor } from './sidecar'
 import { connectionLabel } from './uiState'
 
-const pages = ['Status', 'Sessions', 'Settings'] as const
+const pages = ['Status', 'Sessions', 'Live feed', 'Settings'] as const
 type Page = (typeof pages)[number]
+const LiveFeed = lazy(() =>
+  import('./feed/LiveFeed').then(({ LiveFeed }) => ({ default: LiveFeed })),
+)
 
 function App() {
   const state = useSyncExternalStore(supervisor.subscribe, supervisor.snapshot)
   const [page, setPage] = useState<Page>('Status')
   const native = isTauri()
+  const api = state.phase === 'connected' ? supervisor.client() : undefined
 
   useEffect(() => {
     if (!native) return
@@ -62,7 +66,7 @@ function App() {
         </div>
       </aside>
 
-      <main className="content">
+      <main className={page === 'Live feed' ? 'content feed-content' : 'content'}>
         <header className="page-header">
           <div>
             <p className="eyebrow">SANDBOXED AGENT WORKBENCH</p>
@@ -123,6 +127,18 @@ function App() {
             <p>Session controls will appear here in a later story.</p>
           </section>
         )}
+
+        {page === 'Live feed' &&
+          (api ? (
+            <Suspense fallback={<p role="status">Loading live feed…</p>}>
+              <LiveFeed api={api} />
+            </Suspense>
+          ) : (
+            <section className="panel placeholder" aria-label="Live feed">
+              <h2>Supervisor connection required</h2>
+              <p>Connect the supervisor to view audit events.</p>
+            </section>
+          ))}
 
         {page === 'Settings' && (
           <section className="panel placeholder" aria-label="Settings">
