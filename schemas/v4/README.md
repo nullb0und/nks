@@ -39,5 +39,22 @@ includes refresh waiting and retries. The runtime allows 305 seconds to receive
 the host terminal. Heartbeats remain independent. Stop, disconnect, heartbeat
 loss and shutdown close upstream work. Reconnection never replays requests.
 
+## Interactive chat (SA-25)
+
+An interactive runtime offers `sa.runtime.v4.chat` before `sa.runtime.v4`.
+The chat subprotocol uses the same v4 envelopes and adds these messages.
+
+| Message | Direction | Payload |
+| --- | --- | --- |
+| `user.message` | Supervisor to runtime | The same `content`, `provider` and `model` as a task. Its envelope ID identifies the turn. |
+| `turn.cancel` | Supervisor to runtime | `{id}` for the active turn. Cancel its model and tool work and keep listening for the next turn. |
+| `turn.tool` | Runtime to supervisor | `{id, call_id, status}` for a tool call already announced in the model stream. |
+| `turn.finished` | Runtime to supervisor | `{id, status}` where status is `completed`, `cancelled`, `failed` or `turn_limit`. |
+
+The supervisor allows one turn at a time. It closes the upstream model
+request on cancellation and ignores late deltas. A finished turn frees the
+session for another message. The plain v4 subprotocol keeps the original
+one-shot task behavior.
+
 Examples validate offline in Python and Rust. See
 [the proxy runbook](../../docs/runbooks/model-proxy.md) for host configuration.

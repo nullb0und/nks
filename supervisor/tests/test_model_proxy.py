@@ -28,6 +28,35 @@ TOKEN = "test-only-gateway-access-canary"
 PROMPT = "PRIVATE_PROMPT_NEVER_LOG"
 
 
+def test_chat_sign_in_keeps_gateway_credentials_in_supervisor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    password = "test-only-password-canary"
+    refresh = "test-only-refresh-canary"
+    received = []
+
+    def login(attempt: httpx2.Request) -> httpx2.Response:
+        assert str(attempt.url) == "https://gateway.invalid/v1/auth/login"
+        received.append(attempt)
+        return httpx2.Response(200, json={"access_token": TOKEN, "refresh_token": refresh})
+
+    proxy = ModelProxy(
+        ProxySettings("https://gateway.invalid"), transport=httpx2.MockTransport(login)
+    )
+    payload = {"email": "test@example.org", "password": password}
+    with TestClient(create_app("control", model_proxy=proxy)) as client:
+        assert client.post("/gateway/sign-in", json=payload).status_code == 401
+        assert received == []
+        response = client.post("/gateway/sign-in", headers=AUTH, json=payload)
+        assert response.status_code == 204
+        assert response.headers["cache-control"] == "no-store"
+        assert response.content == b""
+        assert json.loads(received[0].content) == {**payload, "device_name": "SAW Desktop"}
+        assert proxy.credentials.available
+    assert not proxy.credentials.available
+    assert all(secret not in caplog.text for secret in (password, refresh, TOKEN))
+
+
 def request() -> dict[str, Any]:
     return {
         "provider": "anthropic",

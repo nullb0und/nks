@@ -23,8 +23,18 @@ def main() -> None:
     parser.add_argument(
         "--runtime-mock", action="store_true", help="Enable the SA-12 echo-only model fixture"
     )
-    parser.add_argument("--runtime-dir", type=Path, help="Dedicated directory containing agent")
-    parser.add_argument("--state-dir", type=Path, help="Private per-session state directory")
+    parser.add_argument(
+        "--runtime-dir",
+        type=Path,
+        default=os.getenv("SAW_RUNTIME_DIR"),
+        help="Dedicated directory containing agent (or SAW_RUNTIME_DIR)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=os.getenv("SAW_STATE_DIR"),
+        help="Private per-session state directory (or SAW_STATE_DIR)",
+    )
     parser.add_argument("--image-id", default="ubuntu-python")
     parser.add_argument(
         "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"

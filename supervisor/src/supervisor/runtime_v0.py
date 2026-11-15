@@ -1,6 +1,8 @@
 """Opt-in SA-12 echo fixture and heartbeat observation; no provider or tool execution."""
 
+import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -11,6 +13,7 @@ from fastapi import WebSocket
 SUBPROTOCOL = "sa.runtime.v2"
 TOOLS_SUBPROTOCOL = "sa.runtime.v3"
 MODEL_SUBPROTOCOL = "sa.runtime.v4"
+CHAT_SUBPROTOCOL = "sa.runtime.v4.chat"
 
 
 def envelope(
@@ -30,6 +33,9 @@ def envelope(
 class RuntimeConnection:
     websocket: WebSocket
     version: int = 2
+    chat: bool = False
+    interactive: bool = False
+    tool_task: asyncio.Task[None] | None = None
     call_id: str | None = None
     task_sent: bool = False
     model_requests: int = 0
@@ -51,7 +57,12 @@ class RuntimeV0:
             ),
         }
 
-    async def handle(self, session_id: UUID, message: dict[str, Any]) -> int | None:
+    async def handle(
+        self,
+        session_id: UUID,
+        message: dict[str, Any],
+        observe: Callable[[dict[str, Any]], None] | None = None,
+    ) -> int | None:
         connection = self.active[session_id]
         stats = self.observations.setdefault(
             session_id,
@@ -72,7 +83,7 @@ class RuntimeV0:
                 envelope(session_id, "heartbeat", payload, version=connection.version)
             )
         elif kind == "model.request":
-            if not self.enabled or not connection.task_sent:
+            if not self.enabled or not (connection.task_sent or connection.interactive):
                 await connection.websocket.send_json(
                     envelope(
                         session_id,
@@ -101,6 +112,8 @@ class RuntimeV0:
                 stats["tool_results"] += 1
                 result = {"id": message["id"], "content": "Echo complete.", "tool_calls": []}
             response = envelope(session_id, "model.response", result, version=connection.version)
+            if observe is not None:
+                observe(result)
             await connection.websocket.send_json(response)
             return len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode())
         else:

@@ -29,7 +29,7 @@ async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         );
         assert_eq!(
             request.headers()[header::SEC_WEBSOCKET_PROTOCOL],
-            SUBPROTOCOL
+            "sa.runtime.v4.chat, sa.runtime.v4"
         );
         assert!(request.uri().query().is_none());
         response.headers_mut().insert(

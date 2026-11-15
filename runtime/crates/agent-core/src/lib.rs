@@ -1,10 +1,12 @@
 //! Model/tool loop independent of network ownership; no prompt or output logging.
 use async_trait::async_trait;
 use sa_channel::{Client, Error};
-use sa_protocol::{model_request::ModelRequest, model_response::ModelResponse, task::Task};
+use sa_protocol::{
+    model_request::ModelRequest, model_response::ModelResponse, task::Task, Message,
+};
 use sa_tools::Registry;
-use serde_json::json;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 
 pub const MAX_TURNS: usize = 50;
 #[derive(Debug, PartialEq, Eq)]
@@ -46,15 +48,89 @@ pub async fn run<C: Channel>(channel: &C, tools: &Registry) -> Result<Outcome, E
         error = channel.cancelled() => return stopped(error),
         task = channel.task() => match task { Ok(task) => task, Err(error) => return stopped(error) },
     };
-    let mut messages = vec![json!({"role":"user","content":task.content})];
+    let mut messages = Vec::new();
+    run_turn(channel, tools, task, &mut messages, None).await
+}
+
+pub async fn run_session(channel: &Client, tools: &Registry) -> Result<Outcome, Error> {
+    let mut history: VecDeque<Vec<Value>> = VecDeque::new();
+    loop {
+        let Message {
+            kind, id, payload, ..
+        } = match channel.next_task().await {
+            Ok(message) => message,
+            Err(error) => return stopped(error),
+        };
+        let task: Task = serde_json::from_value(payload).map_err(|_| Error::Protocol)?;
+        if kind == "task" {
+            return run_turn(channel, tools, task, &mut Vec::new(), None).await;
+        }
+        let mut messages: Vec<_> = history.iter().flatten().cloned().collect();
+        let previous = messages.len();
+        let result = run_turn(channel, tools, task, &mut messages, Some((channel, &id))).await;
+        let status = match result {
+            Ok(Outcome::FinalAnswer) => {
+                history.push_back(messages.split_off(previous));
+                while history.len() > 1
+                    && (history.iter().map(Vec::len).sum::<usize>() > 300
+                        || serde_json::to_vec(&history)
+                            .map_err(|_| Error::Protocol)?
+                            .len()
+                            > 256 * 1024)
+                {
+                    history.pop_front();
+                }
+                // An unusually large turn may be shown in the transcript without
+                // carrying the entire tool output into the next model request.
+                if serde_json::to_vec(&history)
+                    .map_err(|_| Error::Protocol)?
+                    .len()
+                    > 256 * 1024
+                {
+                    history.clear();
+                }
+                "completed"
+            }
+            Ok(Outcome::Stopped) => return Ok(Outcome::Stopped),
+            Ok(Outcome::TurnLimit) => "turn_limit",
+            Err(Error::TurnCancelled) => "cancelled",
+            Err(_) => "failed",
+        };
+        if let Err(error) = channel
+            .turn_event("turn.finished", json!({"id":id,"status":status}))
+            .await
+        {
+            return stopped(error);
+        }
+    }
+}
+
+async fn run_turn<C: Channel>(
+    channel: &C,
+    tools: &Registry,
+    task: Task,
+    messages: &mut Vec<Value>,
+    interactive: Option<(&Client, &str)>,
+) -> Result<Outcome, Error> {
+    messages.push(json!({"role":"user","content":task.content}));
+    let cancelled = || async {
+        if let Some((client, id)) = interactive {
+            client.turn_cancelled(id).await
+        } else {
+            channel.cancelled().await
+        }
+    };
     let task = serde_json::to_value(task).map_err(|_| Error::Protocol)?;
     let provider = task["provider"].as_str().unwrap_or("anthropic");
     let model = task["model"].as_str().unwrap_or("claude-default");
-    let mut seen_calls = HashSet::new();
+    let mut seen_calls: HashSet<String> = messages
+        .iter()
+        .filter_map(|message| message["tool_call_id"].as_str().map(str::to_owned))
+        .collect();
     for _ in 0..MAX_TURNS {
         let request: ModelRequest = serde_json::from_value(json!({"provider":provider,"model":model,"messages":messages,"parameters":{"tools":tools.definitions()},"stream":true})).map_err(|_| Error::Protocol)?;
         let response = tokio::select! { biased;
-            error = channel.cancelled() => return stopped(error),
+            error = cancelled() => return stopped(error),
             result = channel.model(request) => match result { Ok(response) => response, Err(error) => return stopped(error) },
         };
         // Work with the portable representation; the typed request/response
@@ -62,6 +138,12 @@ pub async fn run<C: Channel>(channel: &C, tools: &Registry) -> Result<Outcome, E
         let response = serde_json::to_value(response).map_err(|_| Error::Protocol)?;
         let calls = response["tool_calls"].as_array().ok_or(Error::Protocol)?;
         if calls.is_empty() {
+            if response["content"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            {
+                messages.push(json!({"role":"assistant","content":response["content"]}));
+            }
             return Ok(Outcome::FinalAnswer);
         }
         messages.push(json!({"role":"assistant","content":response["content"],"tool_calls":calls}));
@@ -72,18 +154,26 @@ pub async fn run<C: Channel>(channel: &C, tools: &Registry) -> Result<Outcome, E
             }
             let name = call["name"].as_str().ok_or(Error::Protocol)?;
             let result = tokio::select! { biased;
-                error = channel.cancelled() => return stopped(error),
-                result = tools.call(name, call["arguments"].clone()) => match result {
-                    Ok(value) => value,
-                    Err(_) => json!({"error":"tool_refused"}),
-                },
+                error = cancelled() => return stopped(error),
+                result = tools.call(name, call["arguments"].clone()) => result,
             };
+            if let Some((client, turn_id)) = interactive {
+                let status = if result.is_ok() { "allowed" } else { "denied" };
+                client
+                    .turn_event(
+                        "turn.tool",
+                        json!({"id":turn_id,"call_id":id,"status":status}),
+                    )
+                    .await?;
+            }
+            let result = result.unwrap_or_else(|_| json!({"error":"tool_refused"}));
             messages.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
         }
-        if serde_json::to_vec(&messages)
-            .map_err(|_| Error::Protocol)?
-            .len()
-            > 768 * 1024
+        if messages.len() > 480
+            || serde_json::to_vec(&messages)
+                .map_err(|_| Error::Protocol)?
+                .len()
+                > 768 * 1024
         {
             return Err(Error::Protocol);
         }
@@ -102,7 +192,6 @@ fn stopped(error: Error) -> Result<Outcome, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::sync::Mutex;
 
     struct Mock {

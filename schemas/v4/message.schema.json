@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://saw.example/schemas/v4/message.schema.json",
   "title": "Runtime message v4",
-  "description": "SA-24 host model streaming, explicitly negotiated as sa.runtime.v4. Older versions remain unchanged.",
+  "description": "v4 host model streaming with an interactive chat extension negotiated as sa.runtime.v4.chat.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -41,7 +41,11 @@
         "net.connect",
         "tool.response",
         "model.event",
-        "model.error"
+        "model.error",
+        "user.message",
+        "turn.cancel",
+        "turn.finished",
+        "turn.tool"
       ]
     },
     "payload": {
@@ -186,6 +190,93 @@
         },
         "payload": {
           "$ref": "model-error.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "user.message"
+        },
+        "payload": {
+          "$ref": "task.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "turn.cancel"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "../v1/common.schema.json#/$defs/id"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "turn.finished"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "status"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "../v1/common.schema.json#/$defs/id"
+            },
+            "status": {
+              "enum": [
+                "completed",
+                "cancelled",
+                "failed",
+                "turn_limit"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "turn.tool"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "call_id",
+            "status"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "../v1/common.schema.json#/$defs/id"
+            },
+            "call_id": {
+              "$ref": "../v1/common.schema.json#/$defs/id"
+            },
+            "status": {
+              "enum": [
+                "allowed",
+                "denied"
+              ]
+            }
+          }
         }
       }
     }

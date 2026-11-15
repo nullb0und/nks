@@ -80,6 +80,10 @@ class Credentials:
     def clear(self) -> None:
         self._token = None
 
+    @property
+    def available(self) -> bool:
+        return self._token is not None
+
 
 class ModelProxy:
     def __init__(
@@ -137,6 +141,32 @@ class ModelProxy:
         await asyncio.gather(*(self.cancel(session) for session in tuple(self.tasks)))
         await self.client.aclose()
         self.credentials.clear()
+
+    async def sign_in(self, email: str, password: str) -> None:
+        try:
+            async with asyncio.timeout(15):
+                async with self.client.stream(
+                    "POST",
+                    self.settings.gateway_url.rstrip("/") + "/v1/auth/login",
+                    json={"email": email, "password": password, "device_name": "SAW Desktop"},
+                ) as response:
+                    if response.status_code in {400, 401, 422}:
+                        raise ProxyError("sign_in_rejected")
+                    if response.status_code == 429:
+                        raise ProxyError("rate_limited")
+                    if response.status_code != 200:
+                        raise ProxyError("gateway_unavailable")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > 32768:
+                            raise ValueError("Invalid sign-in response")
+                        body.extend(chunk)
+                    token = strict_json(bytes(body))["access_token"]
+                    if not isinstance(token, str):
+                        raise ValueError("Invalid sign-in response")
+                    self.credentials.set(token)
+        except (TimeoutError, httpx2.HTTPError, ValueError, KeyError, TypeError, RecursionError):
+            raise ProxyError("gateway_unavailable") from None
 
     async def _run(
         self,
@@ -204,6 +234,9 @@ class ModelProxy:
                             self.notify_expired(session)
                         refresh = True
                     elif response.status_code in {429, 502, 503, 504}:
+                        code = (
+                            "rate_limited" if response.status_code == 429 else "gateway_unavailable"
+                        )
                         # A JSON error body is already a first byte. Surface its safe
                         # retry hint to the runtime, but never automatically replay it.
                         body = bytearray()
@@ -211,7 +244,7 @@ class ModelProxy:
                             received[0] += len(chunk)
                             body.extend(chunk)
                             if len(body) > 16384:
-                                raise ProxyError("gateway_unavailable")
+                                raise ProxyError(code)
                         if body:
                             retryable = False
                             with suppress(ValueError, TypeError, AttributeError, RecursionError):
@@ -219,9 +252,9 @@ class ModelProxy:
                                     strict_json(bytes(body)).get("error", {}).get("retryable")
                                     is True
                                 )
-                            raise ProxyError("gateway_unavailable", retryable)
+                            raise ProxyError(code, retryable)
                         if attempts >= 2:
-                            raise ProxyError("gateway_unavailable", True)
+                            raise ProxyError(code, True)
                         retry = True
                     elif response.status_code != 200:
                         raise ProxyError("gateway_rejected")
