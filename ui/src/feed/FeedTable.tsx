@@ -1,6 +1,6 @@
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useLayoutEffect, useRef } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import type { FeedRow } from './feedModel'
 import type { EventType } from './types'
 
@@ -100,10 +100,11 @@ export function FeedTable({
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const scrollTop = useRef(0)
+  const getItemKey = useCallback((index: number) => rows[index].seq, [rows])
   const list = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scroll.current,
-    getItemKey: (index) => rows[index].seq,
+    getItemKey,
     estimateSize: () => 42,
     initialRect: { width: 820, height: 420 },
     overscan: 8,
@@ -113,11 +114,13 @@ export function FeedTable({
   })
   const items = list.getVirtualItems()
   // TanStack Table only needs row models for the rows in the virtual window.
+  const windowRows = useMemo(() => items.map((item) => rows[item.index]), [items, rows])
   const table = useReactTable({
-    data: items.map((item) => rows[item.index]),
+    data: windowRows,
     columns,
     getRowId: (row) => String(row.seq),
     getCoreRowModel: getCoreRowModel(),
+    manualPagination: true,
   })
   const visible = table.getRowModel().rows
 

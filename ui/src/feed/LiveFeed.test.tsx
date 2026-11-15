@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { Profiler } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Session } from '../supervisorApi'
 import {
@@ -11,6 +12,7 @@ import {
   STORAGE_KEY,
 } from './feedModel'
 import { LiveFeed } from './LiveFeed'
+import { FeedTable } from './FeedTable'
 import type { AuditRecord, EventPage, EventQuery } from './types'
 
 const session: Session = {
@@ -270,4 +272,32 @@ it('shows parsed commands and recorded network measurements', async () => {
   expect(screen.getByText('8 B')).toBeTruthy()
   expect(screen.getByText('40 B')).toBeTruthy()
   expect(screen.getByText('12 ms')).toBeTruthy()
+})
+
+it('settles after the virtual window updates and opens an archived pwd row', async () => {
+  const pwd = event(0, {
+    event: { type: 'policy.verdict', allow: false, payload: { command: 'pwd' } },
+  })
+  const commits = vi.fn()
+  const open = vi.fn()
+  const view = (rows: AuditRecord[]) => (
+    <Profiler id="feed-table" onRender={commits}>
+      <FeedTable
+        rows={rows.map(describeRow)}
+        following
+        pause={vi.fn()}
+        follow={vi.fn()}
+        open={open}
+      />
+    </Profiler>
+  )
+  const { rerender } = render(view([]))
+  await act(async () => {})
+  rerender(view([pwd]))
+  await act(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Event 0, pwd' }))
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ seq: 0, target: 'pwd' }))
+  expect(commits.mock.calls.length).toBeLessThan(10)
 })
