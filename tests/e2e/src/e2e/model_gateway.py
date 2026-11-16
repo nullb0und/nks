@@ -74,10 +74,13 @@ class MockGateway:
                 },
             ]
             reason = "tool_use"
-        else:
+        elif len(self.requests) == 2:
             assert payload["messages"][-1]["tool_call_id"] == "echo_call"
             assert json.loads(payload["messages"][-1]["content"]) == {"text": "hello"}
             events.append({"type": "text_delta", "index": 0, "text": "Conversation complete."})
+            reason = "end_turn"
+        else:
+            events.append({"type": "text_delta", "index": 0, "text": "Follow-up reply."})
             reason = "end_turn"
         if not self.hang:
             events += [

@@ -9,6 +9,9 @@ type Page = (typeof pages)[number]
 const LiveFeed = lazy(() =>
   import('./feed/LiveFeed').then(({ LiveFeed }) => ({ default: LiveFeed })),
 )
+const SessionsPage = lazy(() =>
+  import('./chat/SessionsPage').then(({ SessionsPage }) => ({ default: SessionsPage })),
+)
 
 function App() {
   const state = useSyncExternalStore(supervisor.subscribe, supervisor.snapshot)
@@ -118,15 +121,20 @@ function App() {
           </section>
         )}
 
-        {page === 'Sessions' && (
-          <section className="panel placeholder" aria-label="Sessions">
-            <span className="placeholder-icon" aria-hidden="true">
-              ◷
-            </span>
-            <h2>Sessions</h2>
-            <p>Session controls will appear here in a later story.</p>
-          </section>
-        )}
+        {page === 'Sessions' &&
+          (api ? (
+            <Suspense fallback={<p role="status">Loading sessions…</p>}>
+              <SessionsPage api={api} />
+            </Suspense>
+          ) : (
+            <section className="panel placeholder" aria-label="Sessions">
+              <span className="placeholder-icon" aria-hidden="true">
+                ◷
+              </span>
+              <h2>Sessions</h2>
+              <p>Connect the supervisor to open a conversation.</p>
+            </section>
+          ))}
 
         {page === 'Live feed' &&
           (api ? (

@@ -16,10 +16,28 @@ export interface Session {
   runtime_port: number | null
 }
 
+export type ChatRow = { id: string; text: string; seq?: number } & (
+  | { kind: 'user' | 'agent' }
+  | { kind: 'tool'; name: string; status: 'pending' | 'allowed' | 'denied' | 'cancelled' }
+)
+
+export interface ChatSnapshot {
+  state: SessionState
+  connected: boolean
+  gateway_configured: boolean
+  signed_in: boolean
+  error: string | null
+  turn: { id: string; cancelling: boolean } | null
+  live: ChatRow[]
+  rows: Array<ChatRow & { seq: number }>
+  more: boolean
+}
+
 export class SupervisorApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message)
     this.name = 'SupervisorApiError'
@@ -90,31 +108,73 @@ export class SupervisorApiClient {
     return this.request(`/session/${encodeURIComponent(sessionId)}/events/${seq}`, { signal })
   }
 
+  createSession(saveChat: boolean): Promise<Session> {
+    return this.request('/sessions', { method: 'POST', body: { save_chat: saveChat } })
+  }
+
+  sessionAction(id: string, action: 'start' | 'pause' | 'resume' | 'stop'): Promise<Session> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
+  }
+
+  chat(id: string, page: { after?: number; before?: number }, signal?: AbortSignal) {
+    const query = new URLSearchParams()
+    if (page.after !== undefined) query.set('after', String(page.after))
+    if (page.before !== undefined) query.set('before', String(page.before))
+    return this.request<ChatSnapshot>(`/sessions/${encodeURIComponent(id)}/chat?${query}`, {
+      signal,
+    })
+  }
+
+  sendMessage(id: string, content: string): Promise<{ turn_id: string }> {
+    return this.request(`/session/${encodeURIComponent(id)}/message`, {
+      method: 'POST',
+      body: { content },
+    })
+  }
+
+  cancelMessage(id: string): Promise<void> {
+    return this.request(`/session/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
+  }
+
+  signIn(email: string, password: string): Promise<void> {
+    return this.request('/gateway/sign-in', { method: 'POST', body: { email, password } })
+  }
+
   private async request<T = void>(
     path: string,
-    options: { auth?: boolean; signal?: AbortSignal } = {},
+    options: { auth?: boolean; method?: 'POST'; body?: object; signal?: AbortSignal } = {},
   ): Promise<T> {
     const headers = new Headers()
     // The HTTP plugin derives Origin from the webview unless unsafe-headers
     // is enabled and Origin is explicitly empty; its Rust side then removes it.
     headers.set('Origin', '')
     if (options.auth !== false) headers.set('Authorization', `Bearer ${this.token}`)
+    if (options.body) headers.set('Content-Type', 'application/json')
 
     let response: Response
     try {
       response = await this.fetcher(`${this.baseUrl}${path}`, {
-        method: 'GET',
+        method: options.method ?? 'GET',
+        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
         headers,
-        signal: options.signal,
         maxRedirections: 0,
       })
     } catch (error) {
       throw new SupervisorApiError(`Could not reach the supervisor: ${String(error)}`, 0)
     }
     if (!response.ok) {
+      let code: string | undefined
+      try {
+        const value: unknown = (await response.json()).detail?.code
+        if (typeof value === 'string' && /^[a-z_]{1,64}$/.test(value)) code = value
+      } catch {
+        // Status remains available if an older supervisor has no structured error.
+      }
       throw new SupervisorApiError(
         `Supervisor request failed (${response.status})`,
         response.status,
+        code,
       )
     }
     if (response.status === 204 || response.headers.get('content-length') === '0') {
