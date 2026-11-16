@@ -1,4 +1,5 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
+import type { EventDetails, EventPage, EventQuery } from './feed/types'
 
 export interface Ready {
   port: number
@@ -89,6 +90,22 @@ export class SupervisorApiClient {
 
   listSessions(): Promise<Session[]> {
     return this.request<Session[]>('/sessions')
+  }
+
+  eventSessions(signal?: AbortSignal): Promise<Session[]> {
+    return this.request('/event-sessions', { signal })
+  }
+
+  events(sessionId: string, query: EventQuery = {}, signal?: AbortSignal): Promise<EventPage> {
+    const params = new URLSearchParams({ limit: '500' })
+    if (query.afterSeq !== undefined) params.set('after_seq', String(query.afterSeq))
+    if (query.beforeSeq !== undefined) params.set('before_seq', String(query.beforeSeq))
+    if (query.waitMs !== undefined) params.set('wait_ms', String(query.waitMs))
+    return this.request(`/session/${encodeURIComponent(sessionId)}/events?${params}`, { signal })
+  }
+
+  eventDetails(sessionId: string, seq: number, signal?: AbortSignal): Promise<EventDetails> {
+    return this.request(`/session/${encodeURIComponent(sessionId)}/events/${seq}`, { signal })
   }
 
   createSession(saveChat: boolean): Promise<Session> {

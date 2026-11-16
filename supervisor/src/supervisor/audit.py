@@ -24,6 +24,7 @@ from supervisor.private_files import private_directory
 _GENESIS = "0" * 64
 _LIMIT = 64 * 1024
 _LINE_LIMIT = _LIMIT + 1024
+_FLUSH_INTERVAL = 0.025
 _SECRET = re.compile(
     r"(?i)\b(?:bearer\s+[^\s,;]+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)"
     r"[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|(?:api[_-]?key|password|secret|token)"
@@ -335,6 +336,10 @@ class AuditWriter:
         self._lock = lock
         self._seq = seq
         self._head = head
+        self.committed_bytes = os.fstat(stream.fileno()).st_size
+        self._committed_seq = seq - 1
+        self._updated = asyncio.Event()
+        self.finished = False
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=4096)
         self._stop_task: asyncio.Task[None] | None = None
         self._task = asyncio.create_task(self._consume())
@@ -399,7 +404,7 @@ class AuditWriter:
         except asyncio.QueueFull:
             raise AuditError(self._seq, "audit queue full") from None
 
-    def _write(self, events: list[dict[str, Any]]) -> None:
+    def _write(self, events: list[dict[str, Any]]) -> int:
         for event in events:
             record: dict[str, Any] = {
                 "seq": self._seq,
@@ -412,13 +417,20 @@ class AuditWriter:
             self._seq += 1
             self._head = digest
         _sync(self._stream)
+        return self._stream.tell()
+
+    async def wait_after(self, seq: int, seconds: float) -> None:
+        async with asyncio.timeout(seconds):
+            while self._committed_seq <= seq and not self.finished:
+                self._updated.clear()
+                await self._updated.wait()
 
     async def _consume(self) -> None:
         loop = asyncio.get_running_loop()
         try:
             while (event := await self._queue.get()) is not None:
                 batch = [event]
-                deadline = loop.time() + 1
+                deadline = loop.time() + _FLUSH_INTERVAL
                 stopping = False
                 while len(batch) < 100:
                     try:
@@ -433,11 +445,15 @@ class AuditWriter:
                         stopping = True
                         break
                     batch.append(event)
-                await asyncio.to_thread(self._write, batch)
+                self.committed_bytes = await asyncio.to_thread(self._write, batch)
+                self._committed_seq = self._seq - 1
+                self._updated.set()
                 if stopping:
                     break
             await asyncio.to_thread(_anchor, self.root, str(self.session_id), self._seq, self._head)
         finally:
+            self.finished = True
+            self._updated.set()
             try:
                 self._stream.close()
             finally:

@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -27,6 +28,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from supervisor import __version__
 from supervisor.audit import AuditError, AuditWriter
+from supervisor.audit_feed import AuditFeed, audit_path, audit_sessions, parsed_command
 from supervisor.catalog import ImageCatalog
 from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
@@ -162,6 +164,7 @@ def create_app(
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
     audits: dict[UUID, AuditWriter] = {}
+    feed_for = lru_cache(maxsize=4)(AuditFeed)
     request_handler = RequestHandler()
     if audit_root is not None:
         audit_root = audit_root.resolve()
@@ -366,6 +369,76 @@ def create_app(
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    feed_api = APIRouter(dependencies=[Depends(require_control)])
+    no_store = {"Cache-Control": "no-store"}
+
+    @feed_api.get("/event-sessions")
+    async def list_event_sessions() -> JSONResponse:
+        saved = (
+            await asyncio.to_thread(audit_sessions, audit_root) if audit_root is not None else []
+        )
+        sessions = {session.id: session for session in [*saved, *manager.list()]}
+        return JSONResponse(
+            [
+                session.model_dump(mode="json")
+                for session in sorted(sessions.values(), key=lambda s: s.created_at, reverse=True)
+            ],
+            headers=no_store,
+        )
+
+    async def event_page(
+        session_id: UUID, after: int | None, before: int | None, limit: int, wait_ms: int
+    ) -> dict[str, Any]:
+        if audit_root is None:
+            raise HTTPException(status_code=404, detail="Audit log not found")
+        writer = audits.get(session_id)
+        if writer is not None and after is not None and wait_ms:
+            with suppress(TimeoutError):
+                await writer.wait_after(after, wait_ms / 1000)
+        try:
+            path = audit_path(audit_root, session_id)
+            if not path.is_file():
+                raise FileNotFoundError
+            data = await asyncio.to_thread(
+                feed_for(path).page,
+                after,
+                before,
+                limit,
+                writer.committed_bytes if writer is not None else None,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Audit log not found") from None
+        except (OSError, ValueError, RecursionError):
+            raise HTTPException(status_code=503, detail="Audit log unavailable") from None
+        data["live"] = writer is not None and not writer.finished
+        return data
+
+    @feed_api.get("/session/{session_id}/events")
+    async def session_events(
+        session_id: UUID,
+        after_seq: Annotated[int | None, Query(ge=-1, le=2**53 - 1)] = None,
+        before_seq: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 500,
+        wait_ms: Annotated[int, Query(ge=0, le=15000)] = 0,
+    ) -> JSONResponse:
+        if (after_seq is not None and before_seq is not None) or (wait_ms and after_seq is None):
+            raise HTTPException(status_code=422, detail="Invalid audit cursor")
+        page = await event_page(session_id, after_seq, before_seq, limit, wait_ms)
+        return JSONResponse(page, headers=no_store)
+
+    @feed_api.get("/session/{session_id}/events/{seq}")
+    async def session_event_details(session_id: UUID, seq: int) -> JSONResponse:
+        if not 0 <= seq < 2**53:
+            raise HTTPException(status_code=404, detail="Audit event not found")
+        page = await event_page(session_id, seq - 1, None, 1, 0)
+        if not page["events"]:
+            raise HTTPException(status_code=404, detail="Audit event not found")
+        event = page["events"][0]
+        command = await asyncio.to_thread(parsed_command, event["event"])
+        return JSONResponse({"record": event, "parsed_command": command}, headers=no_store)
+
+    app.include_router(feed_api)
 
     @app.post("/gateway/sign-in", dependencies=[Depends(require_control)], status_code=204)
     async def sign_in(request: Request) -> Response:

@@ -4,8 +4,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { supervisor } from './sidecar'
 import { connectionLabel } from './uiState'
 
-const pages = ['Status', 'Sessions', 'Settings'] as const
+const pages = ['Status', 'Sessions', 'Live feed', 'Settings'] as const
 type Page = (typeof pages)[number]
+const LiveFeed = lazy(() =>
+  import('./feed/LiveFeed').then(({ LiveFeed }) => ({ default: LiveFeed })),
+)
 const SessionsPage = lazy(() =>
   import('./chat/SessionsPage').then(({ SessionsPage }) => ({ default: SessionsPage })),
 )
@@ -66,7 +69,7 @@ function App() {
         </div>
       </aside>
 
-      <main className="content">
+      <main className={page === 'Live feed' ? 'content feed-content' : 'content'}>
         <header className="page-header">
           <div>
             <p className="eyebrow">SANDBOXED AGENT WORKBENCH</p>
@@ -130,6 +133,18 @@ function App() {
               </span>
               <h2>Sessions</h2>
               <p>Connect the supervisor to open a conversation.</p>
+            </section>
+          ))}
+
+        {page === 'Live feed' &&
+          (api ? (
+            <Suspense fallback={<p role="status">Loading live feed…</p>}>
+              <LiveFeed api={api} />
+            </Suspense>
+          ) : (
+            <section className="panel placeholder" aria-label="Live feed">
+              <h2>Supervisor connection required</h2>
+              <p>Connect the supervisor to view audit events.</p>
             </section>
           ))}
 

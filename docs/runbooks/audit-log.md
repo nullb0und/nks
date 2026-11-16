@@ -23,8 +23,8 @@ subsequent hash covers the previous digest as raw bytes and the UTF-8
 policy snapshot hash and the Docker image ID. The policy hash or image ID is
 `null` if the session has no corresponding policy or container.
 
-One writer holds an exclusive session lock and flushes batches of 100 records
-or after one second. On stop it drains the queue and syncs the log before
+One writer holds an exclusive session lock and collects batches of up to 100
+records for up to 25 ms. On stop it drains the queue and syncs the log before
 writing both anchors. Reopening an unfinished log verifies its chain, drops
 only an incomplete final line and records the recovery. A finished session
 with an anchor cannot be reopened for append. If a crash interrupts anchoring
