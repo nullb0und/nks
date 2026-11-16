@@ -27,6 +27,7 @@ pub mod task {
 }
 
 pub const SUBPROTOCOL: &str = "sa.runtime.v4";
+pub const CHAT_SUBPROTOCOL: &str = "sa.runtime.v4.chat";
 pub const VERSION: u8 = 4;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024 + 4096;
 
@@ -147,7 +148,7 @@ mod tests {
             assert!(Message::parse(&text, "session").is_ok());
             count += 1;
         }
-        assert_eq!(count, 14);
+        assert_eq!(count, 18);
     }
     #[test]
     fn schema_rejects_wrong_version_direction_payload_and_session() {

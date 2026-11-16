@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { supervisor } from './sidecar'
@@ -6,11 +6,15 @@ import { connectionLabel } from './uiState'
 
 const pages = ['Status', 'Sessions', 'Settings'] as const
 type Page = (typeof pages)[number]
+const SessionsPage = lazy(() =>
+  import('./chat/SessionsPage').then(({ SessionsPage }) => ({ default: SessionsPage })),
+)
 
 function App() {
   const state = useSyncExternalStore(supervisor.subscribe, supervisor.snapshot)
   const [page, setPage] = useState<Page>('Status')
   const native = isTauri()
+  const api = state.phase === 'connected' ? supervisor.client() : undefined
 
   useEffect(() => {
     if (!native) return
@@ -114,15 +118,20 @@ function App() {
           </section>
         )}
 
-        {page === 'Sessions' && (
-          <section className="panel placeholder" aria-label="Sessions">
-            <span className="placeholder-icon" aria-hidden="true">
-              ◷
-            </span>
-            <h2>Sessions</h2>
-            <p>Session controls will appear here in a later story.</p>
-          </section>
-        )}
+        {page === 'Sessions' &&
+          (api ? (
+            <Suspense fallback={<p role="status">Loading sessions…</p>}>
+              <SessionsPage api={api} />
+            </Suspense>
+          ) : (
+            <section className="panel placeholder" aria-label="Sessions">
+              <span className="placeholder-icon" aria-hidden="true">
+                ◷
+              </span>
+              <h2>Sessions</h2>
+              <p>Connect the supervisor to open a conversation.</p>
+            </section>
+          ))}
 
         {page === 'Settings' && (
           <section className="panel placeholder" aria-label="Settings">

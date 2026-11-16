@@ -1,0 +1,12 @@
+{
+  "schema_version": 4,
+  "id": "message-2",
+  "ts": "2026-11-15T12:00:00Z",
+  "session": "session",
+  "type": "turn.tool",
+  "payload": {
+    "id": "turn-1",
+    "call_id": "tool-1",
+    "status": "allowed"
+  }
+}

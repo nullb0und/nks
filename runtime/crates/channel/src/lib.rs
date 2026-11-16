@@ -1,7 +1,7 @@
 //! Single owner of the connection, heartbeat, deadlines and correlation table.
 //! Transport errors never include headers, URLs, prompts or server response bodies.
 use futures_util::{SinkExt, StreamExt};
-use sa_protocol::{Message, MAX_BYTES, SUBPROTOCOL};
+use sa_protocol::{Message, CHAT_SUBPROTOCOL, MAX_BYTES, SUBPROTOCOL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
@@ -103,6 +103,7 @@ impl Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    TurnCancelled,
     Stopped,
     Unavailable,
     Timeout,
@@ -136,6 +137,7 @@ pub struct Client {
     commands: mpsc::Sender<Command>,
     tasks: Arc<Mutex<mpsc::Receiver<Message>>>,
     state: watch::Receiver<State>,
+    turn_cancel: watch::Receiver<Option<String>>,
 }
 
 impl Client {
@@ -143,14 +145,24 @@ impl Client {
         let (tx, rx) = mpsc::channel(16);
         let (task_tx, task_rx) = mpsc::channel(1);
         let (state_tx, state_rx) = watch::channel(State::Connecting);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let client = Self {
             session: config.session.clone().into(),
             commands: tx,
             tasks: Arc::new(Mutex::new(task_rx)),
             state: state_rx,
+            turn_cancel: cancel_rx,
         };
         let task = tokio::spawn(async move {
-            let result = run(config, credentials, rx, task_tx, state_tx.clone()).await;
+            let result = run(
+                config,
+                credentials,
+                rx,
+                task_tx,
+                state_tx.clone(),
+                cancel_tx,
+            )
+            .await;
             state_tx.send_replace(if result == Err(Error::Stopped) {
                 State::Stopped
             } else {
@@ -196,6 +208,23 @@ impl Client {
         }
     }
 
+    pub async fn turn_cancelled(&self, id: &str) -> Error {
+        let mut cancel = self.turn_cancel.clone();
+        tokio::select! { biased;
+            result = cancel.wait_for(|value| value.as_deref() == Some(id)) => {
+                if result.is_ok() { Error::TurnCancelled } else { Error::Unavailable }
+            }
+            error = self.cancelled() => error,
+        }
+    }
+
+    pub async fn turn_event(&self, kind: &str, payload: Value) -> Result<(), Error> {
+        if !matches!(kind, "turn.finished" | "turn.tool") {
+            return Err(Error::Protocol);
+        }
+        self.exchange(kind, payload, "").await.map(|_| ())
+    }
+
     pub async fn request(
         &self,
         kind: &str,
@@ -217,6 +246,15 @@ impl Client {
         {
             return Err(Error::Protocol);
         }
+        self.exchange(kind, payload, expected).await
+    }
+
+    async fn exchange(
+        &self,
+        kind: &str,
+        payload: Value,
+        expected: &'static str,
+    ) -> Result<Message, Error> {
         let message = Message::new(&self.session, kind, payload);
         message.encode().map_err(|_| Error::Protocol)?;
         self.connected().await?;
@@ -241,7 +279,7 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Socket = WebSocketStream<Box<dyn Stream>>;
 
-async fn connect(config: &Config, credentials: &Credentials) -> Result<Socket, Error> {
+async fn connect(config: &Config, credentials: &Credentials) -> Result<(Socket, bool), Error> {
     let mut request = config
         .channel_url
         .as_str()
@@ -252,7 +290,7 @@ async fn connect(config: &Config, credentials: &Credentials) -> Result<Socket, E
     request.headers_mut().insert(header::AUTHORIZATION, auth);
     request.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(SUBPROTOCOL),
+        HeaderValue::from_static("sa.runtime.v4.chat, sa.runtime.v4"),
     );
     let stream: Box<dyn Stream> = if let Some(path) = &config.socket_path {
         #[cfg(unix)]
@@ -292,15 +330,15 @@ async fn connect(config: &Config, credentials: &Credentials) -> Result<Socket, E
             }
             _ => Error::Unavailable,
         })?;
-    if response
+    let selected = response
         .headers()
         .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        != Some(SUBPROTOCOL)
-    {
-        return Err(Error::Protocol);
+        .and_then(|v| v.to_str().ok());
+    match selected {
+        Some(CHAT_SUBPROTOCOL) => Ok((socket, true)),
+        Some(SUBPROTOCOL) => Ok((socket, false)),
+        _ => Err(Error::Protocol),
     }
-    Ok(socket)
 }
 
 async fn send(socket: &mut Socket, message: &Message, deadline: Instant) -> Result<(), Error> {
@@ -320,6 +358,7 @@ async fn run(
     mut commands: mpsc::Receiver<Command>,
     tasks: mpsc::Sender<Message>,
     state: watch::Sender<State>,
+    cancel: watch::Sender<Option<String>>,
 ) -> Result<(), Error> {
     let began = Instant::now();
     let mut last_live = began;
@@ -336,7 +375,7 @@ async fn run(
             connect(&config, &credentials),
         )
         .await;
-        let mut socket = match attempt {
+        let (mut socket, chat) = match attempt {
             Ok(Ok(socket)) => socket,
             Ok(Err(Error::Denied | Error::Protocol)) => return Err(Error::Denied),
             _ => {
@@ -347,6 +386,8 @@ async fn run(
         // A successful upgrade alone never resets last_live. Only validated
         // traffic/heartbeat acks do, so repeated silent handshakes cannot extend life.
         state.send_replace(State::Connected);
+        let mut turn = None::<String>;
+        let mut cancelling = false;
         let mut heartbeat = time::interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut tick = time::interval(Duration::from_millis(25));
@@ -367,6 +408,19 @@ async fn run(
                     match message.kind.as_str() {
                         "session.stop" => return Err(Error::Stopped),
                         "task" => { tasks.try_send(message).map_err(|_| Error::Protocol)?; },
+                        "user.message" if chat && turn.is_none() => {
+                            turn = Some(message.id.clone());
+                            cancel.send_replace(None);
+                            cancelling = false;
+                            tasks.try_send(message).map_err(|_| Error::Protocol)?;
+                        },
+                        "turn.cancel" if chat => {
+                            if turn.as_deref() == message.payload["id"].as_str() && turn.is_some() {
+                                cancelling = true;
+                                cancel.send_replace(turn.clone());
+                                pending.clear();
+                            }
+                        },
                         "heartbeat" => {},
                         "model.event" | "model.error" => {
                             let id = message.payload["id"].as_str().ok_or(Error::Protocol)?.to_owned();
@@ -417,6 +471,26 @@ async fn run(
                 command = commands.recv() => {
                     let Some(command) = command else { return Err(Error::Stopped); };
                     if command.reply.is_closed() { continue; }
+                    if command.expected.is_empty() {
+                        if !chat || turn.is_none() || turn.as_deref() != command.message.payload["id"].as_str() {
+                            let _ = command.reply.send(Err(Error::Protocol));
+                            continue;
+                        }
+                        if command.message.kind == "turn.finished" {
+                            turn = None;
+                            cancelling = false;
+                            pending.clear();
+                            send(&mut socket, &command.message, last_live + LOSS_WINDOW).await?;
+                        } else if !cancelling {
+                            send(&mut socket, &command.message, last_live + LOSS_WINDOW).await?;
+                        }
+                        let _ = command.reply.send(Ok(command.message));
+                        continue;
+                    }
+                    if cancelling {
+                        let _ = command.reply.send(Err(Error::TurnCancelled));
+                        continue;
+                    }
                     if pending.len() >= 16 { let _ = command.reply.send(Err(Error::Protocol)); continue; }
                     let id = command.message.id.clone();
                     let timeout = if command.expected == "model.response" { Duration::from_secs(305) } else { REQUEST_TIMEOUT };
@@ -429,6 +503,9 @@ async fn run(
                     for id in expired { if let Some(waiter) = pending.remove(&id) { let _ = waiter.reply.send(Err(Error::Timeout)); } }
                 },
             }
+        }
+        if turn.is_some() {
+            return Err(Error::Unavailable);
         }
     }
 }

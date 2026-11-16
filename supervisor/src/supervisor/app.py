@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import secrets
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from uuid import UUID, uuid4
 
 import rfc8785
 from anyio import BrokenResourceError, ClosedResourceError
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jsonschema import ValidationError
@@ -27,6 +28,7 @@ from starlette.websockets import WebSocketDisconnect
 from supervisor import __version__
 from supervisor.audit import AuditError, AuditWriter
 from supervisor.catalog import ImageCatalog
+from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
@@ -44,6 +46,7 @@ from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
 from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import (
+    CHAT_SUBPROTOCOL,
     MODEL_SUBPROTOCOL,
     SUBPROTOCOL,
     TOOLS_SUBPROTOCOL,
@@ -70,6 +73,22 @@ class LaunchRequest(BaseModel):
     read_only: bool = False
     mem_limit: str = Field(default="2g", pattern=r"^[1-9][0-9]{0,4}[mMgG]$")
     policy_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    save_chat: bool = False
+
+
+async def bounded_object(request: Request, limit: int) -> dict[str, Any]:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(413, detail={"code": "payload_too_large"})
+        body.extend(chunk)
+    try:
+        payload = json.loads(body, object_pairs_hook=_unique_object)
+        if not isinstance(payload, dict):
+            raise ValueError("Object required")
+        return payload
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(422, detail={"code": "invalid_request"}) from None
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -151,6 +170,22 @@ def create_app(
             if audit_root.is_relative_to(mount) or mount.is_relative_to(audit_root / "sessions"):
                 raise ValueError("Audit data must be outside the runtime bind mount")
     data_dir = audit_root if audit_root is not None else Path.home() / ".saw"
+    chat_root = audit_root / "sessions" if audit_root is not None else None
+    archives: dict[UUID, Session] = {}
+    chats: dict[UUID, Chat] = {}
+
+    def session_for_chat(session_id: UUID) -> Session:
+        return archives[session_id] if session_id in archives else manager.get(session_id)
+
+    def finish_chat(session_id: UUID, error: str | None = None) -> None:
+        chat = chats.get(session_id)
+        if chat is not None:
+            try:
+                chat.finish(error)
+            except (OSError, sqlite3.Error):
+                chat.error = "history_unavailable"
+                security_log.error("chat.write_failed session=%s", session_id)
+
     policy_locations = policy_locations or PolicyLocations(
         data_dir=data_dir,
         presets_dir=Path(__file__).resolve().parent / "presets",
@@ -216,6 +251,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        archives.update({session.id: session for session in archived_sessions(chat_root)})
         if docker_manager is not None:
             await asyncio.to_thread(docker_manager.cleanup_orphans)
         try:
@@ -223,6 +259,11 @@ def create_app(
         finally:
             if model_proxy is not None:
                 await model_proxy.close()
+            for session_id in chats:
+                finish_chat(session_id)
+                memory = chats[session_id].transcript.memory
+                if memory is not None:
+                    memory.close()
             async with gate:
                 manager.shutdown()
                 pending = [channel for group in channels.values() for channel in group]
@@ -326,6 +367,27 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/gateway/sign-in", dependencies=[Depends(require_control)], status_code=204)
+    async def sign_in(request: Request) -> Response:
+        if model_proxy is None:
+            raise HTTPException(503, detail={"code": "gateway_unavailable"})
+        payload = await bounded_object(request, 8192)
+        email, password = payload.get("email"), payload.get("password")
+        if (
+            set(payload) != {"email", "password"}
+            or not isinstance(email, str)
+            or not 1 <= len(email) <= 254
+            or not isinstance(password, str)
+            or not 1 <= len(password) <= 128
+        ):
+            raise HTTPException(422, detail={"code": "sign_in_rejected"})
+        try:
+            await model_proxy.sign_in(email, password)
+        except ProxyError as error:
+            status = {"sign_in_rejected": 401, "rate_limited": 429}.get(error.code, 503)
+            raise HTTPException(status, detail={"code": error.code}) from None
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
     @app.exception_handler(SessionNotFound)
     async def not_found(_request: Request, _error: SessionNotFound) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": "Session not found"})
@@ -424,7 +486,10 @@ def create_app(
                         image_digest = await asyncio.to_thread(
                             docker_manager.image_digest, containers[created.id]
                         )
-                elif launch is not None and launch.model_fields_set != {"policy_ref"}:
+                elif launch is not None and not launch.model_fields_set <= {
+                    "policy_ref",
+                    "save_chat",
+                }:
                     raise HTTPException(
                         status_code=409, detail="Docker lifecycle is not configured"
                     )
@@ -453,6 +518,12 @@ def create_app(
                     )
                     reload_service.start()
                     reload_services[session_id] = reload_service
+                if launch is not None and (launch.save_chat or not launch.fresh):
+                    if chat_root is None:
+                        raise HTTPException(409, detail={"code": "history_unavailable"})
+                    transcript = Transcript(chat_root / str(session_id) / "chat.sqlite")
+                    transcript.initialize(created)
+                    chats[session_id] = Chat(transcript)
             except BaseException:
                 if reload_service is not None:
                     reload_services.pop(session_id, None)
@@ -478,11 +549,13 @@ def create_app(
 
     @api.get("", response_model=list[Session])
     async def list_sessions() -> list[Session]:
-        return manager.list()
+        return sorted(
+            [*archives.values(), *manager.list()], key=lambda item: item.created_at, reverse=True
+        )
 
     @api.get("/{session_id}", response_model=Session)
     async def get_session(session_id: UUID) -> Session:
-        return manager.get(session_id)
+        return session_for_chat(session_id)
 
     async def transition(session_id: UUID, action: str) -> Session:
         pending: list[WebSocket] = []
@@ -491,8 +564,12 @@ def create_app(
             async with gate:
                 stopping = action in {"stop", "kill"}
                 session = manager.transition(session_id, "stop" if stopping else action)
+                if action == "pause" and (chat := chats.get(session_id)) is not None and chat.turn:
+                    await cancel_turn(session_id)
                 if stopping and model_proxy is not None:
                     await model_proxy.cancel(session_id)
+                if stopping:
+                    finish_chat(session_id)
                 if stopping:
                     listener = listeners.pop(session_id, None)
                 container_id = containers.get(session_id)
@@ -594,6 +671,138 @@ def create_app(
         manager.get(session_id)
         return runtime.stats(session_id)
 
+    @api.get("/{session_id}/chat")
+    async def read_chat(
+        session_id: UUID,
+        after: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
+        before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    ) -> JSONResponse:
+        session = session_for_chat(session_id)
+        if after is not None and before is not None:
+            raise HTTPException(422, detail={"code": "invalid_request"})
+        chat = chats.get(session_id)
+        transcript = chat.transcript if chat is not None else None
+        if session_id in archives and chat_root is not None:
+            transcript = Transcript(chat_root / str(session_id) / "chat.sqlite")
+        try:
+            rows, more = transcript.read(after, before) if transcript is not None else ([], False)
+        except (sqlite3.Error, OSError, ValueError):
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        connection = runtime.active.get(session_id)
+        turn = chat.turn if chat else None
+        return JSONResponse(
+            {
+                "state": session.state,
+                "connected": bool(connection and connection.chat),
+                "gateway_configured": runtime.enabled or model_proxy is not None,
+                "signed_in": runtime.enabled
+                or bool(model_proxy and model_proxy.credentials.available),
+                "error": chat.error if chat else None,
+                "turn": {"id": turn.id, "cancelling": turn.cancelling} if turn else None,
+                "live": turn.preview() if turn and before is None else [],
+                "rows": rows,
+                "more": more,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        "/session/{session_id}/message", dependencies=[Depends(require_control)], status_code=202
+    )
+    @api.post("/{session_id}/message", status_code=202)
+    async def submit_message(session_id: UUID, request: Request) -> dict[str, str]:
+        payload = await bounded_object(request, 512 * 1024)
+        content = payload.get("content")
+        if (
+            set(payload) != {"content"}
+            or not isinstance(content, str)
+            or not content.strip()
+            or len(content) > 65536
+            or any(0xD800 <= ord(character) <= 0xDFFF for character in content)
+        ):
+            raise HTTPException(422, detail={"code": "invalid_request"})
+        async with gate:
+            state = manager.get(session_id).state
+            connection = runtime.active.get(session_id)
+            if state != "running":
+                code = "session_paused" if state == "paused" else "session_inactive"
+                raise HTTPException(409, detail={"code": code})
+            if not connection or not connection.chat:
+                raise HTTPException(409, detail={"code": "runtime_disconnected"})
+            if connection.task_sent:
+                raise HTTPException(409, detail={"code": "legacy_task_running"})
+            if not runtime.enabled:
+                if model_proxy is None:
+                    raise HTTPException(503, detail={"code": "gateway_unavailable"})
+                if not model_proxy.credentials.available:
+                    raise HTTPException(409, detail={"code": "credentials_expired"})
+            chat = chats.get(session_id)
+            if chat is None:
+                transcript = Transcript()
+                transcript.initialize(manager.get(session_id))
+                chat = chats[session_id] = Chat(transcript)
+            if chat.turn is not None:
+                raise HTTPException(409, detail={"code": "turn_running"})
+            message = envelope(
+                session_id,
+                "user.message",
+                {
+                    "content": content,
+                    "provider": "anthropic" if model_proxy else "google",
+                    "model": model_proxy.settings.model_alias if model_proxy else "mock-echo-v0",
+                },
+                version=4,
+            )
+            try:
+                chat.start(message["id"], content)
+            except (OSError, sqlite3.Error):
+                raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+            connection.interactive = True
+            connection.call_id = None
+            try:
+                async with asyncio.timeout(0.75):
+                    await connection.websocket.send_json(message)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                finish_chat(session_id, "runtime_disconnected")
+                await _close_channels([connection.websocket])
+                raise HTTPException(409, detail={"code": "runtime_disconnected"}) from None
+        return {"turn_id": message["id"]}
+
+    async def cancel_turn(session_id: UUID) -> None:
+        chat = chats.get(session_id)
+        turn = chat.turn if chat else None
+        if turn is None or turn.cancelling:
+            return
+        turn.cancelling = True
+        connection = runtime.active.get(session_id)
+        # Reject queued tool/model requests before cancelling their waiters.
+        if connection is not None and connection.tool_task is not None:
+            connection.tool_task.cancel()
+        try:
+            if model_proxy is not None:
+                async with asyncio.timeout(0.65):
+                    await model_proxy.cancel(session_id)
+            if connection is None:
+                finish_chat(session_id, "runtime_disconnected")
+                return
+            async with asyncio.timeout(0.65):
+                await connection.websocket.send_json(
+                    envelope(session_id, "turn.cancel", {"id": turn.id}, version=4)
+                )
+        except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+            finish_chat(session_id, "runtime_disconnected")
+            if connection is not None:
+                await _close_channels([connection.websocket])
+
+    @app.post(
+        "/session/{session_id}/cancel", dependencies=[Depends(require_control)], status_code=204
+    )
+    @api.post("/{session_id}/cancel", status_code=204)
+    async def cancel_message(session_id: UUID) -> Response:
+        manager.get(session_id)
+        await cancel_turn(session_id)
+        return Response(status_code=204)
+
     @api.post("/{session_id}/task", status_code=202)
     async def submit_task(session_id: UUID, request: Request) -> dict[str, str]:
         if not runtime.enabled and model_proxy is None:
@@ -614,7 +823,7 @@ def create_app(
             if manager.get(session_id).state != "running":
                 raise HTTPException(status_code=409, detail="Session is not running")
             connection = runtime.active.get(session_id)
-            if connection is None or connection.task_sent:
+            if connection is None or connection.task_sent or connection.interactive:
                 raise HTTPException(status_code=409, detail="Runtime is not ready for a task")
             connection.task_sent = True
             task["schema_version"] = connection.version
@@ -636,9 +845,10 @@ def create_app(
         scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
         offered = websocket.headers.get("sec-websocket-protocol", "")
         offered_protocols = [item.strip() for item in offered.split(",")]
+        chat_protocol = CHAT_SUBPROTOCOL in offered_protocols
         version = (
             4
-            if MODEL_SUBPROTOCOL in offered_protocols
+            if chat_protocol or MODEL_SUBPROTOCOL in offered_protocols
             else 3
             if TOOLS_SUBPROTOCOL in offered_protocols
             else (2 if SUBPROTOCOL in offered_protocols else 1)
@@ -667,7 +877,9 @@ def create_app(
                 await websocket.close(code=1008)
                 return
             await websocket.accept(
-                subprotocol=MODEL_SUBPROTOCOL
+                subprotocol=CHAT_SUBPROTOCOL
+                if chat_protocol
+                else MODEL_SUBPROTOCOL
                 if version == 4
                 else TOOLS_SUBPROTOCOL
                 if version == 3
@@ -675,7 +887,9 @@ def create_app(
             )
             channels.setdefault(session_id, set()).add(websocket)
             if managed_runtime:
-                runtime.active[session_id] = RuntimeConnection(websocket, version=version)
+                runtime.active[session_id] = RuntimeConnection(
+                    websocket, version=version, chat=chat_protocol
+                )
         credential_hash = hashlib.sha256(token.encode()).digest()
         websocket.scope["headers"][:] = [
             (name, value)
@@ -754,6 +968,34 @@ def create_app(
                 if message["session"] != str(session_id):
                     raise ValueError("Wrong session")
                 kind = message["type"]
+                connection = runtime.active.get(session_id)
+                chat = chats.get(session_id)
+                turn = chat.turn if chat is not None else None
+                if kind in {"turn.finished", "turn.tool"} and chat_protocol:
+                    report = message["payload"]
+                    if turn is None or report["id"] != turn.id:
+                        raise ValueError("Invalid turn correlation")
+                    if kind == "turn.tool":
+                        row = turn.tools.get(report["call_id"])
+                        if row is None or row["status"] != "pending":
+                            raise ValueError("Invalid tool correlation")
+                        if not turn.cancelling:
+                            row["status"] = report["status"]
+                    else:
+                        final_error = None
+                        if not turn.cancelling:
+                            final_error = (
+                                {
+                                    "failed": "turn_failed",
+                                    "turn_limit": "turn_limit",
+                                }.get(report["status"])
+                                if turn.error is None
+                                else turn.error
+                            )
+                        if connection is not None and connection.tool_task is not None:
+                            connection.tool_task.cancel()
+                        finish_chat(session_id, final_error)
+                    continue
                 allowed = (
                     {"model.request", "heartbeat"}
                     if version == 2
@@ -761,13 +1003,65 @@ def create_app(
                 )
                 if kind not in allowed:
                     raise ValueError("Wrong message direction")
+                if (
+                    connection is not None
+                    and connection.interactive
+                    and kind in REQUEST_TYPES - {"model.request"}
+                ):
+                    # Policy and audit run in a task so heartbeats and cancellation
+                    # can still be received during a slow decision.
+                    if (
+                        turn is None
+                        or turn.cancelling
+                        or (connection.tool_task is not None and not connection.tool_task.done())
+                    ):
+                        continue
+                    holder = policy_holders.get(session_id)
+
+                    async def handle_chat_tool(
+                        request_message: dict[str, Any] = message,
+                        active_turn: Turn = turn,
+                        policy_holder: PolicyHolder | None = holder,
+                    ) -> None:
+                        try:
+                            verdict = await request_handler.handle(
+                                str(session_id),
+                                request_message,
+                                policy_holder.get() if policy_holder is not None else None,
+                                audit_writer=audits.get(session_id),
+                                audit_required=audit_root is not None,
+                                running=manager.get(session_id).state == "running",
+                                schema_version=version,
+                            )
+                            current_chat = chats.get(session_id)
+                            if (
+                                verdict is not None
+                                and current_chat is not None
+                                and current_chat.turn is active_turn
+                                and not active_turn.cancelling
+                                and manager.get(session_id).state == "running"
+                            ):
+                                async with asyncio.timeout(0.75):
+                                    await websocket.send_json(
+                                        envelope(session_id, "verdict", verdict, version=version)
+                                    )
+                        except (WebSocketDisconnect, OSError, RuntimeError, TimeoutError):
+                            await _close_channels([websocket])
+
+                    connection.tool_task = asyncio.create_task(handle_chat_tool())
+                    continue
                 if version == 4 and kind == "model.request" and not runtime.enabled:
                     request_id = message["id"]
 
-                    async def send_model(kind: str, payload: dict[str, object]) -> None:
-                        await asyncio.wait_for(
-                            websocket.send_json(envelope(session_id, kind, payload, version=4)), 1
-                        )
+                    async def send_model(
+                        kind: str, payload: dict[str, object], active_turn: Turn | None = turn
+                    ) -> None:
+                        if active_turn is not None:
+                            active_turn.accept(kind, payload)
+                        async with asyncio.timeout(1):
+                            await websocket.send_json(
+                                envelope(session_id, kind, payload, version=4)
+                            )
 
                     async with gate:
                         connection = runtime.active[session_id]
@@ -775,7 +1069,11 @@ def create_app(
                         code: str | None = None
                         if not manager.authorize_hash(session_id, credential_hash):
                             raise ValueError("Revoked runtime credential")
-                        if manager.get(session_id).state != "running" or not connection.task_sent:
+                        if (
+                            manager.get(session_id).state != "running"
+                            or not (connection.task_sent or turn is not None)
+                            or (turn is not None and turn.cancelling)
+                        ):
                             code = "request_denied"
                         elif model_proxy is None:
                             code = "gateway_unconfigured"
@@ -868,8 +1166,19 @@ def create_app(
                             )
                         else:
                             started = loop.time()
+                            if (
+                                kind == "model.request"
+                                and connection is not None
+                                and connection.interactive
+                                and (turn is None or turn.cancelling)
+                            ):
+                                continue
+
                             size = await asyncio.wait_for(
-                                runtime.handle(session_id, message), timeout=1
+                                runtime.handle(
+                                    session_id, message, turn.accept_mock if turn else None
+                                ),
+                                timeout=1,
                             )
                             if size is not None:
                                 audit_event(
@@ -923,8 +1232,15 @@ def create_app(
             pass
         finally:
             async with gate:
+                active_connection = runtime.active.get(session_id)
+                if active_connection and active_connection.tool_task is not None:
+                    active_connection.tool_task.cancel()
                 if model_proxy is not None:
                     await model_proxy.cancel(session_id)
+                if (
+                    active_chat := chats.get(session_id)
+                ) is not None and active_chat.turn is not None:
+                    finish_chat(session_id, "runtime_disconnected")
                 if managed_runtime:
                     runtime.active.pop(session_id, None)
                 group = channels.get(session_id)

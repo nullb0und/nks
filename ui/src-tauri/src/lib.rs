@@ -1,5 +1,21 @@
 use tauri::Manager;
 
+#[tauri::command]
+fn open_chat_link(url: String) -> Result<(), &'static str> {
+    if url.len() > 8192 {
+        return Err("Invalid link");
+    }
+    let target = tauri::Url::parse(&url).map_err(|_| "Invalid link")?;
+    if !matches!(target.scheme(), "http" | "https")
+        || target.host().is_none()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err("Invalid link");
+    }
+    open::that_detached(target.as_str()).map_err(|_| "Could not open link")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
@@ -23,6 +39,7 @@ pub fn run() {
         context
     };
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![open_chat_link])
         // Register first: a second app exits before a webview can spawn Python.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {

@@ -38,6 +38,31 @@ The host supplies the task's model alias. One task per connection is accepted.
 Gateway configuration enables this endpoint. Without it tasks stay disabled.
 `--runtime-mock` enables the canned echo fixture and excludes the real proxy.
 
+## Desktop chat (SA-25)
+
+Use Docker with the `ubuntu-python` catalog image and a static Linux runtime
+named `agent` in its own directory. See [the runtime setup](sa12-runtime-validation.md).
+Set `SAW_RUNTIME_DIR` to that directory and `SAW_STATE_DIR` to a private state
+directory. Set `SAW_MODEL_GATEWAY_URL` and match the gateway's model alias.
+Launch the desktop app from that environment with `just sidecar-build` and
+`just ui-dev`. Open **Sessions**, start a session, and sign in with a verified
+Gateway account. The interim sign-in forwards credentials over HTTPS and
+keeps the access token in supervisor memory. SA-27 owns refresh and keychain
+integration. If the access token expires, sign in again to resume the reply.
+
+**Stop** cancels the current reply, including the upstream model stream.
+**End session** stops the runtime. With **Save chat locally** enabled, the
+transcript lives in `<data>/sessions/<id>/chat.sqlite`. Docker sessions created
+with `fresh: false` also save chat. Open a stopped session from the list to
+read its transcript after restarting the app. The transcript includes
+messages and compact tool summaries. The runtime sends recent conversation
+context to the gateway during an active session.
+
+The control API accepts `POST /session/{id}/message` with `{"content":"..."}`
+and `POST /session/{id}/cancel`. The UI reads text deltas, tool statuses and
+history from `GET /sessions/{id}/chat` with `after` or `before` sequence
+cursors. All three use the local control bearer credential.
+
 ## UI credential handoff
 
 These routes require the UI control bearer credential. Runtime session

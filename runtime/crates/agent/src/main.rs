@@ -51,7 +51,7 @@ async fn main() -> ExitCode {
     let (channel, actor) = Client::start(config, credentials);
     let registry = sa_tools::Registry::with_channel(std::sync::Arc::new(channel.clone()));
     let result = tokio::select! {
-        result = sa_agent_core::run(&channel, &registry) => result,
+        result = sa_agent_core::run_session(&channel, &registry) => result,
         _ = shutdown_signal() => Ok(Outcome::Stopped),
     };
     actor.abort();
