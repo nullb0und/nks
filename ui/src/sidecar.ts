@@ -1,5 +1,6 @@
-import { Command } from '@tauri-apps/plugin-shell'
-import { parseReady, SupervisorApiClient, type Fetcher } from './supervisorApi'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { parseReady, SupervisorApiClient, type Fetcher, type Ready } from './supervisorApi'
 
 export interface SupervisorState {
   phase: 'stopped' | 'starting' | 'connecting' | 'connected' | 'stopping' | 'failed'
@@ -21,31 +22,36 @@ export interface SupervisorControllerOptions {
 }
 
 async function spawnSidecar(): Promise<SupervisorProcess> {
-  const command = Command.sidecar('binaries/supervisor', [], { processGroup: true })
-  let stdoutListener: ((line: string) => void) | undefined
+  let pid: number | undefined
   let closeListener: (() => void) | undefined
-  const bufferedLines: string[] = []
-  let closed = false
-  command.stdout.on('data', (line) => {
-    if (stdoutListener) stdoutListener(line.trim())
-    else bufferedLines.push(line.trim())
+  const exited = new Set<number>()
+  const unlisten = await listen<number>('supervisor-exited', ({ payload }) => {
+    if (pid === undefined || payload === pid) {
+      exited.add(payload)
+      if (pid === payload) {
+        unlisten()
+        closeListener?.()
+      }
+    }
   })
-  command.on('close', () => {
-    closed = true
-    closeListener?.()
-  })
-  const child = await command.spawn()
-  return {
-    pid: child.pid,
-    onStdout: (listener) => {
-      stdoutListener = listener
-      for (const line of bufferedLines.splice(0)) listener(line)
-    },
-    onClose: (listener) => {
-      closeListener = listener
-      if (closed) listener()
-    },
-    kill: () => child.kill(),
+  try {
+    const info = await invoke<{ pid: number; ready: Ready }>('start_supervisor')
+    pid = info.pid
+    return {
+      pid,
+      onStdout: (listener) => listener(`READY ${JSON.stringify(info.ready)}`),
+      onClose: (listener) => {
+        closeListener = listener
+        if (exited.has(info.pid)) {
+          unlisten()
+          listener()
+        }
+      },
+      kill: () => invoke('stop_supervisor'),
+    }
+  } catch (error) {
+    unlisten()
+    throw error
   }
 }
 
@@ -137,6 +143,7 @@ export class SupervisorController {
       this.update({ phase: 'connecting', port: info.port })
       this.api = new SupervisorApiClient(info.port, info.token, this.fetcher)
       await this.api.listSessions()
+      if (this.child !== child) throw new Error('Supervisor exited while connecting')
       this.update({ phase: 'connected' })
     } catch (error) {
       if (this.child) {

@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Defaults, SessionOptions } from '../desktop'
+import { StartSessionDialog, type SessionLaunch } from '../SessionSettings'
 import {
   SupervisorApiError,
   type ChatRow,
@@ -91,21 +93,20 @@ function LinkDialog({
   )
 }
 
-type ChatApi = Pick<
-  SupervisorApiClient,
-  'chat' | 'sendMessage' | 'cancelMessage' | 'sessionAction' | 'signIn'
->
+type ChatApi = Pick<SupervisorApiClient, 'chat' | 'sendMessage' | 'cancelMessage' | 'sessionAction'>
 const nativeOpen = (url: string) => invoke('open_chat_link', { url })
 
 export function ChatPane({
   api,
   session,
   onSessionChange,
+  onSignIn,
   openExternal = nativeOpen,
 }: {
   api: ChatApi
   session: Session
   onSessionChange: (session: Session) => void
+  onSignIn?: () => void
   openExternal?: (url: string) => Promise<unknown>
 }) {
   const [snapshot, setSnapshot] = useState<ChatSnapshot>()
@@ -117,7 +118,6 @@ export function ChatPane({
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [error, setError] = useState<string>()
   const [pollError, setPollError] = useState<string>()
-  const [signIn, setSignIn] = useState(false)
   const [link, setLink] = useState<LinkSelection>()
   const [activity, setActivity] = useState<string>()
   const [wake, setWake] = useState(0)
@@ -237,19 +237,6 @@ export function ChatPane({
     }
   }
 
-  async function submitSignIn(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = event.currentTarget
-    const fields = new FormData(form)
-    const email = String(fields.get('email') ?? '')
-    const password = String(fields.get('password') ?? '')
-    form.reset()
-    if (await act(() => api.signIn(email, password))) {
-      setSignIn(false)
-      focusComposerOnFinish.current = true
-    }
-  }
-
   const banner =
     pollError ||
     error ||
@@ -313,8 +300,8 @@ export function ChatPane({
       {banner && (
         <div className="chat-banner" role="alert">
           <span>{errors[banner] ?? 'The agent could not complete the request.'}</span>
-          {needsSignIn && !signIn && (
-            <button type="button" onClick={() => setSignIn(true)}>
+          {needsSignIn && onSignIn && (
+            <button type="button" onClick={onSignIn}>
               Sign in
             </button>
           )}
@@ -324,39 +311,6 @@ export function ChatPane({
             </button>
           )}
         </div>
-      )}
-      {signIn && (
-        <form className="chat-sign-in" onSubmit={(event) => void submitSignIn(event)}>
-          <label>
-            Email
-            <input
-              type="email"
-              name="email"
-              autoComplete="username"
-              required
-              autoFocus
-              maxLength={254}
-            />
-          </label>
-          <label>
-            Password
-            <input
-              type="password"
-              name="password"
-              autoComplete="current-password"
-              required
-              maxLength={128}
-            />
-          </label>
-          <div className="chat-buttons">
-            <button type="submit" disabled={pending}>
-              Sign in
-            </button>
-            <button type="button" onClick={() => setSignIn(false)}>
-              Cancel
-            </button>
-          </div>
-        </form>
       )}
       <div className="chat-body">
         <div className="chat-thread">
@@ -443,10 +397,22 @@ export function ChatPane({
   )
 }
 
-export function SessionsPage({ api }: { api: SupervisorApiClient }) {
+export function SessionsPage({
+  api,
+  defaults,
+  options,
+  saveDefaults,
+  onSignIn,
+}: {
+  api: SupervisorApiClient
+  defaults?: Defaults
+  options?: SessionOptions
+  saveDefaults: (value: Defaults) => Promise<void>
+  onSignIn: () => void
+}) {
   const [sessions, setSessions] = useState<Session[]>([])
   const [selected, setSelected] = useState<string>()
-  const [keep, setKeep] = useState(true)
+  const [showLaunch, setShowLaunch] = useState(false)
   const [pending, setPending] = useState(false)
   const [loadError, setLoadError] = useState('')
   const active = sessions.find((item) => item.state !== 'stopped')
@@ -473,18 +439,29 @@ export function SessionsPage({ api }: { api: SupervisorApiClient }) {
     }
   }, [api])
 
-  async function create() {
+  async function create(launch: SessionLaunch) {
     setPending(true)
     setLoadError('')
     try {
-      const created = await api.createSession(keep)
+      const created = await api.createSession(launch)
       update(created)
       setSelected(created.id)
+      setShowLaunch(false)
       update(await api.sessionAction(created.id, 'start'))
-    } catch {
+      if (defaults) {
+        const recent_projects = [
+          launch.project_root,
+          ...defaults.recent_projects.filter((path) => path !== launch.project_root),
+        ].slice(0, 8)
+        await saveDefaults({ ...defaults, recent_projects }).catch(() => {
+          setLoadError('Session started. Could not save the recent project folder.')
+        })
+      }
+    } catch (error) {
       const items = await api.listSessions().catch(() => undefined)
       if (items) setSessions(items)
       setLoadError('Could not start a session. Check the runtime configuration and try again.')
+      throw error
     } finally {
       setPending(false)
     }
@@ -496,19 +473,11 @@ export function SessionsPage({ api }: { api: SupervisorApiClient }) {
         <button
           className="chat-primary"
           type="button"
-          disabled={pending || Boolean(active)}
-          onClick={() => void create()}
+          disabled={pending || Boolean(active) || !defaults || !options}
+          onClick={() => setShowLaunch(true)}
         >
           New session
         </button>
-        <label>
-          <input
-            type="checkbox"
-            checked={keep}
-            onChange={(event) => setKeep(event.target.checked)}
-          />{' '}
-          Save chat locally
-        </label>
         {loadError && <p role="alert">{loadError}</p>}
         <ul>
           {sessions.map((item) => (
@@ -526,12 +495,27 @@ export function SessionsPage({ api }: { api: SupervisorApiClient }) {
         </ul>
       </aside>
       {session ? (
-        <ChatPane key={session.id} api={api} session={session} onSessionChange={update} />
+        <ChatPane
+          key={session.id}
+          api={api}
+          session={session}
+          onSessionChange={update}
+          onSignIn={onSignIn}
+        />
       ) : (
         <div className="chat-empty">
           <h2>No conversation open</h2>
           <p>Start a session or open a saved chat.</p>
         </div>
+      )}
+      {showLaunch && defaults && options && (
+        <StartSessionDialog
+          defaults={defaults}
+          options={options}
+          start={create}
+          pending={pending}
+          close={() => setShowLaunch(false)}
+        />
       )}
     </div>
   )

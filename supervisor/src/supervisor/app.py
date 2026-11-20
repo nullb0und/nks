@@ -75,6 +75,8 @@ class LaunchRequest(BaseModel):
     read_only: bool = False
     mem_limit: str = Field(default="2g", pattern=r"^[1-9][0-9]{0,4}[mMgG]$")
     policy_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    project_root: str | None = Field(default=None, min_length=1, max_length=4096)
+    model_alias: str | None = Field(default=None, min_length=1, max_length=64)
     save_chat: bool = False
 
 
@@ -370,6 +372,30 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.delete("/gateway/credentials", dependencies=[Depends(require_control)], status_code=204)
+    async def clear_gateway_credentials() -> Response:
+        if model_proxy is not None:
+            model_proxy.credentials.clear()
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @app.get("/images", dependencies=[Depends(require_control)])
+    async def images() -> list[dict[str, str]]:
+        return [
+            {"id": item.id, "name": item.name, "description": item.description}
+            for key in catalog.ids()
+            for item in (catalog.resolve(key),)
+        ]
+
+    @app.get("/session-options", dependencies=[Depends(require_control)])
+    async def session_options() -> dict[str, list[str]]:
+        policies = await asyncio.to_thread(policy_locations.list_policies)
+        return {
+            "policy_presets": [item.name for item in policies if item.source == "preset"],
+            "model_aliases": [model_proxy.settings.model_alias]
+            if model_proxy
+            else ["claude-default"],
+        }
+
     feed_api = APIRouter(dependencies=[Depends(require_control)])
     no_store = {"Cache-Control": "no-store"}
 
@@ -440,27 +466,6 @@ def create_app(
 
     app.include_router(feed_api)
 
-    @app.post("/gateway/sign-in", dependencies=[Depends(require_control)], status_code=204)
-    async def sign_in(request: Request) -> Response:
-        if model_proxy is None:
-            raise HTTPException(503, detail={"code": "gateway_unavailable"})
-        payload = await bounded_object(request, 8192)
-        email, password = payload.get("email"), payload.get("password")
-        if (
-            set(payload) != {"email", "password"}
-            or not isinstance(email, str)
-            or not 1 <= len(email) <= 254
-            or not isinstance(password, str)
-            or not 1 <= len(password) <= 128
-        ):
-            raise HTTPException(422, detail={"code": "sign_in_rejected"})
-        try:
-            await model_proxy.sign_in(email, password)
-        except ProxyError as error:
-            status = {"sign_in_rejected": 401, "rate_limited": 429}.get(error.code, 503)
-            raise HTTPException(status, detail={"code": error.code}) from None
-        return Response(status_code=204, headers={"Cache-Control": "no-store"})
-
     @app.exception_handler(SessionNotFound)
     async def not_found(_request: Request, _error: SessionNotFound) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": "Session not found"})
@@ -480,6 +485,21 @@ def create_app(
         response: Response, launch: LaunchRequest | None = None
     ) -> CreatedSession:
         response.headers["Cache-Control"] = "no-store"
+        project_root = launch.project_root if launch is not None else None
+        if project_root is not None:
+            path = Path(project_root)
+            try:
+                if not path.is_absolute() or not await asyncio.to_thread(path.is_dir):
+                    raise ValueError
+            except (ValueError, OSError):
+                raise HTTPException(422, detail={"code": "invalid_project_root"}) from None
+        if (
+            launch is not None
+            and launch.model_alias is not None
+            and model_proxy is not None
+            and launch.model_alias != model_proxy.settings.model_alias
+        ):
+            raise HTTPException(422, detail={"code": "unknown_model"})
         async with gate:
             if unsettled_containers:
                 raise SessionConflict("Retry stop or kill for the previous container first")
@@ -513,7 +533,7 @@ def create_app(
                     source_name=source_path.stem,
                     source_path=source_path,
                 )
-            created = manager.create()
+            created = manager.create(project_root)
             session_id = created.id
             if selected_snapshot is not None:
                 policy_holders[session_id] = PolicyHolder(selected_snapshot)
@@ -562,6 +582,8 @@ def create_app(
                 elif launch is not None and not launch.model_fields_set <= {
                     "policy_ref",
                     "save_chat",
+                    "project_root",
+                    "model_alias",
                 }:
                     raise HTTPException(
                         status_code=409, detail="Docker lifecycle is not configured"
@@ -619,6 +641,14 @@ def create_app(
             listeners[created.id] = listener
             used_ports.add(listener.port)
             return created
+
+    @app.post(
+        "/session", dependencies=[Depends(require_control)], status_code=201, response_model=Session
+    )
+    async def create_desktop_session(response: Response, launch: LaunchRequest) -> Session:
+        if launch.project_root is None:
+            raise HTTPException(422, detail={"code": "invalid_project_root"})
+        return await create_session(response, launch)
 
     @api.get("", response_model=list[Session])
     async def list_sessions() -> list[Session]:
