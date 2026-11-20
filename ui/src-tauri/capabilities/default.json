@@ -1,17 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window may spawn only the bundled supervisor with no arguments",
+  "description": "Main window may use the authenticated supervisor control API",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-close",
     "core:window:allow-destroy",
-    "shell:allow-kill",
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [{ "name": "binaries/supervisor", "sidecar": true, "args": false }]
-    },
     {
       "identifier": "http:default",
       "allow": [{ "url": "http://127.0.0.1:*/*" }]

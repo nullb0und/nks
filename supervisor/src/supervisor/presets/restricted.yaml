@@ -1,0 +1,8 @@
+version: 1
+preset: strict
+hard_deny: []
+allow: []
+host_tools:
+  default: deny
+  allow: []
+default: deny

@@ -1,4 +1,9 @@
+use std::sync::Arc;
 use tauri::Manager;
+
+mod account;
+mod settings;
+mod supervisor;
 
 #[tauri::command]
 fn open_chat_link(url: String) -> Result<(), &'static str> {
@@ -39,16 +44,49 @@ pub fn run() {
         context
     };
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![open_chat_link])
+        .manage(Arc::new(account::Account::new()))
+        .manage(supervisor::Supervisor::default())
+        .manage(settings::SettingsLock::default())
+        .invoke_handler(tauri::generate_handler![
+            open_chat_link,
+            supervisor::start_supervisor,
+            supervisor::stop_supervisor,
+            account::login,
+            account::logout,
+            account::current_user,
+            account::registration_config,
+            account::register,
+            account::verify_email,
+            account::request_password_reset,
+            account::confirm_password_reset,
+            settings::load_settings,
+            settings::save_settings,
+            settings::choose_project_folder
+        ])
         // Register first: a second app exits before a webview can spawn Python.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_focus();
             }
         }))
-        // Shell tracks JS-spawned children and kills them on RunEvent::Exit.
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_http::init())
-        .run(context)
-        .expect("error while running tauri application");
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            account::monitor(
+                app.handle().clone(),
+                app.state::<Arc<account::Account>>().inner().clone(),
+                app.state::<supervisor::Supervisor>().inner().clone(),
+            );
+            Ok(())
+        })
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(supervisor::stop(
+                    app.state::<supervisor::Supervisor>().inner(),
+                ));
+            }
+        });
 }

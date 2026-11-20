@@ -1,5 +1,7 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
 import type { EventDetails, EventPage, EventQuery } from './feed/types'
+import type { SessionOptions } from './desktop'
+import type { SessionLaunch } from './SessionSettings'
 
 export interface Ready {
   port: number
@@ -108,8 +110,16 @@ export class SupervisorApiClient {
     return this.request(`/session/${encodeURIComponent(sessionId)}/events/${seq}`, { signal })
   }
 
-  createSession(saveChat: boolean): Promise<Session> {
-    return this.request('/sessions', { method: 'POST', body: { save_chat: saveChat } })
+  images(): Promise<SessionOptions['images']> {
+    return this.request('/images')
+  }
+
+  sessionOptions(): Promise<Omit<SessionOptions, 'images'>> {
+    return this.request('/session-options')
+  }
+
+  createSession(launch: SessionLaunch): Promise<Session> {
+    return this.request('/session', { method: 'POST', body: launch })
   }
 
   sessionAction(id: string, action: 'start' | 'pause' | 'resume' | 'stop'): Promise<Session> {
@@ -134,10 +144,6 @@ export class SupervisorApiClient {
 
   cancelMessage(id: string): Promise<void> {
     return this.request(`/session/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
-  }
-
-  signIn(email: string, password: string): Promise<void> {
-    return this.request('/gateway/sign-in', { method: 'POST', body: { email, password } })
   }
 
   private async request<T = void>(

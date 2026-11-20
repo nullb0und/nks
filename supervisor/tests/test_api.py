@@ -30,6 +30,19 @@ def client() -> Iterator[TestClient]:
         yield connection
 
 
+def test_desktop_launch_requires_project_folder(client: TestClient, tmp_path: Path) -> None:
+    assert client.post("/session", json={}).status_code == 422
+    assert client.post("/session", json={"project_root": "relative"}).status_code == 422
+    assert any(item["id"] == "ubuntu-python" for item in client.get("/images").json())
+    assert "restricted" in client.get("/session-options").json()["policy_presets"]
+    created = client.post(
+        "/session", json={"project_root": str(tmp_path), "policy_ref": "restricted"}
+    )
+    assert created.status_code == 201
+    assert created.json()["project_root"] == str(tmp_path)
+    assert "runtime_token" not in created.json()
+
+
 def create(client: TestClient) -> dict[str, Any]:
     response = client.post("/sessions")
     assert response.status_code == 201

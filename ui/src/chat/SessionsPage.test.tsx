@@ -49,15 +49,19 @@ function setup(overrides: Partial<ChatSnapshot> = {}) {
       }
     }),
     sessionAction: vi.fn(),
-    signIn: vi.fn(async () => {
-      snapshot = { ...snapshot, signed_in: true, error: null }
-    }),
   }
   const openExternal = vi.fn(async () => {})
+  const onSignIn = vi.fn()
   const result = render(
-    <ChatPane api={api} session={session} onSessionChange={vi.fn()} openExternal={openExternal} />,
+    <ChatPane
+      api={api}
+      session={session}
+      onSessionChange={vi.fn()}
+      openExternal={openExternal}
+      onSignIn={onSignIn}
+    />,
   )
-  return { ...result, api, openExternal }
+  return { ...result, api, openExternal, onSignIn }
 }
 
 beforeEach(() => {
@@ -102,14 +106,10 @@ describe('session chat', () => {
     expect((await screen.findByRole('alert')).textContent).toMatch(message)
   })
 
-  it('can sign in again after credentials expire', async () => {
-    const { api } = setup({ signed_in: false })
+  it('opens account settings after credentials expire', async () => {
+    const { onSignIn } = setup({ signed_in: false })
     fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }))
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'test@example.org' } })
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'test-only-password' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
-    expect(api.signIn).toHaveBeenCalledWith('test@example.org', 'test-only-password')
+    expect(onSignIn).toHaveBeenCalledOnce()
   })
 
   it('focuses the matching tool in the activity feed', async () => {

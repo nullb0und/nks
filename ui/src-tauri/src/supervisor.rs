@@ -1,0 +1,126 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_shell::{
+    ShellExt,
+    process::{CommandChild, CommandEvent},
+};
+use tokio::sync::Mutex;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Ready {
+    pub port: u16,
+    pub token: Zeroizing<String>,
+}
+
+impl Ready {
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let line = std::str::from_utf8(bytes).ok()?.trim();
+        let ready: Self = serde_json::from_str(line.strip_prefix("READY ")?).ok()?;
+        (ready.port > 0
+            && ready.token.len() == 43
+            && ready
+                .token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+        .then_some(ready)
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct SupervisorInfo {
+    pub pid: u32,
+    pub ready: Ready,
+}
+
+pub(crate) struct SupervisorProcess {
+    child: CommandChild,
+    info: SupervisorInfo,
+}
+
+pub(crate) type Supervisor = Arc<Mutex<Option<SupervisorProcess>>>;
+
+pub(crate) async fn endpoint(supervisor: &Supervisor) -> Option<SupervisorInfo> {
+    supervisor
+        .lock()
+        .await
+        .as_ref()
+        .map(|item| item.info.clone())
+}
+
+// Only the output of the bundled child can select the recipient for gateway credentials.
+#[tauri::command]
+pub(crate) async fn start_supervisor(
+    app: AppHandle,
+    supervisor: State<'_, Supervisor>,
+) -> Result<SupervisorInfo, &'static str> {
+    let state = supervisor.inner().clone();
+    let mut running = state.lock().await;
+    if let Some(process) = running.as_ref() {
+        return Ok(process.info.clone());
+    }
+    let command = app
+        .shell()
+        .sidecar("supervisor")
+        .map_err(|_| "Supervisor binary is missing")?;
+    let (mut events, child) = command
+        .set_process_group(true)
+        .spawn()
+        .map_err(|_| "Could not launch supervisor")?;
+    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = events.recv().await {
+            match event {
+                CommandEvent::Stdout(line) => return Ready::parse(&line),
+                CommandEvent::Terminated(_) | CommandEvent::Error(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(ready) = ready else {
+        let _ = child.kill();
+        return Err("Supervisor did not provide a valid READY record");
+    };
+    let pid = child.pid();
+    let info = SupervisorInfo { pid, ready };
+    *running = Some(SupervisorProcess {
+        child,
+        info: info.clone(),
+    });
+    drop(running);
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if matches!(event, CommandEvent::Terminated(_)) {
+                break;
+            }
+        }
+        let mut running = state.lock().await;
+        if running.as_ref().is_some_and(|item| item.info.pid == pid) {
+            *running = None;
+        }
+        let _ = app.emit("supervisor-exited", pid);
+    });
+    Ok(info)
+}
+
+pub(crate) async fn stop(supervisor: &Supervisor) {
+    if let Some(process) = supervisor.lock().await.take() {
+        let _ = process.child.kill();
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn stop_supervisor(supervisor: State<'_, Supervisor>) -> Result<(), &'static str> {
+    stop(supervisor.inner()).await;
+    Ok(())
+}
