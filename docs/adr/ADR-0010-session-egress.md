@@ -89,7 +89,10 @@ has no Desktop runner for this work.
   per-session runtime port via `host.docker.internal`. The agent authenticates
   end to end. The proxy uses its own authenticated connection to the
   supervisor. Bind the proxy and relay to the internal egress address and
-  publish neither port on the host.
+  publish neither port on the host. The relay forwards opaque TCP to the one
+  upstream selected at launch. It accepts no client-supplied destination,
+  preserves TCP half-closes, limits concurrent clients, and relies on the
+  channel's own heartbeats for idle detection.
 - Use the [egress role schema](../../schemas/egress-message.schema.json) on a
   WebSocket negotiated as `sa.egress.v1`, with a 4096-byte limit per message.
   Use a separate per-session bearer token for the proxy, scoped to its role
@@ -108,31 +111,50 @@ has no Desktop runner for this work.
 
 ### Proxy decisions, limits and audit
 
-- The supervisor evaluates policy. On a cache miss, the proxy asks for a
-  `net.connect` verdict and denies on silence or error after at most five
-  seconds. The proxy caches allows per session and normalized host and port
-  for 60 seconds. It checks the resolved addresses and SNI on every connection,
-  including cache hits. It rejects an answer set containing a private,
-  loopback, link-local or multicast address, a host gateway, a Docker network
-  address or the cloud metadata endpoint. It dials the checked numeric address.
-  Ports 80 and 443 are eligible by default, with other ports requiring an
-  explicit supervisor rule. The proxy holds no rules and does not decrypt TLS.
-- CONNECT requires a TLS ClientHello. Non-TLS tunnels are outside v1. Deny
-  missing or mismatched SNI and reject Encrypted ClientHello (ECH). Send a
-  generic `403` before tunnel establishment. A denial after `200 Connection
-  Established` closes the tunnel.
+- Resolve A and AAAA once per connection and reject the whole answer set if
+  any member is non-global or matches a configured host gateway or Docker
+  network. Check IPv4-mapped IPv6 and the well-known NAT64 prefix
+  `64:ff9b::/96` using their embedded IPv4 addresses. Select a numeric IPv4
+  address from an A answer and dial it directly. An AAAA-only answer is denied
+  because `sa-egress-out` has no IPv6. Supply host gateways and Docker-network
+  CIDRs that could appear globally routable via `SA_EGRESS_BLOCKED_NETWORKS`.
+- On a cache miss, send the actual port to the supervisor and accept only a
+  correlated `net.connect` verdict within five seconds. The default 80/443
+  policy and its exceptions belong to the supervisor. Cache only allow
+  verdicts for 60 seconds per session, normalized host and port. A hit runs
+  the same parsing, DNS and address checks, requires an acknowledged admission,
+  and still runs CONNECT SNI validation. A hit does not extend the TTL.
+- For CONNECT, get a verdict and an admission acknowledgment before sending
+  `200 Connection Established`. The verdict and admission have null SNI
+  because the client sends the ClientHello only after tunnel establishment.
+  Read one bounded TLS record, require DNS SNI that matches the normalized
+  CONNECT host, then dial and forward that record unchanged. A failure after
+  `200` closes the tunnel and reports the observed SNI, if usable, in a local
+  denial event. Non-TLS CONNECT and IP-literal SNI are outside v1.
+- Reject the ECH extension `0xfe0d`. Browsers that send a GREASE ECH extension
+  may also be rejected because the proxy does not distinguish it from real
+  ECH. The proxy never decrypts TLS. See [RFC 9849 section 6.2](https://www.rfc-editor.org/rfc/rfc9849#section-6.2).
+- Plain HTTP accepts one absolute-form request per client connection. Require
+  the URI and `Host` authority to match, reject ambiguous framing, and send
+  origin-form with `Connection: close`. Forward only the declared body and
+  drop any later client bytes.
 - Enforce 64 concurrent connections, a five-minute idle timeout and a one-hour
   maximum connection lifetime. The 65th concurrent connection gets a generic
   `403` and a `net.limit_exceeded` audit event. The optional upload cap counts
   bytes per session and defaults to off. Measure uploads in either mode. The
-  upload counter resets when the proxy restarts.
+  upload counter resets when the proxy restarts. Count bytes handed to the
+  opposite socket, including forwarded HTTP framing and the original
+  ClientHello exactly once. Proxy-generated responses do not count.
 - Send an audit event for each connection decision, with `cached=true` for an
   allow-cache hit and `cached=false` otherwise. Queue acceptance is sufficient.
   Deny forwarding if required intake is unavailable, including on cache hits.
   Send a closing event with `bytes_up`, `bytes_down` and `duration_ms`. If
   egress dies, the supervisor records an interrupted close for open admissions.
-  Session stop terminates admitted tunnels. Session pause and policy reload
-  leave admitted tunnels running under the normal limits.
+  A lost supervisor link terminates admitted tunnels and denies new
+  connections while disconnected. The link handles reconnection. Session stop
+  also terminates admitted tunnels. Session pause and policy reload leave
+  admitted tunnels running under the normal limits. Denial and close delivery
+  is best-effort when the link is unavailable.
 - Build the `sa-egress` image locally. Record its `sha256` image ID at build
   time and verify it at launch. V1 requires no registry. Launch egress non-root
   with a read-only root filesystem, all capabilities dropped, and a health
@@ -144,8 +166,6 @@ has no Desktop runner for this work.
 2. Implement network lifecycle using a test-only egress stub.
 3. Implement the proxy core with a fake supervisor (3a), the supervisor role,
    dispatch, presets and audit (3b), then the local image and hardening (3c).
-   In Phase 3a, decide how the proxy handles AAAA answers. DNS in egress can
-   return IPv6 addresses while `sa-egress-out` has no IPv6.
 4. Integrate the real image and run Linux acceptance. From egress A, verify
    that TCP connections to the external-bridge IP of egress B fail on both
    ports 3128 and 8765.

@@ -87,8 +87,16 @@
         "reason": {
           "enum": [
             "invalid_request", "invalid_client_hello", "missing_sni", "sni_mismatch", "ech",
-            "dns_failed", "blocked_address", "policy_denied", "verdict_unavailable", "audit_unavailable"
+            "dns_failed", "blocked_address", "policy_denied", "verdict_unavailable", "audit_unavailable",
+            "request_timeout", "invalid_body", "dns_timeout", "client_hello_timeout", "sni_ip_literal",
+            "invalid_verdict", "invalid_audit_ack", "verdict_timeout", "audit_timeout",
+            "upstream_timeout", "upstream_unavailable", "idle_timeout", "duration_exceeded",
+            "upload_cap_exceeded", "link_lost", "stream_failed"
           ]
+        },
+        "sni": {
+          "description": "Observed ClientHello server name, or null if absent or unusable.",
+          "anyOf": [{"$ref": "#/$defs/dnsName"}, {"$ref": "#/$defs/ip"}, {"type": "null"}]
         }
       }
     },
