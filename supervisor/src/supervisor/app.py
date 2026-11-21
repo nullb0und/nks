@@ -256,7 +256,11 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         archives.update({session.id: session for session in archived_sessions(chat_root)})
         if docker_manager is not None:
-            await asyncio.to_thread(docker_manager.cleanup_orphans)
+            try:
+                await asyncio.to_thread(docker_manager.cleanup_orphans)
+            except DockerFailure as error:
+                # ASGI servers log lifespan tracebacks. Keep daemon diagnostics private.
+                raise RuntimeError(error.public_message) from None
         try:
             yield
         finally:
@@ -287,7 +291,10 @@ def create_app(
                     except DockerFailure:
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.kill, container_id)
-                docker_manager.close()
+                try:
+                    docker_manager.close()
+                except DockerFailure as error:
+                    raise RuntimeError(error.public_message) from None
             results = await asyncio.gather(
                 *(finish_audit(session_id, "shutdown") for session_id in tuple(audits)),
                 return_exceptions=True,
@@ -317,7 +324,11 @@ def create_app(
         return JSONResponse(
             status_code=status,
             content={
-                "detail": {"code": error.code, "operation": error.operation, "message": str(error)}
+                "detail": {
+                    "code": error.code,
+                    "operation": error.operation,
+                    "message": error.public_message,
+                }
             },
         )
 

@@ -1,10 +1,12 @@
 """SDK fault injection and launch boundary tests; real hardening is tested in Docker."""
 
+import errno
 import io
 import json
 import os
 import tarfile
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +18,9 @@ from uuid import uuid4
 import docker
 import pytest
 from fastapi.testclient import TestClient
+from requests import Response
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ReadTimeout, RequestException
 from supervisor.app import create_app
 from supervisor.docker_mgr import (
     ContainerConfig,
@@ -25,6 +30,7 @@ from supervisor.docker_mgr import (
     RuntimeLaunch,
     capability_args,
     classify,
+    operation,
 )
 
 
@@ -147,7 +153,12 @@ def test_capability_override_and_readonly_are_explicit(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "error,code",
     [
-        (docker.errors.DockerException("connection refused SECRET"), DockerCode.DAEMON_UNAVAILABLE),
+        (ConnectionRefusedError("connection refused SECRET"), DockerCode.DAEMON_UNAVAILABLE),
+        (RequestsConnectionError("connection refused SECRET"), DockerCode.DAEMON_UNAVAILABLE),
+        (ReadTimeout("timeout SECRET"), DockerCode.DAEMON_UNAVAILABLE),
+        (RequestException("invalid configuration SECRET"), DockerCode.OPERATION_FAILED),
+        (docker.errors.InvalidVersion("invalid version SECRET"), DockerCode.OPERATION_FAILED),
+        (FileNotFoundError("agent file missing SECRET"), DockerCode.OPERATION_FAILED),
         (docker.errors.ImageNotFound("SECRET"), DockerCode.IMAGE_MISSING),
         (PermissionError("permission denied SECRET"), DockerCode.PERMISSION_DENIED),
         (OSError("no space left on device SECRET"), DockerCode.OUT_OF_DISK),
@@ -157,6 +168,91 @@ def test_errors_are_typed_without_raw_diagnostics(error: Exception, code: Docker
     failure = classify(error, "create")
     assert failure.code == code
     assert "SECRET" not in str(failure)
+
+
+def docker_api_error(status: int, message: str) -> docker.errors.APIError:
+    response = Response()
+    response.status_code = status
+    return docker.errors.APIError("daemon reported an HTTP error", response, message)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, DockerCode.INVALID_CONFIG),
+        (404, DockerCode.NOT_FOUND),
+        (409, DockerCode.CONFLICT),
+        (500, DockerCode.OPERATION_FAILED),
+    ],
+)
+def test_operation_preserves_daemon_http_error(status: int, code: DockerCode) -> None:
+    text = "connection refused by a helper while reading SECRET"
+    original = docker_api_error(status, text)
+    with pytest.raises(DockerFailure) as caught, operation("create"):
+        raise original
+    failure = caught.value
+    assert failure.code == code
+    assert failure.status_code == status
+    assert failure.daemon_message == text
+    assert str(failure) == f"Docker rejected the create request ({status}): {text}"
+    assert failure.public_message == f"Docker rejected the create request ({status})."
+    assert failure.__cause__ is original
+
+
+def test_version_negotiation_failure_classifies_underlying_cause() -> None:
+    for cause, code in [
+        (RequestsConnectionError("connection refused"), DockerCode.DAEMON_UNAVAILABLE),
+        (docker_api_error(500, "internal failure"), DockerCode.OPERATION_FAILED),
+    ]:
+        with pytest.raises(DockerFailure) as caught, operation("connect"):
+            try:
+                raise cause
+            except Exception as error:
+                raise docker.errors.DockerException("Error while fetching API version") from error
+        assert caught.value.code == code
+        assert isinstance(caught.value.__cause__, docker.errors.DockerException)
+        assert caught.value.__cause__.__cause__ is cause
+
+
+def test_missing_socket_is_a_connectivity_failure_only_on_connect() -> None:
+    error = FileNotFoundError(errno.ENOENT, "missing file")
+    assert classify(error, "connect").code == DockerCode.DAEMON_UNAVAILABLE
+    assert classify(error, "create").code == DockerCode.OPERATION_FAILED
+
+
+def test_docker_rejection_is_safe_in_the_supervisor_api(tmp_path: Path) -> None:
+    mgr = MagicMock(spec=DockerManager)
+    error = docker_api_error(400, "token=secret-test-token, file contents=secret-test-file")
+    mgr.create.side_effect = classify(error, "create")
+    launch = RuntimeLaunch(tmp_path, "ws://host.docker.internal:1234")
+    with TestClient(create_app("control", docker_manager=mgr, runtime_launch=launch)) as client:
+        response = client.post("/sessions", headers={"Authorization": "Bearer control"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == {
+        "code": "invalid_config",
+        "operation": "create",
+        "message": "Docker rejected the create request (400).",
+    }
+
+
+@pytest.mark.parametrize(("method", "name"), [("cleanup_orphans", "cleanup"), ("close", "close")])
+def test_docker_lifespan_traceback_excludes_daemon_message(
+    tmp_path: Path, method: str, name: str
+) -> None:
+    mgr = MagicMock(spec=DockerManager)
+
+    def fail() -> None:
+        with operation(name):
+            raise docker_api_error(500, "secret-test-token and secret-test-file")
+
+    getattr(mgr, method).side_effect = fail
+    launch = RuntimeLaunch(tmp_path, "ws://host.docker.internal:1234")
+    with (
+        pytest.raises(RuntimeError, match=rf"Docker rejected the {name} request \(500\)") as err,
+        TestClient(create_app("control", docker_manager=mgr, runtime_launch=launch)),
+    ):
+        pass
+    assert "secret-test" not in "".join(traceback.format_exception(err.value))
 
 
 def test_pull_only_when_missing_with_bounded_progress(tmp_path: Path) -> None:
