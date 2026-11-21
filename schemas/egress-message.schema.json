@@ -26,7 +26,8 @@
     {"properties": {"type": {"const": "net.denial"}, "payload": {"$ref": "#/$defs/denial"}}},
     {"properties": {"type": {"const": "net.close"}, "payload": {"$ref": "#/$defs/close"}}},
     {"properties": {"type": {"const": "net.limit_exceeded"}, "payload": {"$ref": "#/$defs/limit"}}},
-    {"properties": {"type": {"const": "net.audit.ack"}, "payload": {"$ref": "#/$defs/auditAck"}}}
+    {"properties": {"type": {"const": "net.audit.ack"}, "payload": {"$ref": "#/$defs/auditAck"}}},
+    {"properties": {"type": {"const": "cache.flush"}, "payload": {"type": "object", "maxProperties": 0}}}
   ],
   "$defs": {
     "id": {
@@ -73,7 +74,8 @@
       "required": ["connection_id", "cached"],
       "properties": {
         "connection_id": {"$ref": "#/$defs/id"},
-        "cached": {"type": "boolean"}
+        "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"}
       },
       "unevaluatedProperties": false
     },
@@ -84,6 +86,7 @@
       "properties": {
         "connection_id": {"$ref": "#/$defs/id"},
         "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"},
         "reason": {
           "enum": [
             "invalid_request", "invalid_client_hello", "missing_sni", "sni_mismatch", "ech",
@@ -101,6 +104,7 @@
       }
     },
     "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "dropped": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
     "close": {
       "type": "object",
       "additionalProperties": false,
@@ -108,6 +112,7 @@
       "properties": {
         "connection_id": {"$ref": "#/$defs/id"},
         "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"},
         "bytes_up": {"$ref": "#/$defs/count"},
         "bytes_down": {"$ref": "#/$defs/count"},
         "duration_ms": {"$ref": "#/$defs/count"}
@@ -119,7 +124,8 @@
       "required": ["connection_id", "cached"],
       "properties": {
         "connection_id": {"$ref": "#/$defs/id"},
-        "cached": {"const": false}
+        "cached": {"const": false},
+        "dropped_events": {"$ref": "#/$defs/dropped"}
       }
     },
     "auditAck": {

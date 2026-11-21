@@ -72,3 +72,21 @@ def test_proxy_launch_settings() -> None:
     assert CHANNEL_RELAY_PORT == 8765
     assert PROXY_SUBPROTOCOL == "sa.egress.v1"
     assert PROXY_MESSAGE_MAX_BYTES == 4096
+
+
+def test_blocked_networks_value() -> None:
+    from ipaddress import IPv6Address
+
+    from supervisor.egress_contract import blocked_networks_value
+
+    session = IPv4Network("10.213.6.0/28")
+    outbound = IPv4Network("172.18.0.0/16")
+    assert blocked_networks_value(session, outbound, IPv4Address("8.8.8.8")) == (
+        "10.213.6.0/28,172.18.0.0/16,8.8.8.8/32"
+    )
+    assert blocked_networks_value(session, outbound, IPv6Address("2001:db8::1")).endswith(
+        "2001:db8::1/128"
+    )
+    assert blocked_networks_value(session, session, IPv6Address("::ffff:8.8.8.8")) == (
+        "10.213.6.0/28,8.8.8.8/32"
+    )

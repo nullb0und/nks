@@ -37,6 +37,7 @@ def anyio_backend() -> str:
 class FakeLink:
     def __init__(self) -> None:
         self.loss = asyncio.Event()
+        self.cache_generation = 0
         self.verdict_mode = "allow"
         self.audit_mode = "allow"
         self.messages: list[Message] = []

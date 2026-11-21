@@ -30,6 +30,7 @@ PAYLOADS: dict[str, dict[str, Any]] = {
     },
     "net.limit_exceeded": {**CONNECTION_ID, "cached": False},
     "net.audit.ack": {"id": "event-1", "accepted": True},
+    "cache.flush": {},
 }
 
 
@@ -147,11 +148,13 @@ def test_agent_net_connect_contract_is_unchanged(
     assert not validator.is_valid({**agent, "payload": PAYLOADS["net.connect"]})
 
 
-@pytest.mark.skip(reason="Phase 3b implements proxy-role authentication and dispatch")
-def test_proxy_cross_session_credentials_spec() -> None:
-    """Reject session A's proxy token on B's endpoint and an A peer sending a B envelope."""
-
-
-@pytest.mark.skip(reason="Phase 3b implements proxy-role authentication and dispatch")
-def test_proxy_role_confusion_spec() -> None:
-    """Reject agent/proxy token swaps and proxy-originated verdicts or audit acknowledgments."""
+@pytest.mark.parametrize("kind", ["net.admission", "net.denial", "net.close", "net.limit_exceeded"])
+def test_dropped_events_is_a_positive_bounded_count(
+    egress: Draft202012Validator, kind: str
+) -> None:
+    event = message(kind)
+    event["payload"]["dropped_events"] = 7
+    egress.validate(event)
+    for bad in (0, -1, True, 2**53, "7"):
+        event["payload"]["dropped_events"] = bad
+        assert not egress.is_valid(event)

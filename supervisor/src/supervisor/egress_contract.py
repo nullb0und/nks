@@ -1,6 +1,6 @@
 """Pure launch values shared by the supervisor and egress integration."""
 
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from uuid import UUID
 
 PROXY_PORT = 3128
@@ -9,6 +9,18 @@ EGRESS_OUT_NETWORK = "sa-egress-out"
 SESSION_PREFIX_LENGTH = 28
 PROXY_SUBPROTOCOL = "sa.egress.v1"
 PROXY_MESSAGE_MAX_BYTES = 4096
+
+
+def blocked_networks_value(
+    session_subnet: IPv4Network,
+    outbound_subnet: IPv4Network,
+    host_gateway: IPv4Address | IPv6Address,
+) -> str:
+    """Format trusted launch inputs for SA_EGRESS_BLOCKED_NETWORKS."""
+    gateway = f"{host_gateway}/{host_gateway.max_prefixlen}"
+    if isinstance(host_gateway, IPv6Address) and host_gateway.ipv4_mapped is not None:
+        gateway = str(IPv4Network((host_gateway.ipv4_mapped, 32)))
+    return ",".join(dict.fromkeys((str(session_subnet), str(outbound_subnet), gateway)))
 
 
 def session_network_name(session_id: UUID) -> str:

@@ -24,6 +24,14 @@ def _schemas(directory: Traversable) -> Iterator[dict[str, Any]]:
 
 
 def message_validator(version: int = 1) -> Draft202012Validator:
+    return _validator(f"https://saw.example/schemas/v{version}/message.schema.json")
+
+
+def egress_message_validator() -> Draft202012Validator:
+    return _validator("https://saw.example/schemas/v1/egress-message.schema.json")
+
+
+def _validator(schema_id: str) -> Draft202012Validator:
     directory = files("supervisor").joinpath("_schemas")
     if not directory.is_dir():
         # Editable workspace builds read the very same files bundled into releases.
@@ -33,7 +41,7 @@ def message_validator(version: int = 1) -> Draft202012Validator:
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas.values()
     )
     return Draft202012Validator(
-        schemas[f"https://saw.example/schemas/v{version}/message.schema.json"],
+        schemas[schema_id],
         registry=registry,
         format_checker=FormatChecker(formats=["date-time", "ipv4", "ipv6"]),
     )

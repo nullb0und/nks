@@ -83,20 +83,24 @@ has no Desktop runner for this work.
   Supply `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` with
   `http://<egress-ip>:3128`. Set `NO_PROXY` and `no_proxy` to empty strings.
 - On native Linux, the agent uses only the read-only A4 Unix socket mount.
-  The proxy opens a separate authenticated WebSocket over a supervisor Unix
-  socket. On Docker Desktop with the WSL2 backend, run a TCP relay at the
+  The proxy opens a separate authenticated WebSocket over a second per-session
+  Unix socket in a protected host directory. Phase 4 mounts that socket file
+  and its separate token file into egress only. The agent receives neither
+  file nor the directory, and the Linux egress role binds no TCP listener.
+  On Docker Desktop with the WSL2 backend, run a TCP relay at the
   internal egress address on port 8765. Its sole upstream is the supervisor's
   per-session runtime port via `host.docker.internal`. The agent authenticates
-  end to end. The proxy uses its own authenticated connection to the
-  supervisor. Bind the proxy and relay to the internal egress address and
+  end to end. The proxy uses a separate supervisor loopback TCP port through
+  `host.docker.internal`. Bind the proxy and relay to the internal egress address and
   publish neither port on the host. The relay forwards opaque TCP to the one
   upstream selected at launch. It accepts no client-supplied destination,
   preserves TCP half-closes, limits concurrent clients, and relies on the
   channel's own heartbeats for idle detection.
 - Use the [egress role schema](../../schemas/egress-message.schema.json) on a
   WebSocket negotiated as `sa.egress.v1`, with a 4096-byte limit per message.
-  Use a separate per-session bearer token for the proxy, scoped to its role
-  and kept out of the agent, message bodies and logs. Bind the authenticated
+  Use `/sessions/<uuid>/egress` with its own random per-session bearer token.
+  Store the token in a private file and compare its hash in constant time.
+  The control API never discloses it. Accept one proxy peer and bind its
   role and session before dispatch. Check both on every message and enforce
   message direction at the supervisor boundary. The existing agent schema and
   credentials retain their own scope.
@@ -107,7 +111,10 @@ has no Desktop runner for this work.
   correlates to an audit envelope ID and reports queue acceptance. The proxy
   sends requests and audit events. The supervisor sends verdicts and audit
   acknowledgments. The admission event includes the checked destination for
-  both a fresh allow and a cache hit. `sni` is null for plain HTTP.
+  both a fresh allow and a cache hit. Project `net.connect` to the existing
+  RequestHandler and SA-13 matcher as host, port, protocol and SNI when
+  present. Destination IP and connection ID are audit metadata. Without an
+  explicit `policy_ref`, egress defaults to deny.
 
 ### Proxy decisions, limits and audit
 
@@ -124,6 +131,9 @@ has no Desktop runner for this work.
   verdicts for 60 seconds per session, normalized host and port. A hit runs
   the same parsing, DNS and address checks, requires an acknowledged admission,
   and still runs CONNECT SNI validation. A hit does not extend the TTL.
+  On successful policy reload the supervisor sends `cache.flush` and pauses
+  new admissions on that link until the proxy discards the cache generation
+  and acknowledges the flush. Reconnection starts a fresh cache generation.
 - For CONNECT, get a verdict and an admission acknowledgment before sending
   `200 Connection Established`. The verdict and admission have null SNI
   because the client sends the ClientHello only after tunnel establishment.
@@ -147,9 +157,15 @@ has no Desktop runner for this work.
   ClientHello exactly once. Proxy-generated responses do not count.
 - Send an audit event for each connection decision, with `cached=true` for an
   allow-cache hit and `cached=false` otherwise. Queue acceptance is sufficient.
-  Deny forwarding if required intake is unavailable, including on cache hits.
+  Audit each verdict as `policy.verdict`. Audit proxy events as `net.admission`,
+  `net.denial`, `net.limit_exceeded` and `net.close`. Send an ACK only after
+  AuditWriter accepts the records. If the proxy's best-effort backlog fills,
+  it includes the dropped count in its next deliverable event. Audit that
+  count as `net.audit_gap` in the same queue operation as the event. Deny
+  forwarding if required intake is unavailable, including on cache hits.
   Send a closing event with `bytes_up`, `bytes_down` and `duration_ms`. If
-  egress dies, the supervisor records an interrupted close for open admissions.
+  egress disconnects or the session stops, record an interrupted close for
+  each unmatched admission. Omit counters the supervisor did not observe.
   A lost supervisor link terminates admitted tunnels and denies new
   connections while disconnected. The link handles reconnection. Session stop
   also terminates admitted tunnels. Session pause and policy reload leave
@@ -160,6 +176,25 @@ has no Desktop runner for this work.
   with a read-only root filesystem, all capabilities dropped, and a health
   check. The supervisor restarts it after failure.
 
+### Proposed presets
+
+The shipped `strict`, `balanced` and `permissive` files propose explicit TCP
+80 and 443 rules for `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`,
+`snapshot.ubuntu.com` and `deb.debian.org`. PyPI index and artifact URLs appear
+in the lockfile. The [npm registry documentation](https://docs.npmjs.com/using-npm/registry.html)
+specifies the default registry. Both Ubuntu catalog Dockerfiles rewrite APT
+sources to the Ubuntu snapshot host. The Node catalog image inherits the
+Bookworm-slim sources generated by [debuerreotype](https://github.com/debuerreotype/debuerreotype).
+
+Balanced and permissive also propose `github.com` for
+[HTTPS clones](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository),
+`release-assets.githubusercontent.com` for
+[release assets](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
+and `codeload.github.com` for
+[release source archives](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives).
+Everything else defaults to deny. These hostnames are pending maintainer
+approval and package-manager testing in Phase 4.
+
 ### Implementation order
 
 1. Record this contract, its pure launch helpers, and the proxy message schema.
@@ -168,7 +203,9 @@ has no Desktop runner for this work.
    dispatch, presets and audit (3b), then the local image and hardening (3c).
 4. Integrate the real image and run Linux acceptance. From egress A, verify
    that TCP connections to the external-bridge IP of egress B fail on both
-   ports 3128 and 8765.
+   ports 3128 and 8765. Wire the `blocked_networks_value` helper into launch to
+   populate `SA_EGRESS_BLOCKED_NETWORKS` from the session subnet, shared bridge
+   subnet and host gateway. Mount the egress-only socket and token on Linux.
 5. Run the Desktop acceptance suite manually from a runbook and record the
    results in Spike A. Unit test the Desktop relay on Linux first.
 

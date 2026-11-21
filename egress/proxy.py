@@ -40,6 +40,9 @@ class SupervisorLink(Protocol):
     @property
     def connected(self) -> bool: ...
 
+    @property
+    def cache_generation(self) -> int: ...
+
     async def wait_disconnected(self) -> None:
         """Return on link loss, including when already disconnected."""
 
@@ -109,6 +112,8 @@ class Proxy:
         self._clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
         self._audit_tasks: set[asyncio.Task[None]] = set()
         self._cache: OrderedDict[tuple[str, int], float] = OrderedDict()
+        self._cache_generation = link.cache_generation
+        self._audit_dropped = 0
         self.bytes_uploaded = 0
 
     async def start(self) -> asyncio.Server:
@@ -328,6 +333,10 @@ class Proxy:
         target: Message,
         key: tuple[str, int],
     ) -> None:
+        generation = self.link.cache_generation
+        if generation != self._cache_generation:
+            self._cache.clear()
+            self._cache_generation = generation
         expiry = self._cache.pop(key, 0)
         connection.cached = expiry > self.clock()
         if connection.cached:
@@ -335,15 +344,19 @@ class Proxy:
         else:
             request = self._message("net.connect", target | {"connection_id": connection.id})
             verdict = await self._exchange(request, require_verdict=True)
+            if generation != self.link.cache_generation:
+                raise _Denied("verdict_unavailable")
             if not verdict:
                 raise _Denied("policy_denied")
             self._cache[key] = self.clock() + self.settings.cache_ttl
             if len(self._cache) > _CACHE_SIZE:
                 self._cache.popitem(last=False)
         event = self._message("net.admission", target | connection.event_fields())
-        if not await self._exchange(event, require_verdict=False):
+        if not await self._send_audit(event, require_ack=True):
             raise _Denied("audit_unavailable")
         connection.admitted = True
+        if generation != self.link.cache_generation:
+            raise _Denied("audit_unavailable")
 
     async def _exchange(self, request: Message, *, require_verdict: bool) -> bool:
         label = "verdict" if require_verdict else "audit"
@@ -467,6 +480,7 @@ class Proxy:
 
     def _audit(self, kind: str, payload: Message) -> None:
         if len(self._audit_tasks) >= _AUDIT_PENDING:
+            self._audit_dropped += 1
             log.warning("egress.audit_backlog kind=%s", kind)
             return
         task = asyncio.create_task(self._send_best_effort(self._message(kind, payload)))
@@ -476,8 +490,24 @@ class Proxy:
     async def _send_best_effort(self, event: Message) -> None:
         try:
             async with asyncio.timeout(self.settings.verdict_deadline):
-                await self.link.send_audit(event, False)
+                await self._send_audit(event, require_ack=False)
         except Exception as error:
             log.debug(
                 "egress.audit_failed kind=%s error_type=%s", event["type"], type(error).__name__
             )
+
+    async def _send_audit(self, event: Message, *, require_ack: bool) -> bool:
+        dropped = self._audit_dropped
+        if not dropped and not require_ack:
+            await self.link.send_audit(event, False)
+            return True
+        if dropped:
+            self._audit_dropped = 0
+            event = event | {"payload": event["payload"] | {"dropped_events": dropped}}
+        accepted = False
+        try:
+            accepted = await self._exchange(event, require_verdict=False)
+            return accepted
+        finally:
+            if not accepted:
+                self._audit_dropped += dropped

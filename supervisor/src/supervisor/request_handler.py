@@ -53,6 +53,8 @@ class RequestHandler:
         running: bool = True,
         legacy_policy_requests: bool = False,
         schema_version: int = 1,
+        proxy_network: bool = False,
+        audit_context: Mapping[str, Any] | None = None,
     ) -> dict[str, str | bool] | None:
         request_id = message.get("id")
         if not isinstance(request_id, str) or not request_id:
@@ -85,7 +87,11 @@ class RequestHandler:
                     or snapshot is None
                 ):
                     raise ValueError("request unavailable")
-                if kind == "exec.request" or legacy_policy_requests:
+                if (
+                    kind == "exec.request"
+                    or legacy_policy_requests
+                    or (kind == "net.connect" and proxy_network)
+                ):
 
                     def evaluate() -> Decision:
                         payload = message.get("payload")
@@ -140,6 +146,8 @@ class RequestHandler:
                 "timeout_ms",
             }
         }
+        if proxy_network and audit_context is not None:
+            record_payload.update(audit_context)
         script_content = safe_payload.get("script")
         if isinstance(script_content, str):
             try:

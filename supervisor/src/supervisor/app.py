@@ -33,6 +33,7 @@ from supervisor.catalog import ImageCatalog
 from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.egress_channel import EgressChannel, EgressChannelConfig
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.model_proxy import ModelProxy
 from supervisor.model_proxy.protocol import ProxyError, normalize
@@ -142,6 +143,7 @@ def create_app(
     policy_locations: PolicyLocations | None = None,
     audit_root: Path | None = None,
     model_proxy: ModelProxy | None = None,
+    egress_config: EgressChannelConfig | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
@@ -150,6 +152,11 @@ def create_app(
         raise ValueError("Docker manager and runtime launch settings must be supplied together")
     if runtime_mock and model_proxy is not None:
         raise ValueError("The model mock and gateway proxy are mutually exclusive")
+    if egress_config is not None and runtime_launch is not None:
+        credentials = egress_config.credentials_root.resolve()
+        mount = runtime_launch.runtime_dir.resolve()
+        if credentials.is_relative_to(mount) or mount.is_relative_to(credentials):
+            raise ValueError("Egress credentials must be outside the agent runtime bind mount")
     catalog = image_catalog or ImageCatalog.load()
     manager = sessions if sessions is not None else SessionManager()
     validator = message_validator()
@@ -164,6 +171,7 @@ def create_app(
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
     audits: dict[UUID, AuditWriter] = {}
+    egress_channels: dict[UUID, EgressChannel] = {}
     feed_for = lru_cache(maxsize=4)(AuditFeed)
     request_handler = RequestHandler()
     if audit_root is not None:
@@ -278,6 +286,8 @@ def create_app(
                 stopping_services = tuple(reload_services.values())
                 reload_services.clear()
             await asyncio.gather(*(service.stop() for service in stopping_services))
+            await asyncio.gather(*(channel.close() for channel in egress_channels.values()))
+            egress_channels.clear()
             await _close_channels(pending)
             await asyncio.gather(
                 *(request_handler.forget_session(str(session.id)) for session in manager.list())
@@ -308,6 +318,8 @@ def create_app(
     )
     app.state.policy_holders = policy_holders
     app.state.policy_reload_services = reload_services
+    if egress_config is not None:
+        app.state.egress_channels = egress_channels
     bearer = HTTPBearer(auto_error=False)
 
     @app.middleware("http")
@@ -587,6 +599,23 @@ def create_app(
                         ),
                         image_digest=image_digest,
                     )
+                role = None
+                if egress_config is not None:
+                    # The separate egress role has no implicit legacy/default policy.
+                    holder = (
+                        policy_holders.get(session_id)
+                        if launch is not None and launch.policy_ref is not None
+                        else None
+                    )
+                    role = EgressChannel(
+                        session_id,
+                        egress_config,
+                        holder.get if holder is not None else lambda: None,
+                        lambda: manager.get(session_id).state == "running",
+                        audits.get(session_id),
+                    )
+                    await role.start()
+                    egress_channels[session_id] = role
                 if (
                     launch is not None
                     and launch.policy_ref is not None
@@ -599,6 +628,7 @@ def create_app(
                         selected_snapshot.source_path,
                         load_fn=lambda path: load_policy_file(path, platform=selected_platform),
                         emit_warning=lambda event: audit_event(session_id, event),
+                        on_reload=role.policy_changed if role is not None else None,
                     )
                     reload_service.start()
                     reload_services[session_id] = reload_service
@@ -613,6 +643,8 @@ def create_app(
                     reload_services.pop(session_id, None)
                     await reload_service.stop()
                 policy_holders.pop(session_id, None)
+                if (failed_role := egress_channels.pop(session_id, None)) is not None:
+                    await failed_role.close()
                 with suppress(Exception):
                     await finish_audit(session_id, "creation_failed")
                 manager.transition(created.id, "stop")
@@ -656,6 +688,8 @@ def create_app(
                     finish_chat(session_id)
                 if stopping:
                     listener = listeners.pop(session_id, None)
+                    if (role := egress_channels.pop(session_id, None)) is not None:
+                        await role.close()
                 container_id = containers.get(session_id)
                 if action == "start" and docker_manager is not None and container_id is not None:
                     try:
@@ -663,6 +697,8 @@ def create_app(
                     except DockerFailure:
                         manager.transition(session_id, "stop")
                         listener = listeners.pop(session_id, None)
+                        if (failed_role := egress_channels.pop(session_id, None)) is not None:
+                            await failed_role.close()
                         reload_service = reload_services.pop(session_id, None)
                         if reload_service is not None:
                             await reload_service.stop()
