@@ -48,10 +48,13 @@ runtime's log stream. Non-UTF-8 bytes are decoded with replacement characters.
 
 HTTP permits `http`/`https`, the documented method enum, and explicit headers
 and body. It rejects URL credentials/fragments and headers that override the
-approved authority, proxy routing or message framing. No environment proxy is
-used and no redirect is followed; a redirected destination requires a fresh
-tool call and decision. HTTPS includes SNI in `net.connect` and verifies TLS
-with bundled trust roots. Responses contain numeric `status`, text `body` and
+approved authority, proxy routing or message framing. Standalone calls ignore
+environment proxies. Managed proxy launches opt in through
+`SA_MANAGED_EGRESS_PROXY=1` and an explicit numeric IPv4 `HTTP_PROXY` URL. They
+still require an approved `net.connect` before any socket opens. The tool
+does not follow redirects. A redirected destination requires a fresh tool
+call and decision. HTTPS includes SNI in `net.connect` and verifies TLS with
+bundled trust roots. Responses contain numeric `status`, text `body` and
 `truncated`; the body is limited to 64 KiB. HTTP error status codes are returned
 as responses rather than hidden as transport failures.
 

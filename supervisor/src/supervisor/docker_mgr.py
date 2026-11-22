@@ -31,9 +31,10 @@ from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
     PROXY_PORT,
     SESSION_PREFIX_LENGTH,
+    agent_proxy_environment,
     blocked_networks_value,
     egress_address,
-    proxy_environment,
+    relay_authority,
     session_network_labels,
     session_network_name,
     session_subnet,
@@ -45,6 +46,8 @@ from supervisor.egress_preflight import (
     PROBE_FAILURES,
     PreflightProbeError,
     ProbeResult,
+    desktop_gateways,
+    desktop_host_addresses,
     host_addresses,
     probe_results,
 )
@@ -301,6 +304,7 @@ class EgressSpec:
     nano_cpus: int | None = None
     restart_policy: dict[str, str] = field(default_factory=dict)
     init: bool | None = None
+    extra_hosts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -327,6 +331,7 @@ class RuntimeLaunch:
     egress_mode: Literal["off", "proxy"] = "off"
     egress_image: str | None = None
     expected_image_id: str | None = None
+    desktop_proxy: bool = False
 
 
 class DockerManager:
@@ -362,6 +367,7 @@ class DockerManager:
         self._out_id: str | None = None
         self._created_out_id: str | None = None
         self._preflight_result: bool | DockerFailure | None = None
+        self._desktop_gateways: tuple[IPv4Address, ...] = ()
         self._progress: deque[dict[str, Any]] = deque(maxlen=256)
         self._on_progress = on_progress
 
@@ -616,14 +622,18 @@ class DockerManager:
             ) from error
         return pools[0][0], tuple(gateway for _, gateway in pools)
 
-    def _host_addresses(self) -> tuple[IPv4Address | IPv6Address, ...]:
+    def _host_addresses(self, *, desktop: bool = False) -> tuple[IPv4Address | IPv6Address, ...]:
         try:
-            return host_addresses()
+            return desktop_host_addresses() if desktop else host_addresses()
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
             raise DockerFailure(
                 DockerCode.OPERATION_FAILED,
                 "egress_host_addresses",
-                safe_detail="Cannot enumerate Linux host addresses with ip -j address show.",
+                safe_detail=(
+                    "Cannot enumerate Windows host addresses with Get-NetIPAddress."
+                    if desktop
+                    else "Cannot enumerate Linux host addresses with ip -j address show."
+                ),
             ) from error
 
     def preflight(self, spec: EgressSpec) -> None:
@@ -650,6 +660,7 @@ class DockerManager:
 
     def _run_preflight(self, spec: EgressSpec) -> None:
         session = _SessionNetwork(uuid4(), spec)
+        desktop = bool(spec.extra_hosts)
         plain_name = f"sa-preflight-{session.session_id.hex[:16]}"
         labels = (
             session_network_labels(session.session_id)
@@ -660,7 +671,11 @@ class DockerManager:
         self._ensure_out_bridge()
         _, out_gateways = self._bridge_ipv4(EGRESS_OUT_NETWORK)
         targets = (
-            tuple(address for address in self._host_addresses() if isinstance(address, IPv4Address))
+            tuple(
+                address
+                for address in self._host_addresses(desktop=desktop)
+                if isinstance(address, IPv4Address)
+            )
             + default_gateways
             + out_gateways
         )
@@ -704,12 +719,16 @@ class DockerManager:
                         DockerCode.INVALID_CONFIG, "egress_preflight", safe_detail=message
                     ) from error
                 port = listener.getsockname()[1]
-                for mode, name in (("control", plain_name), ("isolated", isolated.name)):
+                control_mode = "desktop-control" if desktop else "control"
+                for mode, name in ((control_mode, plain_name), ("isolated", isolated.name)):
+                    host_mapping = (
+                        {"extra_hosts": spec.extra_hosts} if mode == "desktop-control" else {}
+                    )
                     result = self.client.api.create_container(
                         spec.expected_image_id,
                         [PROBE, mode, str(port), *(str(target) for target in targets)],
                         entrypoint=["python3", "-c"],
-                        name=f"{plain_name}-{mode}",
+                        name=f"{plain_name}-{'control' if mode == control_mode else mode}",
                         labels=labels,
                         user=spec.user,
                         host_config=self.client.api.create_host_config(
@@ -717,6 +736,7 @@ class DockerManager:
                             read_only=True,
                             cap_drop=["ALL"],
                             security_opt=["no-new-privileges:true"],
+                            **host_mapping,
                         ),
                         networking_config=self.client.api.create_networking_config(
                             {name: self.client.api.create_endpoint_config()}
@@ -752,9 +772,21 @@ class DockerManager:
                         raise DockerFailure(
                             reason.code, "egress_preflight", safe_detail=message
                         ) from cause
+                    if mode == "desktop-control":
+                        self._desktop_gateways = desktop_gateways(output)
+                        targets = tuple(dict.fromkeys(targets + self._desktop_gateways))
                     results = probe_results(
                         output, name, targets, port, isolated=mode == "isolated"
                     )
+                    if mode == "desktop-control" and status == 0:
+                        if not self._desktop_gateways:
+                            status = 16
+                        elif not any(
+                            result.outcome == "connected"
+                            and IPv4Address(result.address) in self._desktop_gateways
+                            for result in results
+                        ):
+                            status = 10
                     observations.extend(results)
                     expected_count = len(targets) + (2 if mode == "isolated" else 0)
                     incomplete = status == 0 and len(results) != expected_count
@@ -775,7 +807,11 @@ class DockerManager:
                                 f"{counts['refused']} refused, "
                                 f"{counts['timed out']} timed out, {counts['error']} other errors."
                             )
-                            if status == 10 and counts["timed out"]:
+                            if status == 10 and mode == "desktop-control":
+                                message += (
+                                    " The plain bridge must connect via the Desktop host mapping."
+                                )
+                            if status == 10 and counts["timed out"] and not desktop:
                                 message += (
                                     " A host firewall (for example UFW with default deny incoming) "
                                     "may block container-to-host traffic. Set "
@@ -823,7 +859,19 @@ class DockerManager:
         self._ensure_out_bridge()
         out_subnet, out_gateways = self._bridge_ipv4(EGRESS_OUT_NETWORK)
         _, default_gateways = self._bridge_ipv4("bridge")
-        gateways = (*out_gateways, *default_gateways, *self._host_addresses())
+        desktop = bool(session.spec.extra_hosts)
+        if desktop and not self._desktop_gateways:
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_gateway",
+                safe_detail="The isolation preflight did not verify the Desktop host mapping.",
+            )
+        gateways = (
+            *out_gateways,
+            *default_gateways,
+            *(self._desktop_gateways if desktop else ()),
+            *self._host_addresses(desktop=desktop),
+        )
         blocked = ",".join(
             dict.fromkeys(
                 part
@@ -868,6 +916,7 @@ class DockerManager:
             nano_cpus=spec.nano_cpus,
             restart_policy=spec.restart_policy or None,
             init=spec.init,
+            **({"extra_hosts": spec.extra_hosts} if spec.extra_hosts else {}),
         )
         endpoint = self.client.api.create_endpoint_config(ipv4_address=address)
         response = self.client.api.create_container(
@@ -1015,6 +1064,10 @@ class DockerManager:
 
     def _create_agent(self, cfg: ContainerConfig, session: _SessionNetwork | None = None) -> str:
         with self._lock, operation("create"):
+            if session is not None and session.spec.extra_hosts:
+                assert session.subnet is not None
+                authority = relay_authority(egress_address(session.subnet))
+                cfg = replace(cfg, channel_url=f"ws://{authority}/sessions/{cfg.session_id}/ws")
             if session is None:
                 self.ensure_image(cfg.image)
             else:
@@ -1192,7 +1245,9 @@ class DockerManager:
         if not staging:
             if session.managed_proxy:
                 assert session.subnet is not None
-                create["environment"] = proxy_environment(egress_address(session.subnet))
+                create["environment"] = agent_proxy_environment(
+                    egress_address(session.subnet), image
+                )
             endpoint = self.client.api.create_endpoint_config()
             create["networking_config"] = self.client.api.create_networking_config({name: endpoint})
         result = self.client.api.create_container(
@@ -1257,6 +1312,12 @@ class DockerManager:
                 container.start()
                 if container_id in self._records:
                     self._records[container_id].ready = False
+
+    def agent_relay_authority(self, container_id: str) -> str:
+        with self._lock:
+            session = self._network_for_agent(container_id)
+            assert session is not None and session.spec.extra_hosts and session.subnet is not None
+            return relay_authority(egress_address(session.subnet))
 
     def _network_for_agent(self, container_id: str) -> _SessionNetwork | None:
         record = self._records.get(container_id)

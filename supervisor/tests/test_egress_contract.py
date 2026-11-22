@@ -9,6 +9,7 @@ from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
     PROXY_MESSAGE_MAX_BYTES,
     PROXY_SUBPROTOCOL,
+    agent_proxy_environment,
     egress_address,
     proxy_environment,
     proxy_url,
@@ -90,3 +91,31 @@ def test_blocked_networks_value() -> None:
     assert blocked_networks_value(session, session, IPv6Address("::ffff:8.8.8.8")) == (
         "10.213.6.0/28,8.8.8.8/32"
     )
+
+
+@pytest.mark.parametrize(
+    ("image", "extra"),
+    [
+        ("saw/build-tools:1.0.0", {}),
+        (
+            "saw/ubuntu-python:1.0.0",
+            {
+                "PIP_PROXY": "http://10.23.5.2:3128",
+                "PIP_CACHE_DIR": "/tmp/sa-pip-cache",
+            },
+        ),
+        (
+            "saw/node:1.0.0",
+            {
+                "npm_config_proxy": "http://10.23.5.2:3128",
+                "npm_config_https_proxy": "http://10.23.5.2:3128",
+                "npm_config_cache": "/tmp/sa-npm-cache",
+            },
+        ),
+    ],
+)
+def test_catalog_proxy_environment(image: str, extra: dict[str, str]) -> None:
+    address = IPv4Address("10.23.5.2")
+    assert agent_proxy_environment(address, image) == proxy_environment(address) | extra | {
+        "SA_MANAGED_EGRESS_PROXY": "1"
+    }

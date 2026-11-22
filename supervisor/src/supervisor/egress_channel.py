@@ -60,21 +60,34 @@ def cleanup_egress_credentials(root: Path) -> None:
         root_info = root.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+    uid = os.getuid() if os.name == "posix" else None
+    if (
+        not stat.S_ISDIR(root_info.st_mode)
+        or (uid is not None and root_info.st_uid != uid)
+        or getattr(root_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
         raise PermissionError("Egress credential root must be a directory owned by the supervisor")
     private_directory(root)
     for directory in root.iterdir():
         if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
             continue
         info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or (uid is not None and info.st_uid != uid)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             continue
         files = {path.name: path for path in directory.iterdir()}
         if files.keys() - {"t", "e"}:
             continue
         if any(
-            (info := path.lstat()).st_uid != os.getuid()
-            or (not stat.S_ISREG(info.st_mode) if name == "t" else not stat.S_ISSOCK(info.st_mode))
+            (uid is not None and path.lstat().st_uid != uid)
+            or (
+                not stat.S_ISREG(path.lstat().st_mode)
+                if name == "t"
+                else not stat.S_ISSOCK(path.lstat().st_mode)
+            )
             for name, path in files.items()
         ):
             continue

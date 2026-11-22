@@ -39,6 +39,42 @@ or physical termination fails. The Linux socket is mode 0666 inside that
 protected host parent so an arbitrary
 guest's fixed UID can connect. Authentication still requires the session token.
 
+## Opt-in HTTP egress
+
+The default is `SAW_EGRESS_MODE=off`. This keeps native Linux sessions on
+`network=none` with their Unix channel. To opt in, build the local egress image
+and pass the printed immutable image ID to the supervisor. In fish:
+
+```fish
+set sa_egress_image_id (uv run --no-sync python infra/dev/build_sa_egress.py --tag sa-egress:1.0.0)
+env SAW_EGRESS_MODE=proxy SAW_EGRESS_IMAGE=sa-egress:1.0.0 SAW_EGRESS_IMAGE_ID=$sa_egress_image_id uv run saw-supervisor --runtime-dir .tools/runtime --state-dir .tools/sessions
+```
+
+On hosts with default-deny inbound rules, include `SAW_EGRESS_PREFLIGHT_PORT`
+and configure the firewall allowance described below. Choose a policy preset
+when creating the session. The shipped `strict`, `balanced` and `permissive`
+presets allow the documented package hosts on ports 80 and 443. Balanced and
+permissive also allow selected GitHub hosts. Other hosts and ports are denied
+unless an explicit policy permits them. With no selected policy, egress
+defaults to deny.
+
+The agent receives the session-specific proxy URL at launch. APT reads
+`http_proxy` and `https_proxy`, pip reads `PIP_PROXY`, and npm reads
+`npm_config_proxy` and `npm_config_https_proxy`. No catalog image rebuild is
+needed. For a read-only root, put package targets or APT lists and cache in
+`/workspace`. For example, the unprivileged APT probe uses:
+
+```sh
+mkdir -p /workspace/sa-apt/lists/partial /workspace/sa-apt/cache/archives/partial
+apt-get update --error-on=any -o Dir::State::lists=/workspace/sa-apt/lists -o Dir::Cache=/workspace/sa-apt/cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 -o Acquire::Retries=0 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+```
+
+Clients must support an HTTP proxy. Raw SSH and other raw TCP are unavailable
+in v1. CONNECT requires TLS and a ClientHello whose SNI matches the CONNECT
+host. Browsers that send the ECH extension, including GREASE ECH, are denied.
+The agent sees a generic HTTP 403 for a pre-tunnel denial. A denied ClientHello
+after HTTP 200 closes the tunnel. The audit log records the decision.
+
 ## Native Linux proxy preflight
 
 In `SAW_EGRESS_MODE=proxy`, the first launch runs an isolation preflight. Its

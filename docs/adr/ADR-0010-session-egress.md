@@ -246,17 +246,17 @@ Phase 4. Package-manager requests and actual redirects are verified there.
 ### Native Linux opt-in
 
 Phase 4a adds `--egress-mode proxy` or `SAW_EGRESS_MODE=proxy`. The default
-`off` preserves the existing Linux A4 and Windows launch behavior. Proxy mode
-requires native Linux, the agent A4 socket, auditing, a non-root supervisor,
-and both `SAW_EGRESS_IMAGE` and `SAW_EGRESS_IMAGE_ID` (or their CLI flags).
-The ID is passed through the existing `EgressSpec.expected_image_id`. The
-default flips in Phase 4b after acceptance.
+`off` preserves the existing Linux A4 and Windows launch behavior. The
+default stays off because native Linux `network=none` is the more restrictive
+profile. On native Linux, proxy mode requires the agent A4 socket, auditing,
+a non-root supervisor, and both `SAW_EGRESS_IMAGE` and `SAW_EGRESS_IMAGE_ID`
+(or their CLI flags). The ID is passed through `EgressSpec.expected_image_id`.
 
 Open the audit writer and a separate egress-role Unix WebSocket before starting
 egress. The proxy token belongs to the supervisor with mode 0600. The token
 and socket are mounted read-only into egress alone, which runs as the
 supervisor's UID and GID. The agent retains its existing A4 mount and receives
-only the six proxy variables. The manager verifies the local image ID, creates
+the six standard proxy variables plus the managed client settings below. The manager verifies the local image ID, creates
 the isolated bridge, derives the egress address from the actual subnet, starts
 egress and checks its health before starting the agent. It inspects the default
 Docker bridge and `sa-egress-out` for their IPv4 gateways and blocks both
@@ -308,6 +308,44 @@ socket (`e`). It leaves symlinks and directories with unexpected contents
 alone. Neither the token nor the proxy-role endpoint is exposed in the
 control API or mounted into the agent.
 
+### Phase 4b client and Desktop wiring
+
+Catalog images get a per-session proxy at launch. Both Ubuntu Dockerfiles
+rewrite their APT sources to `snapshot.ubuntu.com`. The Node Bookworm Slim
+base uses `deb.debian.org`. APT's HTTP and HTTPS transports read the lowercase
+proxy environment. Ubuntu Python receives `PIP_PROXY`. Node receives
+`npm_config_proxy` and `npm_config_https_proxy`. Their cache overrides point
+into `/tmp`. APT can write its lists and cache below `/workspace` under a
+read-only root. The approved preset hosts and catalog images remain the same.
+
+The Rust HTTP tool ignores ambient proxy settings by default. A managed
+proxy launch explicitly enables the tool's numeric IPv4 `HTTP_PROXY` through
+`SA_MANAGED_EGRESS_PROXY=1`. The agent-channel authorization, TLS
+verification and no-redirect behavior still apply. The proxy makes its own
+admission decision and audits it. The agent binary is supplied by the
+existing read-only runtime bind mount.
+
+**Desktop behavior is unvalidated on real Docker Desktop.** A Windows proxy
+launch configures the agent to use `ws://<egress-ip>:8765/sessions/<uuid>/ws`.
+The egress relay forwards to the dedicated supervisor session port through
+`host.docker.internal`. The supervisor accepts exactly the session relay
+authority and still requires the agent bearer token. Egress uses a separate
+authenticated TCP endpoint and mounts only its token file. The egress
+container and the temporary plain-bridge preflight control get the
+`host.docker.internal:host-gateway` mapping. The isolated agent does not.
+Desktop egress uses UID 10001 because Windows does not expose a POSIX
+supervisor UID, and the host credential directory retains its private ACL.
+
+The Desktop preflight uses Windows interface enumeration and requires the
+plain bridge to connect via the mapped Desktop host. It checks that the
+isolated bridge cannot connect to that address, which the proxy also blocks.
+The Engine floor, internal IPv6-off bridge and other behavioral checks remain
+in force. Linux keeps its A4 path. The fixed relay and exact Host check were
+exercised on Linux with a strict Docker fake and real loopback WebSockets.
+Host-gateway behavior, Windows loopback reachability and token mount
+readability, internal DNS and the full isolation matrix are still unvalidated
+on real Docker Desktop.
+
 ### Implementation order
 
 1. Record this contract, its pure launch helpers, and the proxy message schema.
@@ -316,8 +354,9 @@ control API or mounted into the agent.
    dispatch, presets and audit (3b), then the local image and hardening (3c).
 4. Integrate the real image and run Linux acceptance. From egress A, verify
    that TCP connections to the external-bridge IP of egress B fail on both
-   ports 3128 and 8765. Complete package-manager, Desktop and latency
-   acceptance before enabling proxy mode by default.
+   ports 3128 and 8765. Phase 4b wires package clients and the Desktop relay.
+   Phase 4c owns the full isolation matrix, real-Docker latency and Desktop
+   validation.
 5. Run the Desktop acceptance suite manually from a runbook and record the
    results in Spike A. Unit test the Desktop relay on Linux first.
 

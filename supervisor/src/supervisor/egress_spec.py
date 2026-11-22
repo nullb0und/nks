@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from supervisor.docker_mgr import EGRESS_BIND_ENV, EgressSpec
+from supervisor.egress_contract import DESKTOP_HOST
 
 _TOKEN_MOUNT = "/run/sa-egress/token"
 _SOCKET_MOUNT = "/run/sa-egress/channel.sock"
@@ -47,8 +48,12 @@ def build_egress_spec(
     if socket_path is not None:
         env["SA_EGRESS_SOCKET_PATH"] = _SOCKET_MOUNT
         binds[str(socket_path)] = {"bind": _SOCKET_MOUNT, "mode": "ro"}
+    extra_hosts = {}
     if relay_target is not None:
         host, port = relay_target
+        if host != DESKTOP_HOST or not 1 <= port <= 65535:
+            raise ValueError("Expected the fixed Desktop host and a valid session relay port")
+        extra_hosts[DESKTOP_HOST] = "host-gateway"
         env |= {"SA_RELAY_UPSTREAM_HOST": host, "SA_RELAY_UPSTREAM_PORT": str(port)}
 
     return EgressSpec(
@@ -65,4 +70,5 @@ def build_egress_spec(
         nano_cpus=500_000_000,
         restart_policy={"Name": "no"},
         init=True,
+        extra_hosts=extra_hosts,
     )

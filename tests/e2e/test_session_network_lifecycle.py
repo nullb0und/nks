@@ -673,3 +673,229 @@ async def test_managed_proxy_docker_path(
             and event.get("reason") == "link_lost"
             for event in events
         )
+
+
+_APT_OPTIONS = [
+    "-o",
+    "Dir::State::lists=/workspace/sa-apt/lists",
+    "-o",
+    "Dir::Cache=/workspace/sa-apt/cache",
+    "-o",
+    "Dir::Cache::pkgcache=",
+    "-o",
+    "Dir::Cache::srcpkgcache=",
+    "-o",
+    "Acquire::http::Pipeline-Depth=0",
+    "-o",
+    "Acquire::https::Pipeline-Depth=0",
+    "-o",
+    "Acquire::Retries=0",
+    "-o",
+    "Acquire::http::Timeout=15",
+    "-o",
+    "Acquire::https::Timeout=15",
+]
+
+
+async def package_manager_probes(agent: Any, tool: str) -> None:
+    async def run(cmd: list[str], *, denied: bool = False) -> None:
+        result = await asyncio.to_thread(agent.exec_run, cmd)
+        output = result.output.decode("utf-8", errors="replace")
+        if denied:
+            assert result.exit_code != 0 and "403" in output, output
+        else:
+            assert result.exit_code == 0, output
+
+    if tool == "pip":
+        args = [
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--verbose",
+            "--no-cache-dir",
+            "--no-deps",
+            "--only-binary=:all:",
+            "--retries",
+            "0",
+            "--timeout",
+            "10",
+        ]
+        await run(
+            args
+            + ["--index-url", "https://pypi.org/simple", "--target", "/workspace/pip", "idna==3.10"]
+        )
+        await run(["test", "-f", "/workspace/pip/idna-3.10.dist-info/METADATA"])
+        await run(
+            args
+            + [
+                "--index-url",
+                "https://example.com/simple",
+                "--target",
+                "/workspace/pip-denied",
+                "idna==3.10",
+            ],
+            denied=True,
+        )
+    elif tool == "npm":
+        args = [
+            "npm",
+            "install",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--fetch-retries=0",
+            "--fetch-timeout=10000",
+        ]
+        await run(["mkdir", "-p", "/workspace/npm", "/workspace/npm-denied"])
+        await run(args + ["--prefix", "/workspace/npm", "is-number@7.0.0"])
+        await run(["test", "-f", "/workspace/npm/node_modules/is-number/package.json"])
+        await run(
+            args
+            + [
+                "--prefix",
+                "/workspace/npm-denied",
+                "--registry=https://example.com",
+                "is-number@7.0.0",
+            ],
+            denied=True,
+        )
+    else:
+        await run(
+            [
+                "mkdir",
+                "-p",
+                "/workspace/sa-apt/lists/partial",
+                "/workspace/sa-apt/cache/archives/partial",
+            ]
+        )
+        args = ["apt-get", "update", "--error-on=any", *_APT_OPTIONS]
+        await run(args)
+        await run(
+            [
+                "sh",
+                "-c",
+                "printf '%s\n' 'deb https://example.com/debian stable main' "
+                "> /workspace/sa-apt/denied.list",
+            ]
+        )
+        await run(
+            args
+            + [
+                "-o",
+                "Dir::Etc::sourcelist=/workspace/sa-apt/denied.list",
+                "-o",
+                "Dir::Etc::sourceparts=-",
+            ],
+            denied=True,
+        )
+
+
+def package_audit_complete(trail: Path, hosts: tuple[str, ...]) -> bool:
+    events = [
+        json.loads(row)["event"]
+        for row in trail.read_bytes().splitlines(keepends=True)
+        if row.endswith(b"\n")
+    ]
+    verdicts = [event for event in events if event["type"] == "policy.verdict"]
+    admissions = [event for event in events if event["type"] == "net.admission"]
+    closes = {
+        event["connection_id"]
+        for event in events
+        if event["type"] == "net.close"
+        and not event.get("interrupted")
+        and event["bytes_up"] > 0
+        and event["bytes_down"] > 0
+    }
+    for host in hosts:
+        approved = {
+            event["payload"]["connection_id"]
+            for event in verdicts
+            if event["allow"] and event["payload"]["host"] == host
+        }
+        if not any(
+            event["dest_host"] == host and event["connection_id"] in approved & closes
+            for event in admissions
+        ):
+            return False
+    return any(
+        not event["allow"] and event["payload"]["host"] == "example.com" for event in verdicts
+    )
+
+
+@pytest.mark.docker
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "image_id", "hosts"),
+    [
+        ("pip", "ubuntu-python", ("pypi.org", "files.pythonhosted.org")),
+        ("npm", "node", ("registry.npmjs.org",)),
+        ("apt", "ubuntu-python", ("snapshot.ubuntu.com",)),
+        ("apt", "build-tools", ("snapshot.ubuntu.com",)),
+        ("apt", "node", ("deb.debian.org",)),
+    ],
+)
+async def test_package_managers_through_managed_proxy(
+    network_rig: NetworkRig, tmp_path: Path, tool: str, image_id: str, hosts: tuple[str, ...]
+) -> None:
+    if os.environ.get("SA_NETWORK_TEST_ONLINE") != "1":
+        pytest.skip("Set SA_NETWORK_TEST_ONLINE=1 for real package-manager egress")
+    image = os.environ.get("SA_EGRESS_TEST_IMAGE")
+    expected = os.environ.get("SA_EGRESS_TEST_IMAGE_ID")
+    if not image or not expected:
+        pytest.skip("Set SA_EGRESS_TEST_IMAGE and SA_EGRESS_TEST_IMAGE_ID to the built image")
+    assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Use a new run ID"
+    assert os.getuid() != 0, "Run as the normal non-root supervisor user"
+    rig = network_rig
+    audit_root = tmp_path / "audit"
+    launch = RuntimeLaunch(
+        rig.runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode="proxy",
+        egress_image=image,
+        expected_image_id=expected,
+    )
+    app = create_app(
+        "control", docker_manager=rig.manager, runtime_launch=launch, audit_root=audit_root
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        created = await client.post(
+            "/sessions",
+            json={"policy_ref": "balanced", "image_id": image_id, "read_only": True},
+        )
+        assert created.status_code == 201, created.text
+        session = UUID(created.json()["id"])
+        url = f"/sessions/{session}"
+        started = await client.post(url + "/start")
+        assert started.status_code == 200, started.text
+        role = app.state.egress_channels[session]
+        async with asyncio.timeout(8):
+            while role._peer is None:
+                await asyncio.sleep(0.05)
+        agent_id = (await client.get(url + "/container")).json()["id"]
+        agent = await asyncio.to_thread(rig.docker.containers.get, agent_id)
+        assert agent.attrs["HostConfig"]["ReadonlyRootfs"]
+        assert agent.attrs["Config"]["User"] == "10001:10001"
+        await package_manager_probes(agent, tool)
+        trail = audit_root / "sessions" / str(session) / "audit.jsonl"
+        try:
+            async with asyncio.timeout(5):
+                while not package_audit_complete(trail, hosts):
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            pytest.fail(f"Missing correlated package-manager audit records for {hosts} in {trail}")
+        stopped = await client.post(url + "/stop")
+        assert stopped.status_code == 200, stopped.text
+        assert not (rig.manager.state_dir / "eg" / session.hex[:16]).exists()
+    assert verify(trail, anchor=True).valid

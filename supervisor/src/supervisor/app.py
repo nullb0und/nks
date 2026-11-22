@@ -44,6 +44,7 @@ from supervisor.docker_mgr import (
     RuntimeLaunch,
 )
 from supervisor.egress_channel import EgressChannel, EgressChannelConfig, cleanup_egress_credentials
+from supervisor.egress_contract import DESKTOP_HOST
 from supervisor.egress_restart import RestartBudget
 from supervisor.egress_spec import build_egress_spec
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
@@ -165,8 +166,11 @@ def create_app(
     if runtime_mock and model_proxy is not None:
         raise ValueError("The model mock and gateway proxy are mutually exclusive")
     managed_proxy = runtime_launch is not None and runtime_launch.egress_mode == "proxy"
+    desktop_proxy = bool(managed_proxy and runtime_launch and runtime_launch.desktop_proxy)
     if managed_proxy and docker_manager is not None and egress_config is None:
-        egress_config = EgressChannelConfig(docker_manager.state_dir / "eg")
+        egress_config = EgressChannelConfig(
+            docker_manager.state_dir / "eg", use_unix_socket=not desktop_proxy
+        )
     if egress_config is not None and runtime_launch is not None:
         credentials = egress_config.credentials_root.resolve()
         mount = runtime_launch.runtime_dir.resolve()
@@ -181,6 +185,7 @@ def create_app(
     runtime = RuntimeV0(enabled=runtime_mock)
     channels: dict[UUID, set[WebSocket]] = {}
     listeners: dict[UUID, SessionListener] = {}
+    relay_authorities: dict[UUID, str] = {}
     used_ports: set[int] = set()
     containers: dict[UUID, str] = {}
     unsettled_containers: set[UUID] = set()
@@ -359,7 +364,9 @@ def create_app(
                 image_digest=image_digest,
             )
 
-    async def start_egress_role(session_id: UUID, explicit_policy: bool) -> EgressSpec | None:
+    async def start_egress_role(
+        session_id: UUID, explicit_policy: bool, runtime_port: int
+    ) -> EgressSpec | None:
         if egress_config is None:
             return None
         holder = policy_holders.get(session_id) if explicit_policy else None
@@ -388,30 +395,35 @@ def create_app(
         return build_egress_spec(
             image=runtime_launch.egress_image,
             expected_image_id=runtime_launch.expected_image_id,
-            user=f"{os.getuid()}:{os.getgid()}",
+            user="10001:10001" if desktop_proxy else f"{os.getuid()}:{os.getgid()}",
             # Docker picks the subnet and substitutes its reserved address when creating egress.
             bind_ip=IPv4Address("127.0.0.1"),
             session_id=session_id,
             token_path=endpoint.token_file,
             channel_url=endpoint.url,
             socket_path=endpoint.socket_path,
+            relay_target=(DESKTOP_HOST, runtime_port) if desktop_proxy else None,
         )
 
     def verify_proxy_config() -> None:
         if not managed_proxy:
             return
         assert runtime_launch is not None
-        if sys.platform != "linux" or runtime_launch.channel_socket is None:
-            message = "Proxy mode requires native Linux and the agent's A4 Unix socket."
-        elif egress_config is None or not egress_config.use_unix_socket:
-            message = "Proxy mode requires a private Unix socket for the egress role."
+        if desktop_proxy and runtime_launch.channel_socket is not None:
+            message = "Desktop proxy mode requires the agent's fixed TCP relay."
+        elif not desktop_proxy and (
+            sys.platform != "linux" or runtime_launch.channel_socket is None
+        ):
+            message = "Proxy mode requires native Linux with A4 or the Windows Desktop relay."
+        elif egress_config is None or egress_config.use_unix_socket == desktop_proxy:
+            message = "The proxy-role listener transport does not match the launch platform."
         elif not runtime_launch.egress_image or not runtime_launch.expected_image_id:
             message = (
                 "Proxy mode requires both an egress image reference and its expected SHA-256 ID."
             )
         elif not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_launch.expected_image_id):
             message = "The expected egress image ID must be a SHA-256 image ID."
-        elif os.getuid() == 0:
+        elif not desktop_proxy and os.getuid() == 0:
             message = "Proxy mode requires a non-root supervisor for private credential mounts."
         elif audit_root is None:
             message = "Proxy mode requires a configured audit directory."
@@ -425,7 +437,11 @@ def create_app(
         if docker_manager is not None:
             try:
                 await asyncio.to_thread(docker_manager.cleanup_orphans)
-                if managed_proxy and egress_config is not None and sys.platform == "linux":
+                if (
+                    managed_proxy
+                    and egress_config is not None
+                    and (desktop_proxy or sys.platform == "linux")
+                ):
                     try:
                         await asyncio.to_thread(
                             cleanup_egress_credentials, egress_config.credentials_root
@@ -753,7 +769,7 @@ def create_app(
                             docker_manager.local_image_digest, image.image
                         )
                         await open_audit(created, selected_snapshot, image_digest)
-                        spec = await start_egress_role(session_id, explicit_policy)
+                        spec = await start_egress_role(session_id, explicit_policy, listener.port)
                         creation = asyncio.create_task(
                             asyncio.to_thread(
                                 docker_manager.create, config, egress=spec, managed_proxy=True
@@ -765,6 +781,10 @@ def create_app(
                             with suppress(Exception):
                                 containers[session_id] = await creation
                             raise
+                        if desktop_proxy:
+                            relay_authorities[session_id] = await asyncio.to_thread(
+                                docker_manager.agent_relay_authority, containers[session_id]
+                            )
                     else:
                         containers[session_id] = await asyncio.to_thread(
                             docker_manager.create, config
@@ -782,7 +802,7 @@ def create_app(
                     )
                 if not managed_proxy:
                     await open_audit(created, selected_snapshot, image_digest)
-                    await start_egress_role(session_id, explicit_policy)
+                    await start_egress_role(session_id, explicit_policy, listener.port)
                 role = egress_channels.get(session_id)
                 if (
                     launch is not None
@@ -810,6 +830,7 @@ def create_app(
                 if reload_service is not None:
                     reload_services.pop(session_id, None)
                     await reload_service.stop()
+                relay_authorities.pop(session_id, None)
                 policy_holders.pop(session_id, None)
                 if (failed_role := egress_channels.pop(session_id, None)) is not None:
                     await failed_role.close()
@@ -867,6 +888,7 @@ def create_app(
                     finish_chat(session_id)
                 if stopping:
                     listener = listeners.pop(session_id, None)
+                    relay_authorities.pop(session_id, None)
                     await stop_monitor(session_id)
                     if (role := egress_channels.pop(session_id, None)) is not None:
                         await role.close()
@@ -882,6 +904,7 @@ def create_app(
                     except DockerFailure:
                         manager.transition(session_id, "stop")
                         listener = listeners.pop(session_id, None)
+                        relay_authorities.pop(session_id, None)
                         await stop_monitor(session_id)
                         if (failed_role := egress_channels.pop(session_id, None)) is not None:
                             await failed_role.close()
@@ -1163,12 +1186,18 @@ def create_app(
             else (2 if SUBPROTOCOL in offered_protocols else 1)
         )
         managed_runtime = version >= 2
-        if (
-            websocket.headers.get("origin") is not None
-            or not expected_host(
+        relay_host = relay_authorities.get(session_id)
+        valid_host = (
+            websocket.headers.getlist("host") == [relay_host]
+            if relay_host is not None
+            else expected_host(
                 websocket.scope,
                 {f"host.docker.internal:{listener.port}" for listener in listeners.values()},
             )
+        )
+        if (
+            websocket.headers.get("origin") is not None
+            or not valid_host
             or websocket.scope.get("query_string")
             or len(websocket.headers.getlist("authorization")) != 1
             or scheme.lower() != "bearer"
@@ -1444,14 +1473,20 @@ def create_app(
                             "net.connect",
                         }:
                             holder = policy_holders.get(session_id)
+                            egress = egress_channels.get(session_id) if managed_proxy else None
+                            network_tool = kind == "net.connect" and egress is not None
+                            snapshot = holder.get() if holder is not None else None
+                            if network_tool and egress is not None:
+                                snapshot = egress.snapshot()
                             verdict = await request_handler.handle(
                                 str(session_id),
                                 message,
-                                holder.get() if holder is not None else None,
+                                snapshot,
                                 audit_writer=audits.get(session_id),
                                 audit_required=audit_root is not None,
                                 running=manager.get(session_id).state == "running",
                                 schema_version=version,
+                                proxy_network=network_tool,
                             )
                             if verdict is not None:
                                 await websocket.send_json(

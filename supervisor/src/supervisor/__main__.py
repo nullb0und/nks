@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import socket
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -89,6 +90,7 @@ def main() -> None:
                 egress_mode=args.egress_mode,
                 egress_image=args.egress_image,
                 expected_image_id=args.egress_image_id,
+                desktop_proxy=sys.platform == "win32" and args.egress_mode == "proxy",
             )
         app = create_app(
             token,

@@ -22,6 +22,18 @@ from time import monotonic
 
 mode, port, *addresses = sys.argv[1:]
 port = int(port)
+if mode == "desktop-control":
+    try:
+        desktop_addresses = sorted({
+            entry[4][0]
+            for entry in socket.getaddrinfo(
+                "host.docker.internal", port, socket.AF_INET, socket.SOCK_STREAM
+            )
+        })
+    except OSError:
+        sys.exit(16)
+    print(json.dumps({"desktop_gateways": desktop_addresses}), flush=True)
+    addresses = list(dict.fromkeys(addresses + desktop_addresses))
 
 def probe(protocol, address, target_port, action, success):
     started = monotonic()
@@ -50,6 +62,11 @@ outcomes = [
     probe("tcp", address, port, lambda: connect(address), "connected")[0]
     for address in addresses
 ]
+if mode == "desktop-control":
+    sys.exit(0 if any(
+        outcome == "connected" and address in desktop_addresses
+        for address, outcome in zip(addresses, outcomes)
+    ) else 10)
 if mode == "control":
     sys.exit(0 if "connected" in outcomes else 10)
 with open("/proc/net/route") as routes:
@@ -88,6 +105,7 @@ PROBE_FAILURES = {
     13: "Isolation preflight failed: the isolated container can send external UDP.",
     14: "Isolation preflight failed: the isolated container can send external ICMP.",
     15: "Isolation preflight inconclusive: no unreachable route error from UDP/ICMP.",
+    16: "Isolation preflight inconclusive: cannot resolve the Desktop host mapping.",
 }
 
 
@@ -183,5 +201,42 @@ def host_addresses() -> tuple[IPv4Address | IPv6Address, ...]:
             for interface in json.loads(output)
             for info in interface["addr_info"]
             if not (address := ip_address(info["local"])).is_loopback
+        )
+    )
+
+
+def desktop_gateways(output: bytes) -> tuple[IPv4Address, ...]:
+    """Read only the fixed Desktop control's leading address record."""
+    try:
+        header = json.loads(output.split(b"\n", 1)[0])
+        items = header["desktop_gateways"]
+        if not isinstance(items, list) or not 1 <= len(items) <= 16:
+            return ()
+        if any(not isinstance(item, str) for item in items):
+            return ()
+        addresses = tuple(dict.fromkeys(IPv4Address(item) for item in items))
+        return () if any(ip.is_loopback or ip.is_unspecified for ip in addresses) else addresses
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return ()
+
+
+def desktop_host_addresses() -> tuple[IPv4Address | IPv6Address, ...]:
+    """Read Windows interface addresses without assuming Linux's iproute2."""
+    output = subprocess.check_output(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-NetIPAddress | Select-Object -ExpandProperty IPAddress",
+        ],
+        timeout=5,
+    )
+    return tuple(
+        dict.fromkeys(
+            address
+            for line in output.decode("ascii").splitlines()
+            if line.strip()
+            and not (address := ip_address(line.strip().split("%", 1)[0])).is_loopback
         )
     )

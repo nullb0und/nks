@@ -33,8 +33,9 @@ from supervisor.docker_mgr import (
 )
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
+    agent_proxy_environment,
     egress_address,
-    proxy_environment,
+    relay_authority,
     session_network_labels,
     session_network_name,
 )
@@ -46,7 +47,14 @@ from supervisor.egress_preflight import (
     probe_results,
 )
 from supervisor.egress_restart import RestartBudget
+from supervisor.egress_spec import build_egress_spec
+from supervisor.runtime_v0 import MODEL_SUBPROTOCOL, envelope
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
+from websockets.typing import Subprotocol
 
+from egress.relay import ChannelRelay
+from egress.settings import RelaySettings
 from supervisor import app as app_module
 from supervisor import docker_mgr
 
@@ -135,10 +143,14 @@ class FakeContainer:
         status = self.attrs["State"]["ExitCode"]
         custom = self.db.probe_observations.get(mode, {})
         default: tuple[str, int | None]
-        if mode == "control":
+        if mode in {"control", "desktop-control"}:
             default = ("timed out", None) if status == 10 else ("connected", None)
         else:
             default = ("connected", None) if status == 12 else ("error", errno.ENETUNREACH)
+        header = b""
+        if mode == "desktop-control":
+            header = b'{"desktop_gateways":["192.0.2.77"]}\n'
+            targets = [*targets, "192.0.2.77"]
         rows = [
             ["tcp", target, int(port), *custom.get(target, default), 12.345] for target in targets
         ]
@@ -149,7 +161,11 @@ class FakeContainer:
                     ["icmp", "1.1.1.1", None, "error", errno.ENETUNREACH, 2.5],
                 ]
             )
-        return ("\n".join(json.dumps(row) for row in rows) + "\n").encode() + self.db.probe_noise
+        return (
+            header
+            + ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
+            + self.db.probe_noise
+        )
 
     def reload(self) -> None:
         if self.role == "egress" and self.attrs["Config"]["Healthcheck"]:
@@ -326,7 +342,13 @@ class FakeDocker:
             assert opts["entrypoint"] == ["python3", "-c"]
             assert opts["labels"]["sa.managed"] == "1" and opts["labels"]["sa.test"]
             assert opts["host_config"]["read_only"] and opts["host_config"]["cap_drop"] == ["ALL"]
-            assert probe in {"control", "isolated"} and 1 <= int(port) <= 65535
+            assert probe in {"control", "desktop-control", "isolated"} and 1 <= int(port) <= 65535
+            if probe == "desktop-control":
+                assert opts["host_config"]["extra_hosts"] == {
+                    "host.docker.internal": "host-gateway"
+                }
+            else:
+                assert "extra_hosts" not in opts["host_config"]
             assert {"172.17.0.1", "172.26.0.1", "172.27.0.1", "192.0.2.42"} <= set(targets)
             for target in targets:
                 IPv4Address(target)
@@ -1001,7 +1023,7 @@ async def test_proxy_managed_api_credentials_are_scoped_and_cleaned(
         agent = next(item for item in db.container_data.values() if item.role == "agent")
         args = agent.args
         address = IPv4Address(egress.args["environment"][EGRESS_BIND_ENV])
-        assert args["environment"] == proxy_environment(address)
+        assert args["environment"] == agent_proxy_environment(address, "saw/ubuntu-python:1.0.0")
         assert args["host_config"]["network_mode"] == session_network_name(session)
         mounts = args["host_config"]["binds"]
         assert str(token) not in mounts and str(egress_socket) not in mounts
@@ -1280,3 +1302,153 @@ def test_real_probe_continues_after_success_and_records_refusals() -> None:
     assert [result.outcome for result in results] == ["connected", "refused"]
     assert results[1].errno == errno.ECONNREFUSED
     assert all(item.elapsed_ms >= 0 for item in results)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="Desktop wiring exercised on Linux")
+async def test_desktop_agent_uses_only_the_fixed_relay_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    monkeypatch.setattr(
+        docker_mgr,
+        "desktop_host_addresses",
+        lambda: (IPv4Address("192.0.2.42"), IPv6Address("2001:db8::1")),
+    )
+    mgr = manager(tmp_path, db)
+    launch = RuntimeLaunch(
+        config(tmp_path).runtime_dir,
+        "ws://host.docker.internal",
+        egress_mode="proxy",
+        egress_image=SPEC.image,
+        expected_image_id=SPEC.expected_image_id,
+        desktop_proxy=True,
+    )
+    app = create_app(
+        "control", docker_manager=mgr, runtime_launch=launch, audit_root=tmp_path / "a"
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        created = await client.post(
+            "/sessions", json={"policy_ref": "balanced", "image_id": "node"}
+        )
+        assert created.status_code == 201, created.text
+        session = UUID(created.json()["id"])
+        token = created.json()["runtime_token"]
+        runtime_port = created.json()["runtime_port"]
+        peer = next(item for item in db.container_data.values() if item.role == "egress")
+        agent = next(item for item in db.container_data.values() if item.role == "agent")
+        assert agent.networks == {db.get_network(session_network_name(session)).id}
+        assert len(peer.networks) == 2
+        env = peer.args["environment"]
+        address = IPv4Address(env[EGRESS_BIND_ENV])
+        assert env["SA_RELAY_UPSTREAM_HOST"] == "host.docker.internal"
+        assert env["SA_RELAY_UPSTREAM_PORT"] == str(runtime_port)
+        assert env["SA_EGRESS_CHANNEL_URL"].startswith("ws://host.docker.internal:")
+        assert "SA_EGRESS_SOCKET_PATH" not in env
+        assert "192.0.2.77/32" in env["SA_EGRESS_BLOCKED_NETWORKS"].split(",")
+        assert not agent.args["host_config"]["extra_hosts"]
+        assert peer.args["host_config"]["extra_hosts"] == {"host.docker.internal": "host-gateway"}
+        assert all(not item.args["host_config"].get("port_bindings") for item in (agent, peer))
+        assert all(not item.args.get("ports") for item in (agent, peer))
+        assert agent.args["environment"] == agent_proxy_environment(address, "saw/node:1.0.0")
+        credentials = mgr.state_dir / "eg" / session.hex[:16]
+        proxy_token = (credentials / "t").read_text()
+        assert proxy_token != token and proxy_token not in created.text
+        assert {mount["bind"] for mount in agent.args["host_config"]["binds"].values()} == {
+            "/run/sa/token",
+            "/run/sa/config.json",
+            "/opt/sa/runtime",
+            "/workspace",
+        }
+        assert set(peer.args["host_config"]["binds"]) == {str(credentials / "t")}
+        config_data = json.loads((mgr.state_dir / str(session) / "config.json").read_text())
+        authority = relay_authority(address)
+        assert config_data == {
+            "session": str(session),
+            "channel_url": f"ws://{authority}/sessions/{session}/ws",
+        }
+        start = await client.post(f"/sessions/{session}/start")
+        assert start.status_code == 200, start.text
+
+        relay = ChannelRelay(
+            RelaySettings(IPv4Address("127.0.0.1"), "127.0.0.1", runtime_port, port=0)
+        )
+        server = await relay.start()
+        proxy_port = server.sockets[0].getsockname()[1]
+        try:
+            for host, supplied in [
+                (f"localhost:{runtime_port}", token),
+                (f"host.docker.internal:{runtime_port}", token),
+                (f"{address}:8766", token),
+                (authority, proxy_token),
+            ]:
+                with pytest.raises(InvalidStatus) as error:
+                    async with connect(
+                        f"ws://{host}/sessions/{session}/ws",
+                        host="127.0.0.1",
+                        port=proxy_port,
+                        proxy=None,
+                        additional_headers={"Authorization": f"Bearer {supplied}"},
+                        subprotocols=[Subprotocol(MODEL_SUBPROTOCOL)],
+                    ):
+                        pytest.fail("The endpoint accepted a wrong authority or token")
+                assert error.value.response.status_code == 403
+            async with connect(
+                config_data["channel_url"],
+                host="127.0.0.1",
+                port=proxy_port,
+                proxy=None,
+                additional_headers={"Authorization": f"Bearer {token}"},
+                subprotocols=[Subprotocol(MODEL_SUBPROTOCOL)],
+            ) as ws:
+                for host, expected in [("pypi.org", True), ("example.com", False)]:
+                    await ws.send(
+                        json.dumps(
+                            envelope(
+                                session,
+                                "net.connect",
+                                {"host": host, "port": 443, "protocol": "tcp"},
+                                version=4,
+                            )
+                        )
+                    )
+                    reply = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                    assert reply["type"] == "verdict" and reply["payload"]["allow"] is expected
+        finally:
+            await relay.close()
+        assert (await client.post(f"/sessions/{session}/stop")).status_code == 200
+        assert not credentials.exists()
+
+
+def test_desktop_preflight_requires_the_mapped_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0]
+    db.probe_observations["desktop-control"] = {"192.0.2.77": ("refused", errno.ECONNREFUSED)}
+    monkeypatch.setattr(docker_mgr, "desktop_host_addresses", lambda: (IPv4Address("192.0.2.42"),))
+    mgr = manager(tmp_path, db)
+    sid = uuid4()
+    spec = build_egress_spec(
+        image=SPEC.image,
+        expected_image_id=SPEC.expected_image_id,
+        user="10001:10001",
+        bind_ip=IPv4Address("127.0.0.1"),
+        session_id=sid,
+        token_path=tmp_path / "t",
+        channel_url=f"ws://host.docker.internal:80/sessions/{sid}/egress",
+        relay_target=("host.docker.internal", 80),
+    )
+    with pytest.raises(DockerFailure, match="via the Desktop host mapping"):
+        mgr.preflight(spec)
+    assert not db.container_data
+    assert {net.name for net in db.network_data.values()} == {"bridge"}
