@@ -277,6 +277,14 @@ class EgressSpec:
     tmpfs: dict[str, str] = field(default_factory=dict)
     healthcheck: dict[str, Any] | None = None
     ready_timeout: float = 10.0
+    binds: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
+    cap_drop: tuple[str, ...] = field(default=("ALL",), init=False)
+    security_opt: tuple[str, ...] = field(default=("no-new-privileges:true",), init=False)
+    pids_limit: int | None = None
+    mem_limit: int | None = None
+    nano_cpus: int | None = None
+    restart_policy: dict[str, str] = field(default_factory=dict)
+    init: bool | None = None
 
 
 @dataclass
@@ -534,9 +542,16 @@ class DockerManager:
         host = self.client.api.create_host_config(
             network_mode=name,
             read_only=spec.read_only,
-            cap_drop=["ALL"],
-            security_opt=["no-new-privileges:true"],
+            cap_drop=list(spec.cap_drop),
+            security_opt=list(spec.security_opt),
             tmpfs=spec.tmpfs,
+            binds=spec.binds or None,
+            pids_limit=spec.pids_limit,
+            mem_limit=spec.mem_limit,
+            memswap_limit=spec.mem_limit,
+            nano_cpus=spec.nano_cpus,
+            restart_policy=spec.restart_policy or None,
+            init=spec.init,
         )
         endpoint = self.client.api.create_endpoint_config(ipv4_address=address)
         response = self.client.api.create_container(

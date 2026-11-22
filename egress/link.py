@@ -118,6 +118,11 @@ class WebSocketLink:
         if self._peer is not None:
             await self._loss.wait()
 
+    async def wait_stopped(self) -> None:
+        if self._task is None:
+            raise LinkError("Egress WebSocket link is not started")
+        await asyncio.shield(self._task)
+
     async def close(self) -> None:
         if self._task is not None:
             self._task.cancel()

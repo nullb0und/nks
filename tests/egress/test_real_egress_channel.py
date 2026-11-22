@@ -3,9 +3,11 @@
 import asyncio
 import json
 import os
+import socket
 import stat
 import sys
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncIterator, Mapping, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,15 +18,20 @@ from uuid import UUID
 import httpx2
 import pytest
 from fastapi import FastAPI
+from starlette.websockets import WebSocket
 from supervisor.app import create_app
-from supervisor.audit import verify
+from supervisor.audit import AuditWriter, verify
 from supervisor.egress_channel import EgressChannelConfig, EgressEndpoint
 from supervisor.policy.locations import PolicyLocations
+from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import envelope
 from test_proxy import LOOPBACK, FakeResolver, eof, eventually, listen, port_of, shut, tls_hello
-from websockets.asyncio.client import connect
+from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
+from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
 
+from egress import proxy as proxy_module
+from egress.http import Request, read_request
 from egress.link import WebSocketLink
 from egress.proxy import Proxy, dial_ipv4
 from egress.settings import ProxySettings
@@ -426,28 +433,213 @@ async def test_session_stop_records_interrupted_admission(tmp_path: Path) -> Non
         assert verify(session.trail, anchor=True).valid
 
 
-async def test_real_link_cached_admission_microbenchmark(tmp_path: Path) -> None:
-    async with supervisor(tmp_path) as control, listen(origin) as upstream:
+@pytest.mark.parametrize("transport", ["tcp", "unix"])
+async def test_real_link_cached_admission_microbenchmark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """Measure from HTTP CONNECT header write to reading HTTP 200, excluding TCP setup
+    and TLS. Use 30 warm-ups and 320 serialized requests with real queue acknowledgments.
+    """
+    if transport == "unix" and os.name == "nt":
+        pytest.skip("Native Linux egress Unix socket")
+
+    stamps: dict[str, float] = {}
+    checked_sockets: dict[str, int] = {}
+    counts: Counter[str] = Counter()
+    tracking = False
+    request_bytes = b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org\r\n\r\n"
+
+    def mark(name: str) -> None:
+        if tracking:
+            stamps[name] = perf_counter()
+
+    def check_nodelay(name: str, carrier: Any) -> None:
+        sock = carrier.get_extra_info("socket")
+        if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+            checked_sockets[name] = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+
+    write = asyncio.StreamWriter.write
+
+    def traced_write(self: asyncio.StreamWriter, data: bytes) -> None:
+        if tracking and data == request_bytes:
+            check_nodelay("test_client", self)
+            counts["request_writes"] += 1
+            mark("client_write")
+        elif tracking and data == b"HTTP/1.1 200 Connection Established\r\n\r\n":
+            check_nodelay("proxy_client_stream", self)
+            counts["response_writes"] += 1
+            mark("200_write")
+        write(self, data)
+
+    async def traced_parse(reader: asyncio.StreamReader) -> Request:
+        request = await read_request(reader)
+        mark("parsed")
+        return request
+
+    link_send = WebSocketLink._send
+    link_receive = WebSocketLink._receive
+
+    async def traced_link_send(self: WebSocketLink, message: dict[str, Any]) -> None:
+        if message["type"] == "net.admission":
+            assert self._peer is not None
+            check_nodelay("egress_websocket", self._peer.transport)
+            mark("link_send")
+        await link_send(self, message)
+
+    async def traced_link_receive(
+        self: WebSocketLink, peer: ClientConnection, frame: str | bytes
+    ) -> None:
+        await link_receive(self, peer, frame)
+        if (
+            tracking
+            and isinstance(frame, str)
+            and "net.audit.ack" in frame
+            and "ack_send" in stamps
+            and json.loads(frame)["payload"]["id"] == stamps_id[0]
+        ):
+            mark("proxy_receive")
+
+    def traced_receive_marker(message: dict[str, Any]) -> None:
+        if tracking and message["type"] == "net.admission":
+            stamps_id[0] = message["id"]
+            mark("supervisor_validated")
+
+    receive = WebSocket.receive
+
+    async def traced_receive(self: WebSocket) -> MutableMapping[str, Any]:
+        message = await receive(self)
+        frame = message.get("text")
+        if tracking and isinstance(frame, str) and '"type":"net.admission"' in frame:
+            mark("supervisor_receive")
+        return message
+
+    stamps_id = [""]
+    dispatch = egress_channel.EgressChannel._dispatch
+
+    async def traced_dispatch(
+        self: egress_channel.EgressChannel, peer: WebSocket, message: dict[str, Any]
+    ) -> None:
+        traced_receive_marker(message)
+        if tracking and message["type"] == "net.admission":
+            counts["flush_pending"] += bool(self._flushes)
+        await dispatch(self, peer, message)
+
+    handle = RequestHandler.handle
+
+    async def traced_handle(self: RequestHandler, *args: Any, **kwargs: Any) -> Any:
+        if tracking:
+            counts["verdict_handler"] += 1
+        return await handle(self, *args, **kwargs)
+
+    enqueue = AuditWriter.record_batch
+
+    def traced_enqueue(self: AuditWriter, events: Sequence[Mapping[str, Any]]) -> None:
+        enqueue(self, events)
+        if any(event["type"] == "net.admission" for event in events):
+            mark("queue_accept")
+
+    send_json = WebSocket.send_json
+
+    async def traced_send_json(self: WebSocket, data: Any, mode: str = "text") -> None:
+        if tracking and data["type"] == "net.audit.ack" and data["payload"]["id"] == stamps_id[0]:
+            mark("ack_send")
+        await send_json(self, data, mode=mode)
+
+    connection_made = WebSocketProtocol.connection_made
+
+    def traced_connection_made(self: WebSocketProtocol, carrier: asyncio.Transport) -> None:
+        connection_made(self, carrier)
+        check_nodelay("supervisor_websocket", carrier)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "write", traced_write)
+    monkeypatch.setattr(proxy_module, "read_request", traced_parse)
+    monkeypatch.setattr(WebSocketLink, "_send", traced_link_send)
+    monkeypatch.setattr(WebSocketLink, "_receive", traced_link_receive)
+    monkeypatch.setattr(egress_channel.EgressChannel, "_dispatch", traced_dispatch)
+    monkeypatch.setattr(RequestHandler, "handle", traced_handle)
+    monkeypatch.setattr(AuditWriter, "record_batch", traced_enqueue)
+    monkeypatch.setattr(WebSocket, "receive", traced_receive)
+    monkeypatch.setattr(WebSocket, "send_json", traced_send_json)
+    monkeypatch.setattr(WebSocketProtocol, "connection_made", traced_connection_made)
+
+    boundaries = (
+        "client_write",
+        "parsed",
+        "link_send",
+        "supervisor_receive",
+        "supervisor_validated",
+        "queue_accept",
+        "ack_send",
+        "proxy_receive",
+        "200_write",
+        "client_read",
+    )
+    samples: dict[str, list[float]] = {}
+    loop_delays: list[float] = []
+    loop = asyncio.get_running_loop()
+
+    async def heartbeat() -> None:
+        while True:
+            due = loop.time() + 0.005
+            await asyncio.sleep(0.005)
+            if tracking:
+                loop_delays.append((loop.time() - due) * 1000)
+
+    async with (
+        supervisor(tmp_path, unix=transport == "unix") as control,
+        listen(origin) as upstream,
+    ):
         session = await control.session()
         async with (
             real_link(session.endpoint) as link,
             real_proxy(session.endpoint, link, upstream) as port,
         ):
+            assert link._peer is not None and not link._peer.protocol.extensions
             await admitted(port)
-            samples = []
-            for _ in range(100):
-                reader, writer = await asyncio.open_connection(str(LOOPBACK), port)
-                start = perf_counter()
-                writer.write(b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org\r\n\r\n")
-                status = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
-                assert status.startswith(b"HTTP/1.1 200 ")
-                samples.append((perf_counter() - start) * 1000)
-                await shut(writer)
-            print(f"cached real-link admission p95={sorted(samples)[94]:.3f} ms (n=100)")
+            task = asyncio.create_task(heartbeat())
+            try:
+                for index in range(350):
+                    tracking = index >= 30
+                    stamps.clear()
+                    reader, writer = await asyncio.open_connection(str(LOOPBACK), port)
+                    writer.write(request_bytes)
+                    status = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+                    mark("client_read")
+                    assert status.startswith(b"HTTP/1.1 200 ")
+                    if tracking:
+                        for before, after in zip(boundaries, boundaries[1:], strict=False):
+                            samples.setdefault(f"{before} -> {after}", []).append(
+                                (stamps[after] - stamps[before]) * 1000
+                            )
+                        samples.setdefault("total", []).append(
+                            (stamps["client_read"] - stamps["client_write"]) * 1000
+                        )
+                    # Drain the previous transaction before timing the next one.
+                    writer.write(HELLO)
+                    writer.write_eof()
+                    assert await eof(reader) == REPLY
+                    await shut(writer)
+            finally:
+                tracking = False
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         await session.stop()
         assert len(session.records("policy.verdict")) == 1
-        assert sum(record["cached"] for record in session.records("net.admission")) == 100
+        assert sum(record["cached"] for record in session.records("net.admission")) == 350
         assert verify(session.trail, anchor=True).valid
+
+    print(f"Cached {transport} admission (ms; n=320, warm-up=30)")
+    for stage, observations in (samples | {"event_loop_5ms_lag": loop_delays}).items():
+        values = sorted(observations)
+        if values:
+            p50, p95 = values[(len(values) - 1) // 2], values[len(values) * 95 // 100 - 1]
+            print(f"{stage:36} p50={p50:.3f} p95={p95:.3f}")
+    print(f"TCP_NODELAY={checked_sockets}, counts={dict(counts)}")
+    assert counts == {"request_writes": 320, "response_writes": 320, "flush_pending": 0}
+    expected = {"test_client": 1, "proxy_client_stream": 1}
+    if transport == "tcp":
+        expected |= {"egress_websocket": 1, "supervisor_websocket": 1}
+    assert checked_sockets == expected
 
 
 @asynccontextmanager

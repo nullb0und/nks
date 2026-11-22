@@ -1,6 +1,7 @@
 """Phase 2 topology tests. The Alpine listener is a fixture with no forwarding."""
 
 import os
+import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
@@ -11,6 +12,7 @@ from uuid import uuid4
 import docker
 import pytest
 from supervisor.docker_mgr import (
+    DEFAULT_SUBNET_POOL,
     EGRESS_BIND_ENV,
     ISOLATED_BRIDGE_OPTIONS,
     ContainerConfig,
@@ -24,11 +26,46 @@ from supervisor.egress_contract import (
     egress_address,
     session_network_labels,
     session_network_name,
+    session_subnet,
 )
+from supervisor.egress_spec import build_egress_spec
+from supervisor.private_files import private_file
 
-pytestmark = pytest.mark.docker
 AGENT_IMAGE = "saw/ubuntu-python:1.0.0"
 STUB_IMAGE = "alpine:3.20"
+
+FAIL_CLOSED_PROBE = r"""
+import socket
+import sys
+
+proxy_ip, proxy_port = sys.argv[1:]
+try:
+    with socket.create_connection((proxy_ip, int(proxy_port)), timeout=2) as proxy:
+        proxy.sendall(b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org\r\n\r\n")
+        with proxy.makefile("rb") as response:
+            status = response.readline()
+except OSError as error:
+    raise AssertionError("CONNECT pypi.org:443 through the proxy failed") from error
+assert status == b"HTTP/1.1 403 Forbidden\r\n", (
+    f"CONNECT pypi.org:443: expected HTTP/1.1 403 Forbidden, got {status!r}"
+)
+
+with open("/proc/net/route", encoding="ascii") as routes:
+    next(routes)
+    assert all(row.split()[1] != "00000000" for row in routes), (
+        "Agent has an IPv4 default route in /proc/net/route"
+    )
+
+try:
+    with socket.create_connection(("1.1.1.1", 443), timeout=2):
+        raise AssertionError("Direct connection to 1.1.1.1:443 succeeded")
+except OSError:
+    pass
+"""
+
+
+def test_fail_closed_probe_compiles() -> None:
+    compile(FAIL_CLOSED_PROBE, "<agent fail-closed probe>", "exec")
 
 
 @dataclass(frozen=True)
@@ -167,6 +204,7 @@ def inspect_topology(rig: NetworkRig, cfg: ContainerConfig, agent_id: str) -> IP
     return subnet
 
 
+@pytest.mark.docker
 @pytest.mark.parametrize("end", ["stop", "kill"])
 def test_session_topology_and_fresh_cleanup(network_rig: NetworkRig, end: str) -> None:
     rig = network_rig
@@ -211,6 +249,7 @@ def test_session_topology_and_fresh_cleanup(network_rig: NetworkRig, end: str) -
     assert not rig.docker.networks.get(EGRESS_OUT_NETWORK).attrs["Containers"]
 
 
+@pytest.mark.docker
 def test_failed_launch_removes_session_resources(network_rig: NetworkRig) -> None:
     rig = network_rig
     cfg, agent_id = rig.create()
@@ -227,6 +266,7 @@ def test_failed_launch_removes_session_resources(network_rig: NetworkRig) -> Non
     assert not (rig.manager.state_dir / str(cfg.session_id)).exists()
 
 
+@pytest.mark.docker
 def test_orphan_cleanup_simulates_supervisor_crash(network_rig: NetworkRig) -> None:
     rig = network_rig
     cfg, agent_id = rig.create()
@@ -239,6 +279,7 @@ def test_orphan_cleanup_simulates_supervisor_crash(network_rig: NetworkRig) -> N
             rig.docker.networks.get(network_id)
 
 
+@pytest.mark.docker
 def test_persistent_agent_reattaches_to_same_subnet(network_rig: NetworkRig) -> None:
     rig = network_rig
     cfg, agent_id = rig.create(fresh=False)
@@ -258,6 +299,7 @@ def test_persistent_agent_reattaches_to_same_subnet(network_rig: NetworkRig) -> 
     assert inspect_topology(rig, cfg, agent_id) == subnet
 
 
+@pytest.mark.docker
 def test_two_live_sessions_cannot_ping_the_other_stub(network_rig: NetworkRig) -> None:
     rig = network_rig
     a, agent_a = rig.create()
@@ -289,3 +331,77 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as so
     assert local.exit_code == 0, local.output
     other = agent.exec_run(["python3", "-c", ping, str(egress_address(subnet_b))])
     assert other.exit_code == 3, other.output
+
+
+@pytest.mark.docker
+def test_real_egress_image_is_healthy_hardened_and_fails_closed(
+    network_rig: NetworkRig, tmp_path: Path
+) -> None:
+    rig = network_rig
+    image = os.environ.get("SA_EGRESS_TEST_IMAGE")
+    if not image:
+        pytest.skip("Set SA_EGRESS_TEST_IMAGE to the prebuilt Phase 3c image")
+    expected = os.environ.get("SA_EGRESS_TEST_IMAGE_ID")
+    assert expected, "Set SA_EGRESS_TEST_IMAGE_ID to the build script's sha256 output"
+    assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Set a fresh SA_NETWORK_TEST_RUN_ID"
+    uid, gid = os.getuid(), os.getgid()
+    assert uid != 0, "Run this test as the ordinary non-root supervisor user"
+
+    session = uuid4()
+    # The manager remains authoritative and updates the bind address if there is a collision.
+    slot = (session.int ^ (session.int >> 64)) % (DEFAULT_SUBNET_POOL.num_addresses // 16)
+    target = egress_address(session_subnet(DEFAULT_SUBNET_POOL, slot))
+    token, path = tmp_path / "token", tmp_path / "egress.sock"
+    private_file(token, "t" * 43)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unserved:
+        unserved.bind(str(path))
+        path.chmod(0o660)
+        spec = build_egress_spec(
+            image=image,
+            expected_image_id=expected,
+            user=f"{uid}:{gid}",
+            bind_ip=target,
+            session_id=session,
+            token_path=token,
+            socket_path=path,
+            channel_url=f"ws://localhost/sessions/{session}/egress",
+        )
+        cfg = ContainerConfig(
+            session,
+            AGENT_IMAGE,
+            rig.runtime_dir,
+            f"ws://localhost:1234/sessions/{session}/ws",
+            "a" * 43,
+        )
+        agent_id = rig.manager.create(cfg, egress=spec)
+        rig.manager.start(agent_id)
+        subnet = inspect_topology(rig, cfg, agent_id)
+        assert subnet.prefixlen == 28
+        target = egress_address(subnet)
+
+        egress = rig.egress(cfg)
+        assert egress.attrs["Config"]["User"] == f"{uid}:{gid}"
+        assert egress.attrs["Image"] == expected
+        assert egress.attrs["State"]["Health"]["Status"] == "healthy"
+        host = egress.attrs["HostConfig"]
+        assert host["ReadonlyRootfs"] and host["Init"]
+        assert host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+        assert host["SecurityOpt"] == ["no-new-privileges:true"]
+        assert (host["PidsLimit"], host["Memory"], host["MemorySwap"], host["NanoCpus"]) == (
+            64,
+            128 * 1024 * 1024,
+            128 * 1024 * 1024,
+            500_000_000,
+        )
+        assert host["RestartPolicy"]["Name"] == "no"
+        assert set(host["Tmpfs"]) == {"/tmp"}
+        assert not host["PortBindings"] and not host["PublishAllPorts"]
+        assert {
+            (mount["Destination"], mount["RW"])
+            for mount in egress.attrs["Mounts"]
+            if mount["Type"] == "bind"
+        } == {("/run/sa-egress/token", False), ("/run/sa-egress/channel.sock", False)}
+        agent = rig.docker.containers.get(agent_id)
+        check = agent.exec_run(["python3", "-c", FAIL_CLOSED_PROBE, str(target), str(PROXY_PORT)])
+        assert check.exit_code == 0, check.output.decode("utf-8", errors="replace")
+        rig.manager.stop(agent_id, timeout=1)

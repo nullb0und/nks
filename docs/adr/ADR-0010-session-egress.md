@@ -171,10 +171,58 @@ has no Desktop runner for this work.
   also terminates admitted tunnels. Session pause and policy reload leave
   admitted tunnels running under the normal limits. Denial and close delivery
   is best-effort when the link is unavailable.
-- Build the `sa-egress` image locally. Record its `sha256` image ID at build
-  time and verify it at launch. V1 requires no registry. Launch egress non-root
-  with a read-only root filesystem, all capabilities dropped, and a health
-  check. The supervisor restarts it after failure.
+### Local egress image
+
+Build `sa-egress:1.0.0` with `infra/dev/build_sa_egress.py`. The script
+stages only the egress Python sources, the Dockerfile and the pure-Python
+`websockets` 16.1.1 wheel. It uses the URL and SHA-256 from `uv.lock`, or
+accepts the same wheel from local storage via `--wheel`. The Dockerfile
+rechecks its hash and extracts it with the standard library. The final image
+contains Python and the egress package with the link dependency. The base is
+`alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc`.
+The v1 APK install is `apk add --no-cache python3` and checks for Python 3.12.
+The APK version and index are unpinned, so rebuilding can require repository
+access and produce a different image ID even with the same base and wheel.
+
+The build script reads the local engine's image ID and emits that
+`sha256:…` on stdout. Pass it to the existing `EgressSpec.expected_image_id`.
+The manager verifies it before startup and uses the immutable ID for
+container creation. V1 requires no egress registry.
+
+The image defaults to UID and GID 10001 with no home or login shell. Phase 4
+will supply the supervisor's non-root numeric UID and GID in `EgressSpec.user`
+so it can mount the 0600 token file and per-session Unix socket read-only
+without changing host ownership or widening permissions. The agent follows the
+same private-file and read-only mount convention. On POSIX, its fixed UID
+10001 uses an archive upload to set token and config ownership in a stopped
+staging container. Egress can use the existing owner directly.
+
+`python3 -m egress` starts the HTTP listener on port 3128 and starts the fixed
+Desktop relay when both `SA_RELAY_UPSTREAM_HOST` and `SA_RELAY_UPSTREAM_PORT`
+are set. It exits non-zero if a configured service stops unexpectedly.
+A disconnected control link retries and leaves the proxy denying requests.
+The BusyBox `netstat` health check matches the listening IPv4 address and
+port without opening a connection or counting as a client or audit event.
+
+The production EgressSpec uses a read-only root filesystem, drops all
+capabilities, enables no-new-privileges and init, and publishes no ports.
+Its only tmpfs is a 16 MiB `/tmp` with nosuid, nodev and noexec. Defaults are
+64 PIDs, 128 MiB memory with no additional swap, and half a CPU. The daemon
+restart policy is disabled. Supervisor restart behavior is part of Phase 4.
+
+### Cached-admission measurements
+
+Native Linux loopback with a real proxy, supervisor and AuditWriter used 320
+cached CONNECTs per transport after 30 warm-ups, timed from request-header
+write through reading the 200 response. TCP initially took 48.165 ms at p95.
+The supervisor's accepted WebSocket TCP socket had TCP_NODELAY disabled, and
+the ACK send-to-receive segment accounted for 38.557 ms at p95. Unix had no
+equivalent delay. Enabling TCP_NODELAY on the egress WebSocket transport
+reduced observed p95 to 5.962 ms over TCP and 5.933 ms over Unix in the same
+instrumented test. Audit acknowledgments still follow queue acceptance. The
+persistent audit batching, sync and hash-chain semantics are unchanged.
+The benchmark prints stage timings and does not enforce a threshold. Phase 4
+measures the acceptance target over the real container route.
 
 ### Proposed presets
 
@@ -192,8 +240,8 @@ Balanced and permissive also propose `github.com` for
 [release assets](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
 and `codeload.github.com` for
 [release source archives](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives).
-Everything else defaults to deny. These hostnames are pending maintainer
-approval and package-manager testing in Phase 4.
+Everything else defaults to deny. The maintainer approved the list for
+Phase 4. Package-manager requests and actual redirects are verified there.
 
 ### Implementation order
 

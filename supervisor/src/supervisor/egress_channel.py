@@ -11,13 +11,14 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import uvicorn
 from jsonschema import ValidationError
 from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
 
 from supervisor.audit import AuditError, AuditWriter
 from supervisor.contracts import egress_message_validator
@@ -61,6 +62,16 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _invalid_constant(_value: str) -> None:
     raise ValueError("Non-finite egress value")
+
+
+class _EgressWebSocketProtocol(WebSocketProtocol):
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        # The HTTP upgrade reuses Uvicorn's accepted socket, which can retain Nagle
+        # even when the client has TCP_NODELAY. Small audit ACKs are latency-sensitive.
+        peer_socket = transport.get_extra_info("socket")
+        if peer_socket is not None and peer_socket.family in (socket.AF_INET, socket.AF_INET6):
+            peer_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().connection_made(cast(asyncio.Transport, transport))
 
 
 class EgressChannel:
@@ -124,7 +135,7 @@ class EgressChannel:
                     access_log=False,
                     log_config=None,
                     log_level="warning",
-                    ws="websockets",
+                    ws=_EgressWebSocketProtocol,
                     ws_max_size=PROXY_MESSAGE_MAX_BYTES,
                     ws_max_queue=16,
                     ws_per_message_deflate=False,
