@@ -5,8 +5,11 @@ import hashlib
 import hmac
 import json
 import logging
+import os
+import re
 import secrets
 import socket
+import stat
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -49,6 +52,35 @@ class EgressChannelConfig:
     use_unix_socket: bool = True
     tcp_host: str = "host.docker.internal"
     on_ready: Callable[[EgressEndpoint], None] | None = None
+
+
+def cleanup_egress_credentials(root: Path) -> None:
+    """Delete only our private, same-owner session directories and known files."""
+    try:
+        root_info = root.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        raise PermissionError("Egress credential root must be a directory owned by the supervisor")
+    private_directory(root)
+    for directory in root.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+            continue
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            continue
+        files = {path.name: path for path in directory.iterdir()}
+        if files.keys() - {"t", "e"}:
+            continue
+        if any(
+            (info := path.lstat()).st_uid != os.getuid()
+            or (not stat.S_ISREG(info.st_mode) if name == "t" else not stat.S_ISSOCK(info.st_mode))
+            for name, path in files.items()
+        ):
+            continue
+        for path in files.values():
+            path.unlink()
+        directory.rmdir()
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -96,13 +128,14 @@ class EgressChannel:
         self._task: asyncio.Task[None] | None = None
         self._peer: WebSocket | None = None
         self._stopped = False
+        self._accepting = True
         self._lock = asyncio.Lock()
         self._open: dict[str, bool] = {}
         self._flushes: set[str] = set()
         self._validator = egress_message_validator()
         self._handler = RequestHandler()
 
-    async def start(self) -> None:
+    async def start(self) -> EgressEndpoint:
         try:
             private_directory(self.config.credentials_root)
             self.directory.mkdir(mode=0o700)
@@ -149,25 +182,31 @@ class EgressChannel:
                         await self._task
                         raise RuntimeError("Egress listener failed to start")
                     await asyncio.sleep(0.001)
+            endpoint = EgressEndpoint(self.session_id, url, token_file, self._socket_path)
             if self.config.on_ready is not None:
-                self.config.on_ready(
-                    EgressEndpoint(self.session_id, url, token_file, self._socket_path)
-                )
+                self.config.on_ready(endpoint)
+            return endpoint
         except BaseException:
             await self.close()
             raise
 
-    async def close(self) -> None:
-        self._stopped = True
+    def accept_reconnect(self, accepting: bool) -> None:
+        self._accepting = accepting
+
+    async def drop_peer(self, reason: str = "link_lost") -> None:
         async with self._lock:
             peer = self._peer
             self._peer = None
             self._flushes.clear()
-            await self._interrupt("session_stop")
+            await self._interrupt(reason)
         if peer is not None:
             with suppress(OSError, RuntimeError, TimeoutError, WebSocketDisconnect):
                 async with asyncio.timeout(0.5):
                     await peer.close(code=1001)
+
+    async def close(self) -> None:
+        self._stopped = True
+        await self.drop_peer("session_stop")
         if self._server is not None:
             self._server.should_exit = True
         try:
@@ -251,6 +290,7 @@ class EgressChannel:
         protocols = peer.scope.get("subprotocols", [])
         if (
             self._stopped
+            or not self._accepting
             or peer.scope["path"] != self.path
             or peer.scope.get("query_string")
             or peer.headers.getlist("origin")

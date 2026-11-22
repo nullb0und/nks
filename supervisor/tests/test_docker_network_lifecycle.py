@@ -1,16 +1,26 @@
 """Opt-in Docker lifecycle tests with an in-memory daemon and injected failures."""
 
+import asyncio
+import errno
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import docker
+import httpx2
 import pytest
 from requests import Response
+from supervisor.app import create_app
 from supervisor.docker_mgr import (
     EGRESS_BIND_ENV,
     ISOLATED_BRIDGE_OPTIONS,
@@ -19,13 +29,25 @@ from supervisor.docker_mgr import (
     DockerFailure,
     DockerManager,
     EgressSpec,
+    RuntimeLaunch,
 )
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
+    egress_address,
+    proxy_environment,
     session_network_labels,
     session_network_name,
 )
+from supervisor.egress_preflight import (
+    PREFLIGHT_PORT_ENV,
+    PROBE,
+    PreflightProbeError,
+    parse_preflight_port,
+    probe_results,
+)
+from supervisor.egress_restart import RestartBudget
 
+from supervisor import app as app_module
 from supervisor import docker_mgr
 
 IMAGE_ID = "sha256:" + "1" * 64
@@ -76,7 +98,7 @@ class FakeContainer:
     def __init__(self, db: "FakeDocker", container_id: str, image: str, **kwargs: Any) -> None:
         self.db, self.id = db, container_id
         self.labels, self.name = kwargs["labels"], kwargs["name"]
-        self.role = "egress" if self.labels.get("sa.role") == "egress" else "agent"
+        self.role = self.labels.get("sa.role", "agent")
         self.args = kwargs
         self.attrs: dict[str, Any] = {
             "Image": image,
@@ -100,6 +122,35 @@ class FakeContainer:
         self.db.step(f"start:{self.role}")
         self.attrs["State"].update(Status="running", Running=True)
 
+    def wait(self, *, timeout: int) -> dict[str, int]:
+        assert timeout > 0 and self.role == "preflight"
+        assert self.attrs["State"]["Running"]
+        status = self.db.probe_status.pop(0)
+        self.attrs["State"].update(Status="exited", Running=False, ExitCode=status)
+        return {"StatusCode": status}
+
+    def logs(self, *, stdout: bool, stderr: bool) -> bytes:
+        assert self.role == "preflight" and self.status == "exited" and stdout and not stderr
+        _, mode, port, *targets = self.args["probe_command"]
+        status = self.attrs["State"]["ExitCode"]
+        custom = self.db.probe_observations.get(mode, {})
+        default: tuple[str, int | None]
+        if mode == "control":
+            default = ("timed out", None) if status == 10 else ("connected", None)
+        else:
+            default = ("connected", None) if status == 12 else ("error", errno.ENETUNREACH)
+        rows = [
+            ["tcp", target, int(port), *custom.get(target, default), 12.345] for target in targets
+        ]
+        if mode == "isolated" and status not in {11, 12}:
+            rows.extend(
+                [
+                    ["udp", "1.1.1.1", 53, "error", errno.ENETUNREACH, 1.5],
+                    ["icmp", "1.1.1.1", None, "error", errno.ENETUNREACH, 2.5],
+                ]
+            )
+        return ("\n".join(json.dumps(row) for row in rows) + "\n").encode() + self.db.probe_noise
+
     def reload(self) -> None:
         if self.role == "egress" and self.attrs["Config"]["Healthcheck"]:
             self.db.step("health:egress")
@@ -115,7 +166,9 @@ class FakeContainer:
         self.attrs["State"].update(Status="exited", Running=False)
 
     def remove(self, *, force: bool) -> None:
-        self.db.remove_container(self.id, force=force)
+        if not force and self.status in {"running", "paused", "restarting"}:
+            raise api_error(409, "cannot remove a running container")
+        self.db.remove_container(self.id, force=True)
 
     def put_archive(self, path: str, content: bytes) -> bool:
         return True
@@ -130,7 +183,9 @@ class FakeDocker:
         self.container_data: dict[str, FakeContainer] = {}
         self.volume_data: dict[str, dict[str, str]] = {}
         self.networks = SimpleNamespace(list=self.list_networks, get=self.get_network)
-        self.containers = SimpleNamespace(list=self.list_containers, get=self.get_container)
+        self.containers = SimpleNamespace(
+            list=self.list_containers, get=self.get_container, create=self.create_off_agent
+        )
         self.image_id: str = IMAGE_ID
         self.images = SimpleNamespace(get=lambda _: SimpleNamespace(id=self.image_id))
         self.volumes = SimpleNamespace(get=self.get_volume, create=self.create_volume)
@@ -141,6 +196,11 @@ class FakeDocker:
         self.race_out = False
         self.health: list[str] = []
         self.network_tries: list[IPv4Network] = []
+        self.probe_status: list[int] = []
+        self.probe_ports: list[int] = []
+        self.probe_observations: dict[str, dict[str, tuple[str, int | None]]] = {}
+        self.probe_noise = b""
+        self.out_pools: list[dict[str, str]] = []
         self._ids = 0
 
     def step(self, name: str) -> None:
@@ -192,9 +252,17 @@ class FakeDocker:
     ) -> dict[str, str]:
         if name == EGRESS_OUT_NETWORK:
             self.step("create:out")
-            net = self.seed_network(name, Labels=labels)
+            net = self.seed_network(name, Labels=labels, IPAM={"Config": self.out_pools})
             if self.race_out:
                 raise docker.errors.APIError("race", explanation="network already exists")
+        elif name.startswith("sa-preflight-"):
+            assert driver == "bridge" and not opts
+            self.step("create:preflight_bridge")
+            net = self.seed_network(
+                name,
+                Labels=labels,
+                IPAM={"Config": [{"Subnet": "172.27.0.0/16", "Gateway": "172.27.0.1"}]},
+            )
         else:
             self.step("create:network")
             assert not opts["enable_ipv6"]
@@ -243,10 +311,29 @@ class FakeDocker:
         self.container_data[container.id] = container
         return container
 
+    def create_off_agent(self, image: str, **opts: Any) -> FakeContainer:
+        assert opts["network_mode"] == "none"
+        assert "environment" not in opts and not opts["use_config_proxy"]
+        return self.seed_container(image, **opts)
+
     def create_container(self, image: str, *args: Any, **opts: Any) -> dict[str, str]:
         mode = opts["host_config"]["network_mode"]
         role = opts["labels"].get("sa.role", "agent") if mode != "none" else "staging"
         self.step(f"create:{role}")
+        if role == "preflight":
+            script, probe, port, *targets = args[0]
+            compile(script, "<preflight>", "exec")
+            assert opts["entrypoint"] == ["python3", "-c"]
+            assert opts["labels"]["sa.managed"] == "1" and opts["labels"]["sa.test"]
+            assert opts["host_config"]["read_only"] and opts["host_config"]["cap_drop"] == ["ALL"]
+            assert probe in {"control", "isolated"} and 1 <= int(port) <= 65535
+            assert {"172.17.0.1", "172.26.0.1", "172.27.0.1", "192.0.2.42"} <= set(targets)
+            for target in targets:
+                IPv4Address(target)
+            opts["probe_command"] = args[0]
+            self.probe_ports.append(int(port))
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.2):
+                pass  # Both commands must target a real, currently bound listener.
         endpoints = (opts.get("networking_config") or {}).get("EndpointsConfig", {})
         for name, endpoint in endpoints.items():
             if endpoint is None:
@@ -318,9 +405,15 @@ def config(root: Path, *, fresh: bool = True, session: UUID | None = None) -> Co
     )
 
 
-def manager(root: Path, db: FakeDocker, pool: IPv4Network = POOL) -> DockerManager:
+def manager(
+    root: Path, db: FakeDocker, pool: IPv4Network = POOL, *, preflight_port: int | None = None
+) -> DockerManager:
     return DockerManager(
-        root / "state", client=db, subnet_pool=pool, cleanup_scope=SCOPE["sa.test"]
+        root / "state",
+        client=db,
+        subnet_pool=pool,
+        cleanup_scope=SCOPE["sa.test"],
+        preflight_port=preflight_port,
     )
 
 
@@ -729,3 +822,461 @@ def test_shared_bridge_foreign_ownership_is_rejected(
     assert failure.value.operation == "inspect_egress_out"
     mgr.close()
     assert list(db.network_data) == [foreign.id]
+
+
+def proxy_fake(monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    db = FakeDocker()
+    db.seed_network(
+        "bridge",
+        IPAM={"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]},
+    )
+    db.out_pools = [{"Subnet": "172.26.0.0/16", "Gateway": "172.26.0.1"}]
+    monkeypatch.setattr(
+        docker_mgr,
+        "host_addresses",
+        lambda: (IPv4Address("192.0.2.42"), IPv6Address("2001:db8::1")),
+    )
+    return db
+
+
+@pytest.mark.parametrize(
+    ("statuses", "error"),
+    [
+        ([0, 0], None),
+        ([10], "inconclusive"),
+        ([0, 11], "default route"),
+        ([0, 12], "host listener"),
+        ([0, 13], "external UDP"),
+        ([0, 14], "external ICMP"),
+    ],
+)
+def test_preflight_cache_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: list[int], error: str | None
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = statuses.copy()
+    mgr = manager(tmp_path, db)
+    for _ in range(2):
+        if error is None:
+            mgr.preflight(SPEC)
+        else:
+            with pytest.raises(DockerFailure, match=error):
+                mgr.preflight(SPEC)
+    assert db.log.count("create:preflight_bridge") == 1
+    assert db.log.count("create:preflight") == len(statuses)
+    assert not db.container_data
+    assert {net.name for net in db.network_data.values()} == (
+        {"bridge", EGRESS_OUT_NETWORK} if error is None else {"bridge"}
+    )
+    mgr.close()
+
+
+def test_preflight_cached_engine_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = proxy_fake(monkeypatch)
+    db.version_text = "27.9.0"
+    mgr = manager(tmp_path, db)
+    for _ in range(2):
+        with pytest.raises(DockerFailure, match="28.0"):
+            mgr.preflight(SPEC)
+    assert db.log == ["version"]
+
+
+@pytest.mark.parametrize("missing", ["bridge", EGRESS_OUT_NETWORK])
+def test_managed_proxy_missing_gateway_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    if missing == "bridge":
+        db.get_network("bridge").attrs["IPAM"] = {"Config": []}
+    else:
+        db.out_pools = []
+    mgr = manager(tmp_path, db)
+    with pytest.raises(DockerFailure, match=f"gateway for Docker bridge {missing}"):
+        mgr.create(config(tmp_path), egress=SPEC, managed_proxy=True)
+    assert not db.container_data and not db.volume_data
+    assert {net.name for net in db.network_data.values()} == {"bridge"}
+
+
+def test_managed_restart_reuses_id_then_recreates_at_reserved_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    mgr = manager(tmp_path, db)
+    cfg = config(tmp_path, fresh=False)
+    agent = mgr.create(cfg, egress=SPEC, managed_proxy=True)
+    session = mgr._network_for_agent(agent)
+    assert session is not None and session.egress_id is not None and session.subnet is not None
+    original = session.egress_id
+    expected_ip = str(egress_address(session.subnet))
+    mgr.start(agent)
+    assert mgr.egress_running(agent)
+    db.get_container(original).attrs["State"]["Running"] = False
+    assert not mgr.egress_running(agent)
+    mgr.restart_egress(agent)
+    assert session.egress_id == original
+    db.get_container(original).attrs["State"]["Running"] = False
+    db.fail["start:egress"] = 1
+    mgr.restart_egress(agent)
+    assert session.egress_id is not None and session.egress_id != original
+    recreated = db.get_container(session.egress_id)
+    assert recreated.args["environment"][EGRESS_BIND_ENV] == expected_ip
+    blocked = recreated.args["environment"]["SA_EGRESS_BLOCKED_NETWORKS"]
+    assert set(blocked.split(",")) == {
+        str(session.subnet),
+        "172.26.0.0/16",
+        "172.26.0.1/32",
+        "172.17.0.1/32",
+        "192.0.2.42/32",
+        "2001:db8::1/128",
+    }
+    mgr.stop(agent)
+    with pytest.raises(DockerFailure, match="required state"):
+        mgr.restart_egress(agent)
+    mgr.resume(agent, egress=SPEC)
+    assert mgr.egress_running(agent) and session.egress_id != original
+    assert db.get_container(session.egress_id).args["environment"][EGRESS_BIND_ENV] == expected_ip
+    mgr.remove(agent, force=True)
+    mgr.close()
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux managed launch")
+@pytest.mark.parametrize("end", ["stop", "kill", "shutdown", "create_failed", "start_failed"])
+async def test_proxy_managed_api_credentials_are_scoped_and_cleaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    mgr = manager(tmp_path, db)
+    cfg = config(tmp_path)
+    launch = RuntimeLaunch(
+        cfg.runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode="proxy",
+        egress_image=SPEC.image,
+        expected_image_id=SPEC.expected_image_id,
+    )
+    audit_root = tmp_path / "audit"
+    app = create_app(
+        "control",
+        runtime_launch=launch,
+        docker_manager=mgr,
+        audit_root=audit_root,
+    )
+    root = mgr.state_dir / "eg"
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        if end == "create_failed":
+            db.fail["start:egress"] = 1
+        response = await client.post("/sessions")
+        if end == "create_failed":
+            assert response.status_code == 503, response.text
+            assert not list(root.iterdir())
+            assert not db.container_data and not db.volume_data
+            return
+        assert response.status_code == 201, response.text
+        session = UUID(response.json()["id"])
+        directory = root / session.hex[:16]
+        token, egress_socket = directory / "t", directory / "e"
+        assert token.read_text() != response.json()["runtime_token"]
+        assert stat.S_IMODE(token.stat().st_mode) == 0o600 and token.stat().st_uid == os.getuid()
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700 and egress_socket.is_socket()
+        egress = next(item for item in db.container_data.values() if item.role == "egress")
+        agent = next(item for item in db.container_data.values() if item.role == "agent")
+        args = agent.args
+        address = IPv4Address(egress.args["environment"][EGRESS_BIND_ENV])
+        assert args["environment"] == proxy_environment(address)
+        assert args["host_config"]["network_mode"] == session_network_name(session)
+        mounts = args["host_config"]["binds"]
+        assert str(token) not in mounts and str(egress_socket) not in mounts
+        assert {bind["bind"] for bind in mounts.values()} == {
+            "/opt/sa/runtime",
+            "/run/sa/token",
+            "/run/sa/config.json",
+            "/workspace",
+            "/run/sa/channel.sock",
+        }
+        assert egress.args["host_config"]["binds"] == {
+            str(token): {"bind": "/run/sa-egress/token", "mode": "ro"},
+            str(egress_socket): {"bind": "/run/sa-egress/channel.sock", "mode": "ro"},
+        }
+        assert egress.args["user"] == f"{os.getuid()}:{os.getgid()}"
+        assert all(address not in response.text for address in (token.read_text(), str(directory)))
+        if end == "start_failed":
+            db.fail["start:agent"] = 1
+        started = await client.post(f"/sessions/{session}/start")
+        if end == "start_failed":
+            assert started.status_code == 503, started.text
+        else:
+            assert started.status_code == 200, started.text
+            if end in {"stop", "kill"}:
+                # Kill egress just before stopping. The intentional stop cancels any backoff.
+                egress.attrs["State"].update(Running=False, Status="exited")
+                await asyncio.sleep(0)
+                assert (await client.post(f"/sessions/{session}/{end}")).status_code == 200
+                assert db.log.count("start:egress") == 1
+            else:
+                assert directory.is_dir()
+        if end != "shutdown":
+            assert not directory.exists()
+            assert session not in app.state.egress_channels
+    assert not list(root.iterdir()) and not db.container_data and not db.volume_data
+    assert {net.name for net in db.network_data.values()} == {"bridge"}
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux managed launch")
+@pytest.mark.parametrize("missing", ["image", "id", None])
+async def test_managed_egress_config_failure_and_off_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str | None
+) -> None:
+    db = proxy_fake(monkeypatch)
+    mgr = manager(tmp_path, db)
+    launch = RuntimeLaunch(
+        config(tmp_path).runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode="proxy" if missing else "off",
+        egress_image=None if missing == "image" else SPEC.image,
+        expected_image_id=None if missing == "id" else SPEC.expected_image_id,
+    )
+    app = create_app(
+        "control", docker_manager=mgr, runtime_launch=launch, audit_root=tmp_path / "a"
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        response = await client.post("/sessions")
+        assert not (mgr.state_dir / "eg").exists()
+        assert "version" not in db.log
+        if missing is None:
+            assert response.status_code == 201, response.text
+            agent = next(iter(db.container_data.values()))
+            assert agent.args["network_mode"] == "none" and "environment" not in agent.args
+        else:
+            assert response.status_code == 422, response.text
+            assert "image reference and its expected SHA-256 ID" in response.text
+            assert not db.container_data and not db.volume_data
+
+
+def test_restart_budget_backoff_and_rolling_window() -> None:
+    now = 0.0
+    budget = RestartBudget(lambda: now)
+    for expected in (0.5, 1, 2, 2, 2):
+        assert budget.delay() == expected
+        now += expected
+        budget.attempted()
+    assert budget.delay() is None
+    now = 300.49
+    assert budget.delay() is None
+    now = 300.5
+    assert budget.delay() == 2
+    now = 308
+    assert budget.delay() == 0.5
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux managed launch")
+async def test_restart_exhaustion_surfaces_error_and_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    mgr = manager(tmp_path, db)
+    launch = RuntimeLaunch(
+        config(tmp_path).runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode="proxy",
+        egress_image=SPEC.image,
+        expected_image_id=SPEC.expected_image_id,
+    )
+    budget = RestartBudget(lambda: 0.0)
+    for _ in range(5):
+        budget.attempted()
+    monkeypatch.setattr(app_module, "RestartBudget", lambda: budget)
+    audit_root = tmp_path / "a"
+    app = create_app("control", docker_manager=mgr, runtime_launch=launch, audit_root=audit_root)
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        created = await client.post("/sessions")
+        assert created.status_code == 201, created.text
+        url = f"/sessions/{created.json()['id']}"
+        assert (await client.post(url + "/start")).status_code == 200
+        peer = next(item for item in db.container_data.values() if item.role == "egress")
+        peer.attrs["State"].update(Running=False, Status="exited")
+        async with asyncio.timeout(3):
+            while "egress_error" not in (status := (await client.get(url + "/container")).json()):
+                await asyncio.sleep(0.02)
+        assert "budget exhausted" in status["egress_error"]
+        assert status["state"] == "running"
+        assert (await client.post(url + "/stop")).status_code == 200
+        assert db.log.count("start:egress") == 1
+    (trail,) = audit_root.glob("sessions/*/audit.jsonl")
+    assert any(
+        json.loads(line)["event"]["type"] == "egress.unavailable"
+        for line in trail.read_text().splitlines()
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux credential files")
+def test_crashed_egress_secrets_cleanup_preserves_foreign_entries(tmp_path: Path) -> None:
+    from supervisor.egress_channel import cleanup_egress_credentials
+
+    root = tmp_path / "eg"
+    stale = root / ("0" * 16)
+    stale.mkdir(parents=True)
+    (stale / "t").write_text("test")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.bind(str(stale / "e"))
+    stranger = root / ("1" * 16)
+    stranger.mkdir()
+    (stranger / "foreign").touch()
+    (root / ("2" * 16)).symlink_to(stranger, target_is_directory=True)
+    cleanup_egress_credentials(root)
+    assert not stale.exists() and (stranger / "foreign").exists()
+    assert (root / ("2" * 16)).is_symlink()
+
+
+@pytest.mark.parametrize("setting", ["", "0", "1023", "65536", "18.765", "abc", "99\n"])
+def test_invalid_preflight_port(setting: str) -> None:
+    with pytest.raises(ValueError, match="SAW_EGRESS_PREFLIGHT_PORT.*1024 to 65535"):
+        parse_preflight_port(setting)
+
+
+@pytest.mark.parametrize(("setting", "parsed"), [(None, None), ("1024", 1024), ("65535", 65535)])
+def test_valid_preflight_port(setting: str | None, parsed: int | None) -> None:
+    assert parse_preflight_port(setting) == parsed
+
+
+def test_proxy_startup_rejects_invalid_preflight_port(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from supervisor.__main__ import main
+
+    monkeypatch.setenv(PREFLIGHT_PORT_ENV, "must-not-appear")
+    monkeypatch.setattr(
+        sys, "argv", ["saw-supervisor", "--egress-mode", "proxy", "--runtime-dir", "."]
+    )
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    stderr = capsys.readouterr().err
+    assert PREFLIGHT_PORT_ENV in stderr and "must-not-appear" not in stderr
+
+
+def test_preflight_fixed_port_is_used_and_taken_port_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = proxy_fake(monkeypatch)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("0.0.0.0", 0))
+        occupied.listen()
+        port = occupied.getsockname()[1]
+        mgr = manager(tmp_path, db, preflight_port=port)
+        with pytest.raises(
+            DockerFailure, match=f"0.0.0.0:{port}.*[Aa]ddress already in use"
+        ) as taken:
+            mgr.preflight(SPEC)
+        assert isinstance(taken.value.__cause__, OSError)
+        assert taken.value.__cause__.errno == errno.EADDRINUSE
+        assert PREFLIGHT_PORT_ENV in taken.value.public_message
+    assert not db.probe_ports and not db.container_data
+    assert {network.name for network in db.network_data.values()} == {"bridge"}
+    db.probe_status = [0, 0]
+    mgr = manager(tmp_path, db, preflight_port=port)
+    mgr.preflight(SPEC)
+    assert db.probe_ports == [port, port]
+    mgr.close()
+
+
+@pytest.mark.parametrize("control_fails", [True, False])
+def test_preflight_timed_diagnostics_and_safe_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    control_fails: bool,
+) -> None:
+    db = proxy_fake(monkeypatch)
+    secret = "do-not-log-this-token"
+    db.probe_noise = (
+        secret + "\n" + json.dumps(["tcp", secret, 1, "error", errno.EACCES, 0]) + "\n"
+    ).encode()
+    db.probe_status = [10] if control_fails else [0, 12]
+    failed_mode = "control" if control_fails else "isolated"
+    db.probe_observations[failed_mode] = {
+        "172.17.0.1": ("refused", errno.ECONNREFUSED),
+        "172.26.0.1": ("timed out", None),
+        "172.27.0.1": ("error", errno.EACCES),
+    }
+    mgr = manager(tmp_path, db)
+    with pytest.raises(DockerFailure) as rejected:
+        mgr.preflight(SPEC)
+    cause = rejected.value.__cause__
+    assert isinstance(cause, PreflightProbeError)
+    port = db.probe_ports[0]
+    assert f"target=172.17.0.1:{port} outcome=refused" in str(cause)
+    assert f"target=172.26.0.1:{port} outcome=timed out" in str(cause)
+    assert f"target=172.27.0.1:{port} outcome=error" in str(cause)
+    assert "Permission denied" in str(cause) and "elapsed_ms=12.345" in str(cause)
+    assert ("outcome=connected" in str(cause)) is not control_fails
+    assert str(cause) in caplog.text
+    assert all(secret not in value for value in (caplog.text, str(cause), str(rejected.value)))
+    summary = rejected.value.public_message
+    timed_out = 2 if control_fails else 1
+    assert f"1 refused, {timed_out} timed out" in summary
+    if control_fails:
+        assert "UFW" in summary and PREFLIGHT_PORT_ENV in summary
+    else:
+        assert "sa-net-" in str(cause) and "sa-preflight-" in str(cause)
+        assert PREFLIGHT_PORT_ENV not in summary
+    assert not db.container_data
+
+
+def test_real_probe_continues_after_success_and_records_refusals() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        targets = (IPv4Address("127.0.0.1"), IPv4Address("127.0.0.2"))
+        observed = subprocess.run(
+            [sys.executable, "-c", PROBE, "control", str(port), *(str(ip) for ip in targets)],
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+    results = probe_results(observed.stdout, "loopback", targets, port, isolated=False)
+    assert [result.outcome for result in results] == ["connected", "refused"]
+    assert results[1].errno == errno.ECONNREFUSED
+    assert all(item.elapsed_ms >= 0 for item in results)

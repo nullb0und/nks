@@ -1,5 +1,7 @@
 """Phase 2 topology tests. The Alpine listener is a fixture with no forwarding."""
 
+import asyncio
+import json
 import os
 import socket
 from collections.abc import Iterator
@@ -7,10 +9,13 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import docker
+import httpx2
 import pytest
+from supervisor.app import create_app
+from supervisor.audit import verify
 from supervisor.docker_mgr import (
     DEFAULT_SUBNET_POOL,
     EGRESS_BIND_ENV,
@@ -19,15 +24,18 @@ from supervisor.docker_mgr import (
     DockerFailure,
     DockerManager,
     EgressSpec,
+    RuntimeLaunch,
 )
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
     PROXY_PORT,
     egress_address,
+    proxy_environment,
     session_network_labels,
     session_network_name,
     session_subnet,
 )
+from supervisor.egress_preflight import parse_preflight_port
 from supervisor.egress_spec import build_egress_spec
 from supervisor.private_files import private_file
 
@@ -145,7 +153,11 @@ def network_rig(tmp_path: Path, docker_client: Any) -> Iterator[NetworkRig]:
             "Retries": 2,
         },
     )
-    manager = DockerManager(tmp_path / "state", cleanup_scope=run_id)
+    manager = DockerManager(
+        tmp_path / "state",
+        cleanup_scope=run_id,
+        preflight_port=parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT")),
+    )
     try:
         yield NetworkRig(docker_client, manager, runtime, run_id, spec)
     finally:
@@ -405,3 +417,259 @@ def test_real_egress_image_is_healthy_hardened_and_fails_closed(
         check = agent.exec_run(["python3", "-c", FAIL_CLOSED_PROBE, str(target), str(PROXY_PORT)])
         assert check.exit_code == 0, check.output.decode("utf-8", errors="replace")
         rig.manager.stop(agent_id, timeout=1)
+
+
+MANAGED_PROXY_PROBE = r"""
+import http.client
+import os
+import socket
+import ssl
+import sys
+import time
+
+mode, address, port = sys.argv[1:4]
+port = int(port)
+if mode == "isolation":
+    for path in ("/run/sa-egress/token", "/run/sa-egress/channel.sock", *sys.argv[4:]):
+        assert not os.path.lexists(path), f"Agent can see proxy credential path {path}"
+        with socket.socket(socket.AF_UNIX) as sock:
+            assert sock.connect_ex(path) != 0, "Agent can connect to the proxy-role Unix socket"
+    with socket.create_connection((address, port), timeout=2):
+        pass
+    sys.exit(0)
+
+if mode == "gap":
+    with open("/tmp/sa-proxy-gap-ready", "w"):
+        pass
+    until = time.monotonic() + 8
+    while time.monotonic() < until:
+        try:
+            with socket.create_connection((address, port), timeout=0.2):
+                pass
+        except OSError:
+            sys.exit(0)
+        time.sleep(0.05)
+    raise AssertionError("Agent did not observe an outage while egress restarted")
+
+host = "example.com" if mode == "deny" else "pypi.org"
+with socket.create_connection((address, port), timeout=5) as proxy:
+    proxy.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    # Read only through the end of the proxy head before wrapping the same socket.
+    response = b""
+    while not response.endswith(b"\r\n\r\n") and len(response) < 4096:
+        chunk = proxy.recv(1)
+        assert chunk, response
+        response += chunk
+    if mode == "deny":
+        assert response == (
+            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        ), response
+        sys.exit(0)
+    assert response == b"HTTP/1.1 200 Connection Established\r\n\r\n", response
+    with ssl.create_default_context().wrap_socket(proxy, server_hostname=host) as tls:
+        if mode == "hold":
+            with open("/tmp/sa-proxy-tls-ready", "w"):
+                pass
+            tls.settimeout(15)
+            tls.recv(1)
+        else:
+            tls.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            response = http.client.HTTPResponse(tls, method="HEAD")
+            response.begin()
+            assert 200 <= response.status < 400, response.status
+"""
+
+
+def test_managed_network_probe_compiles() -> None:
+    compile(MANAGED_PROXY_PROBE, "<managed egress probe>", "exec")
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.mark.docker
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["topology", "online"])
+async def test_managed_proxy_docker_path(
+    network_rig: NetworkRig, tmp_path: Path, scenario: str
+) -> None:
+    if scenario == "online" and os.environ.get("SA_NETWORK_TEST_ONLINE") != "1":
+        pytest.skip("Set SA_NETWORK_TEST_ONLINE=1 for real outbound TLS and restart")
+    rig = network_rig
+    image = os.environ.get("SA_EGRESS_TEST_IMAGE")
+    expected = os.environ.get("SA_EGRESS_TEST_IMAGE_ID")
+    if not image or not expected:
+        pytest.skip("Set SA_EGRESS_TEST_IMAGE and SA_EGRESS_TEST_IMAGE_ID to the built image")
+    assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Use a new run ID"
+    assert os.getuid() != 0, "Run as the normal non-root supervisor user"
+    audit_root = tmp_path / "audit"
+    launch = RuntimeLaunch(
+        rig.runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode="proxy",
+        egress_image=image,
+        expected_image_id=expected,
+    )
+    app = create_app(
+        "control", docker_manager=rig.manager, runtime_launch=launch, audit_root=audit_root
+    )
+    credentials_root = rig.manager.state_dir / "eg"
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        response = await client.post("/sessions", json={"policy_ref": "balanced"})
+        assert response.status_code == 201, response.text
+        sid = UUID(response.json()["id"])
+        url = f"/sessions/{sid}"
+        role = app.state.egress_channels[sid]
+        directory = credentials_root / sid.hex[:16]
+        assert (directory / "t").is_file() and (directory / "e").is_socket()
+        assert role._socket.family == socket.AF_UNIX
+        started = await client.post(url + "/start")
+        assert started.status_code == 200, started.text
+        state = (await client.get(url + "/container")).json()
+        agent_id = state["id"]
+        agent = await asyncio.to_thread(rig.docker.containers.get, agent_id)
+        cfg = ContainerConfig(
+            sid,
+            AGENT_IMAGE,
+            rig.runtime_dir,
+            "ws://localhost",
+            response.json()["runtime_token"],
+        )
+        subnet = await asyncio.to_thread(inspect_topology, rig, cfg, agent_id)
+        target = str(egress_address(subnet))
+        peer = await asyncio.to_thread(rig.egress, cfg)
+        mounts = {mount["Destination"] for mount in agent.attrs["Mounts"]}
+        assert "/run/sa/channel.sock" in mounts
+        assert "/run/sa-egress/token" not in mounts and "/run/sa-egress/channel.sock" not in mounts
+        assert not {str(directory / name) for name in ("t", "e")} & {
+            mount["Source"] for mount in agent.attrs["Mounts"]
+        }
+        env = dict(item.split("=", 1) for item in agent.attrs["Config"]["Env"])
+        assert all(
+            env[key] == value for key, value in proxy_environment(IPv4Address(target)).items()
+        )
+        assert not any(key.startswith("SA_EGRESS_") for key in env)
+        assert not await asyncio.to_thread(
+            rig.docker.containers.list,
+            all=True,
+            filters={"label": ["sa.role=preflight", "sa.managed=1", f"sa.test={rig.run_id}"]},
+        )
+
+        async def probe(mode: str) -> None:
+            result = await asyncio.to_thread(
+                agent.exec_run,
+                [
+                    "python3",
+                    "-c",
+                    MANAGED_PROXY_PROBE,
+                    mode,
+                    target,
+                    str(PROXY_PORT),
+                    str(directory / "t"),
+                    str(directory / "e"),
+                ],
+            )
+            assert result.exit_code == 0, result.output.decode("utf-8", errors="replace")
+
+        await probe("isolation")
+        if scenario == "online":
+            async with asyncio.timeout(8):
+                while role._peer is None:
+                    await asyncio.sleep(0.05)
+            await probe("allow")
+            await probe("deny")
+            await asyncio.to_thread(
+                agent.exec_run,
+                ["python3", "-c", MANAGED_PROXY_PROBE, "hold", target, str(PROXY_PORT)],
+                detach=True,
+            )
+            async with asyncio.timeout(10):
+                while (
+                    await asyncio.to_thread(
+                        agent.exec_run, ["test", "-f", "/tmp/sa-proxy-tls-ready"]
+                    )
+                ).exit_code:
+                    await asyncio.sleep(0.05)
+            # Start the witness before the kill so Docker exec startup cannot hide the gap.
+            gap = asyncio.create_task(probe("gap"))
+            try:
+                async with asyncio.timeout(5):
+                    while (
+                        await asyncio.to_thread(
+                            agent.exec_run, ["test", "-f", "/tmp/sa-proxy-gap-ready"]
+                        )
+                    ).exit_code:
+                        await asyncio.sleep(0.05)
+                assert not gap.done(), "Proxy became unreachable before the test killed it"
+                await asyncio.to_thread(peer.kill, signal="SIGKILL")
+                await gap
+            finally:
+                if not gap.done():
+                    gap.cancel()
+                    await asyncio.gather(gap, return_exceptions=True)
+            async with asyncio.timeout(8):
+                while True:
+                    await asyncio.to_thread(peer.reload)
+                    if peer.attrs["State"].get("Health", {}).get("Status") == "healthy" and (
+                        peer.attrs["State"]["Running"] and role._peer is not None
+                    ):
+                        break
+                    await asyncio.sleep(0.1)
+            actual_peer = await asyncio.to_thread(rig.egress, cfg)
+            assert actual_peer.id == peer.id
+            network_name = session_network_name(sid)
+            assert (
+                actual_peer.attrs["NetworkSettings"]["Networks"][network_name]["IPAddress"]
+                == target
+            )
+            await probe("allow")
+        action = "kill" if scenario == "online" else "stop"
+        ended = await client.post(f"{url}/{action}")
+        assert ended.status_code == 200, ended.text
+        assert sid not in app.state.egress_channels and not directory.exists()
+        assert not (rig.manager.state_dir / str(sid)).exists()
+        assert not await asyncio.to_thread(
+            rig.docker.containers.list, all=True, filters={"label": f"sa.session={sid}"}
+        )
+        assert not await asyncio.to_thread(
+            rig.docker.networks.list, filters={"label": f"sa.session={sid}"}
+        )
+        assert not await asyncio.to_thread(
+            rig.docker.volumes.list, filters={"label": f"sa.session={sid}"}
+        )
+    if scenario == "online":
+        trail = audit_root / "sessions" / str(sid) / "audit.jsonl"
+        assert verify(trail, anchor=True).valid
+        events = [json.loads(line)["event"] for line in trail.read_text().splitlines()]
+        assert {event["allow"] for event in events if event["type"] == "policy.verdict"} == {
+            True,
+            False,
+        }
+        assert any(
+            event["type"] == "net.admission" and event["dest_host"] == "pypi.org"
+            for event in events
+        )
+        assert any(
+            event["type"] == "net.close"
+            and event.get("bytes_up", 0) > 100
+            and event.get("bytes_down", 0) > 100
+            for event in events
+        )
+        assert any(
+            event["type"] == "net.close"
+            and event.get("interrupted")
+            and event.get("reason") == "link_lost"
+            for event in events
+        )

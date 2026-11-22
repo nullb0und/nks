@@ -6,20 +6,22 @@ import json
 import logging
 import os
 import re
+import socket
+import subprocess
 import sys
 import tarfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from ipaddress import IPv4Network, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_network
 from pathlib import Path
 from threading import RLock
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import docker
 from docker.types import IPAMConfig, IPAMPool, Ulimit
@@ -27,11 +29,24 @@ from requests import exceptions as request_errors
 
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
+    PROXY_PORT,
     SESSION_PREFIX_LENGTH,
+    blocked_networks_value,
     egress_address,
+    proxy_environment,
     session_network_labels,
     session_network_name,
     session_subnet,
+)
+from supervisor.egress_preflight import (
+    INVALID_PREFLIGHT_PORT,
+    PREFLIGHT_PORT_ENV,
+    PROBE,
+    PROBE_FAILURES,
+    PreflightProbeError,
+    ProbeResult,
+    host_addresses,
+    probe_results,
 )
 from supervisor.private_files import private_directory, private_file
 
@@ -80,10 +95,11 @@ class DockerFailure(RuntimeError):
         *,
         status_code: int | None = None,
         daemon_message: str | None = None,
+        safe_detail: str | None = None,
     ) -> None:
         self.code, self.operation = code, operation
         self.status_code, self.daemon_message = status_code, daemon_message
-        self.public_message = MESSAGES[code]
+        self.public_message = safe_detail or MESSAGES[code]
         if status_code is None:
             super().__init__(self.public_message)
         else:
@@ -298,6 +314,7 @@ class _SessionNetwork:
     agent_network_id: str | None = None
     directory: Path | None = None
     pending_volume: str | None = None
+    managed_proxy: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +324,9 @@ class RuntimeLaunch:
     image_id: str = "ubuntu-python"
     channel_socket: Path | None = None
     network: str = "bridge"
+    egress_mode: Literal["off", "proxy"] = "off"
+    egress_image: str | None = None
+    expected_image_id: str | None = None
 
 
 class DockerManager:
@@ -318,7 +338,13 @@ class DockerManager:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         subnet_pool: IPv4Network = DEFAULT_SUBNET_POOL,
         cleanup_scope: str | None = None,
+        preflight_port: int | None = None,
     ) -> None:
+        if preflight_port is not None and (
+            type(preflight_port) is not int or not 1024 <= preflight_port <= 65535
+        ):
+            raise ValueError(INVALID_PREFLIGHT_PORT)
+        self._preflight_port = preflight_port
         if (
             not isinstance(subnet_pool, IPv4Network)
             or subnet_pool.prefixlen > SESSION_PREFIX_LENGTH
@@ -334,6 +360,8 @@ class DockerManager:
         self._subnet_pool = subnet_pool
         self._scope_labels = {} if cleanup_scope is None else {"sa.test": cleanup_scope}
         self._out_id: str | None = None
+        self._created_out_id: str | None = None
+        self._preflight_result: bool | DockerFailure | None = None
         self._progress: deque[dict[str, Any]] = deque(maxlen=256)
         self._on_progress = on_progress
 
@@ -512,7 +540,7 @@ class DockerManager:
                 if bridge is None:
                     raise
             else:
-                self._out_id = response["Id"]
+                self._created_out_id = self._out_id = response["Id"]
                 bridge = self.client.networks.get(self._out_id)
         attrs = bridge.attrs
         if (
@@ -527,14 +555,302 @@ class DockerManager:
         self._out_id = str(bridge.id)
         return self._out_id
 
-    def _start_egress(self, session: _SessionNetwork) -> None:
-        spec = session.spec
+    def _verify_egress_image(self, spec: EgressSpec) -> None:
+        if not spec.image:
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_image",
+                safe_detail="A local egress image reference is required.",
+            )
         if not (0 < spec.ready_timeout <= 60) or not re.fullmatch(
             r"sha256:[0-9a-f]{64}", spec.expected_image_id
         ):
-            raise DockerFailure(DockerCode.INVALID_CONFIG, "egress_spec")
-        if self.client.images.get(spec.image).id != spec.expected_image_id:
-            raise DockerFailure(DockerCode.INVALID_CONFIG, "egress_image")
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_spec",
+                safe_detail="A valid expected SHA-256 egress image ID is required.",
+            )
+        try:
+            image = self.client.images.get(spec.image)
+        except docker.errors.ImageNotFound as error:
+            raise DockerFailure(
+                DockerCode.IMAGE_MISSING,
+                "egress_image",
+                safe_detail="The configured egress image is unavailable locally. Build it first.",
+            ) from error
+        if image.id != spec.expected_image_id:
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_image",
+                safe_detail="The local egress image ID differs from the configured expected ID.",
+            )
+
+    def _bridge_ipv4(self, name: str) -> tuple[IPv4Network, tuple[IPv4Address, ...]]:
+        try:
+            net = self.client.networks.get(name)
+        except docker.errors.NotFound as error:
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_gateway",
+                safe_detail=f"Required Docker bridge {name} was not found.",
+            ) from error
+        try:
+            pools = []
+            for config in (net.attrs.get("IPAM") or {}).get("Config") or []:
+                if isinstance(subnet := ip_network(config["Subnet"]), IPv4Network):
+                    if "Gateway" not in config:
+                        raise ValueError("missing IPv4 gateway")
+                    gateway = IPv4Address(config["Gateway"])
+                    if gateway not in subnet or gateway.is_unspecified:
+                        raise ValueError("gateway is outside its subnet")
+                    pools.append((subnet, gateway))
+            if not pools or net.attrs.get("Driver") != "bridge":
+                raise ValueError("no IPv4 bridge pool")
+            if net.name == EGRESS_OUT_NETWORK and len(pools) != 1:
+                raise ValueError("expected one IPv4 egress bridge pool")
+        except (KeyError, TypeError, ValueError) as error:
+            raise DockerFailure(
+                DockerCode.INVALID_CONFIG,
+                "egress_gateway",
+                safe_detail=f"Cannot determine IPv4 subnet and gateway for Docker bridge {name}.",
+            ) from error
+        return pools[0][0], tuple(gateway for _, gateway in pools)
+
+    def _host_addresses(self) -> tuple[IPv4Address | IPv6Address, ...]:
+        try:
+            return host_addresses()
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            raise DockerFailure(
+                DockerCode.OPERATION_FAILED,
+                "egress_host_addresses",
+                safe_detail="Cannot enumerate Linux host addresses with ip -j address show.",
+            ) from error
+
+    def preflight(self, spec: EgressSpec) -> None:
+        """Run the isolation test once. Cache both success and a safe failure."""
+        with self._lock:
+            if isinstance(self._preflight_result, DockerFailure):
+                previous = self._preflight_result
+                raise DockerFailure(
+                    previous.code, previous.operation, safe_detail=previous.public_message
+                ) from previous
+            if self._preflight_result is True:
+                return
+            out_before = self._created_out_id
+            try:
+                with operation("egress_preflight"):
+                    self._require_network_engine()
+                    self._verify_egress_image(spec)
+                    self._run_preflight(spec)
+            except DockerFailure as error:
+                self._preflight_result = error
+                self._rollback_new_out(out_before)
+                raise
+            self._preflight_result = True
+
+    def _run_preflight(self, spec: EgressSpec) -> None:
+        session = _SessionNetwork(uuid4(), spec)
+        plain_name = f"sa-preflight-{session.session_id.hex[:16]}"
+        labels = (
+            session_network_labels(session.session_id)
+            | self._scope_labels
+            | {"sa.role": "preflight"}
+        )
+        _, default_gateways = self._bridge_ipv4("bridge")
+        self._ensure_out_bridge()
+        _, out_gateways = self._bridge_ipv4(EGRESS_OUT_NETWORK)
+        targets = (
+            tuple(address for address in self._host_addresses() if isinstance(address, IPv4Address))
+            + default_gateways
+            + out_gateways
+        )
+        plain_id: str | None = None
+        containers: list[str] = []
+        failures: list[DockerFailure] = []
+        observations: list[ProbeResult] = []
+        try:
+            self._create_session_network(session)
+            assert session.network_id is not None
+            isolated = self.client.networks.get(session.network_id)
+            isolated_gateways = tuple(
+                IPv4Address(config["Gateway"])
+                for config in isolated.attrs["IPAM"]["Config"]
+                if config.get("Gateway")
+            )
+            plain_id = self.client.api.create_network(plain_name, driver="bridge", labels=labels)[
+                "Id"
+            ]
+            _, plain_gateways = self._bridge_ipv4(plain_name)
+            targets = tuple(dict.fromkeys(targets + plain_gateways + isolated_gateways))
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                try:
+                    if sys.platform != "win32":
+                        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind(("0.0.0.0", self._preflight_port or 0))
+                    listener.listen()
+                except OSError as error:
+                    requested = self._preflight_port
+                    target = "an ephemeral port" if requested is None else f"0.0.0.0:{requested}"
+                    detail = (
+                        os.strerror(error.errno)
+                        if error.errno is not None
+                        else type(error).__name__
+                    )
+                    message = f"Isolation preflight cannot listen on {target} ({detail})."
+                    if requested is not None:
+                        message += f" Choose an available {PREFLIGHT_PORT_ENV}."
+                    log.warning("egress.preflight_listener_failed %s", message)
+                    raise DockerFailure(
+                        DockerCode.INVALID_CONFIG, "egress_preflight", safe_detail=message
+                    ) from error
+                port = listener.getsockname()[1]
+                for mode, name in (("control", plain_name), ("isolated", isolated.name)):
+                    result = self.client.api.create_container(
+                        spec.expected_image_id,
+                        [PROBE, mode, str(port), *(str(target) for target in targets)],
+                        entrypoint=["python3", "-c"],
+                        name=f"{plain_name}-{mode}",
+                        labels=labels,
+                        user=spec.user,
+                        host_config=self.client.api.create_host_config(
+                            network_mode=name,
+                            read_only=True,
+                            cap_drop=["ALL"],
+                            security_opt=["no-new-privileges:true"],
+                        ),
+                        networking_config=self.client.api.create_networking_config(
+                            {name: self.client.api.create_endpoint_config()}
+                        ),
+                        use_config_proxy=False,
+                    )
+                    container_id = result["Id"]
+                    containers.append(container_id)
+                    container = self.client.containers.get(container_id)
+                    container.start()
+                    status: int | None = None
+                    try:
+                        status = container.wait(timeout=15)["StatusCode"]
+                        output = container.logs(stdout=True, stderr=False)
+                    except (docker.errors.DockerException, OSError) as error:
+                        if status is None:
+                            with suppress(docker.errors.DockerException, OSError):
+                                observations.extend(
+                                    probe_results(
+                                        container.logs(stdout=True, stderr=False),
+                                        name,
+                                        targets,
+                                        port,
+                                        isolated=mode == "isolated",
+                                    )
+                                )
+                        cause = PreflightProbeError(name, status, observations)
+                        cause.__cause__ = error
+                        reason = classify(error, "egress_preflight")
+                        stage = "finish the probe" if status is None else "read probe diagnostics"
+                        message = f"Isolation preflight could not {stage}. {reason.public_message}"
+                        log.warning("egress.preflight_probe_failed %s %s", message, cause)
+                        raise DockerFailure(
+                            reason.code, "egress_preflight", safe_detail=message
+                        ) from cause
+                    results = probe_results(
+                        output, name, targets, port, isolated=mode == "isolated"
+                    )
+                    observations.extend(results)
+                    expected_count = len(targets) + (2 if mode == "isolated" else 0)
+                    incomplete = status == 0 and len(results) != expected_count
+                    if status != 0 or incomplete:
+                        cause = PreflightProbeError(name, status, observations)
+                        message = PROBE_FAILURES.get(
+                            status, f"Isolation preflight {mode} probe exited with status {status}."
+                        )
+                        if incomplete:
+                            message = (
+                                f"Isolation preflight inconclusive: {mode} probe reported "
+                                f"{len(results)} of {expected_count} required results."
+                            )
+                        if status in (10, 12):
+                            counts = Counter(result.outcome for result in results)
+                            message += (
+                                f" TCP to port {port}: {counts['connected']} connected, "
+                                f"{counts['refused']} refused, "
+                                f"{counts['timed out']} timed out, {counts['error']} other errors."
+                            )
+                            if status == 10 and counts["timed out"]:
+                                message += (
+                                    " A host firewall (for example UFW with default deny incoming) "
+                                    "may block container-to-host traffic. Set "
+                                    f"{PREFLIGHT_PORT_ENV} and allow that port from Docker bridges."
+                                )
+                        log.warning("egress.preflight_probe_failed %s", cause)
+                        raise DockerFailure(
+                            DockerCode.INVALID_CONFIG, "egress_preflight", safe_detail=message
+                        ) from cause
+        finally:
+            for container_id in reversed(containers):
+                self._try_cleanup(
+                    failures,
+                    "remove_preflight_container",
+                    self.client.api.remove_container,
+                    container_id,
+                    force=True,
+                )
+            for network_id in (plain_id, session.network_id):
+                if network_id is not None:
+                    self._try_cleanup(
+                        failures,
+                        "remove_preflight_network",
+                        self.client.api.remove_network,
+                        network_id,
+                    )
+        if failures:
+            raise failures[0]
+
+    def _rollback_new_out(self, previous: str | None) -> None:
+        if (
+            (out_id := self._created_out_id) is not None
+            and out_id != previous
+            and self._try_cleanup([], "remove_egress_out", self._remove_empty_out, out_id)
+        ):
+            try:
+                self.client.networks.get(out_id)
+            except docker.errors.NotFound:
+                self._created_out_id = self._out_id = None
+            except docker.errors.DockerException:
+                log.warning("docker.cleanup_recheck_failed operation=remove_egress_out")
+
+    def _prepare_managed_egress(self, session: _SessionNetwork) -> None:
+        assert session.subnet is not None
+        self._ensure_out_bridge()
+        out_subnet, out_gateways = self._bridge_ipv4(EGRESS_OUT_NETWORK)
+        _, default_gateways = self._bridge_ipv4("bridge")
+        gateways = (*out_gateways, *default_gateways, *self._host_addresses())
+        blocked = ",".join(
+            dict.fromkeys(
+                part
+                for gateway in gateways
+                for part in blocked_networks_value(session.subnet, out_subnet, gateway).split(",")
+            )
+        )
+        session.spec = replace(
+            session.spec,
+            environment=session.spec.environment
+            | {
+                "SA_EGRESS_PROXY_PORT": str(PROXY_PORT),
+                "SA_EGRESS_MAX_CONNECTIONS": "64",
+                "SA_EGRESS_IDLE_TIMEOUT": "300",
+                "SA_EGRESS_MAX_DURATION": "3600",
+                "SA_EGRESS_VERDICT_DEADLINE": "5",
+                "SA_EGRESS_CACHE_TTL": "60",
+                "SA_EGRESS_REQUEST_TIMEOUT": "5",
+                "SA_EGRESS_HELLO_TIMEOUT": "5",
+                "SA_EGRESS_UPLOAD_CAP_BYTES": "",
+                "SA_EGRESS_BLOCKED_NETWORKS": blocked,
+            },
+        )
+
+    def _start_egress(self, session: _SessionNetwork) -> None:
+        spec = session.spec
+        self._verify_egress_image(spec)
         assert session.subnet is not None and session.network_id is not None
         address = str(egress_address(session.subnet))
         out_id = self._ensure_out_bridge()
@@ -576,6 +892,69 @@ class DockerManager:
         egress.start()
         self._wait_for_egress(egress, spec, spec.ready_timeout)
 
+    def egress_running(self, container_id: str) -> bool:
+        with self._lock, operation("egress_status"):
+            session = self._network_for_agent(container_id)
+            if session is None or session.egress_id is None:
+                return False
+            try:
+                peer = self.client.containers.get(session.egress_id)
+            except docker.errors.NotFound:
+                return False
+            state = peer.attrs["State"]
+            return bool(
+                state["Running"] and (state.get("Health") or {}).get("Status") != "unhealthy"
+            )
+
+    def disable_egress(self, container_id: str) -> None:
+        with self._lock, operation("remove_egress"):
+            if (session := self._network_for_agent(container_id)) is not None:
+                self._discard_egress(session)
+
+    def _discard_egress(self, session: _SessionNetwork) -> None:
+        if session.egress_id is not None:
+            with suppress(docker.errors.NotFound):
+                self.client.api.remove_container(session.egress_id, force=True)
+            session.egress_id = None
+
+    def restart_egress(
+        self, container_id: str, *, cancelled: Callable[[], bool] = lambda: False
+    ) -> None:
+        """Restart the existing container, falling back to a new one on its reserved IP."""
+        with self._lock, operation("restart_egress"):
+            if cancelled():
+                return
+            session = self._network_for_agent(container_id)
+            if session is None or session.network_id is None or not session.managed_proxy:
+                raise DockerFailure(DockerCode.CONFLICT, "restart_egress")
+            failure: BaseException | None = None
+            if session.egress_id is not None:
+                try:
+                    peer = self.client.containers.get(session.egress_id)
+                    if peer.attrs["State"]["Running"]:
+                        peer.stop(timeout=1)
+                    if cancelled():
+                        return
+                    peer.start()
+                    self._wait_for_egress(peer, session.spec, session.spec.ready_timeout)
+                    return
+                except (DockerFailure, docker.errors.DockerException, OSError) as error:
+                    failure = error
+            if cancelled():
+                return
+            try:
+                self._discard_egress(session)
+                if not cancelled():
+                    self._start_egress(session)
+            except Exception as error:
+                with suppress(docker.errors.DockerException, OSError):
+                    self._discard_egress(session)
+                if failure is not None:
+                    error.add_note(
+                        f"Same-container restart also failed ({type(failure).__name__})."
+                    )
+                raise
+
     def _wait_for_egress(self, egress: Any, spec: EgressSpec, timeout: float) -> None:
         deadline = monotonic() + timeout
         health = spec.healthcheck or (egress.attrs.get("Config") or {}).get("Healthcheck") or {}
@@ -587,25 +966,51 @@ class DockerManager:
             if state["Running"] and (not needs_health or status == "healthy"):
                 return
             if not state["Running"] or status == "unhealthy" or monotonic() >= deadline:
-                raise DockerFailure(DockerCode.OPERATION_FAILED, "egress_ready")
+                raise DockerFailure(
+                    DockerCode.OPERATION_FAILED,
+                    "egress_ready",
+                    safe_detail=(
+                        "Egress container failed its health deadline."
+                        if state["Running"] and status != "unhealthy"
+                        else "Docker operation failed: egress container reported unhealthy."
+                        if state["Running"]
+                        else f"Egress exited before readiness (exit code {state.get('ExitCode')})."
+                    ),
+                )
             sleep(min(0.05, max(0, deadline - monotonic())))
 
-    def create(self, cfg: ContainerConfig, *, egress: EgressSpec | None = None) -> str:
+    def create(
+        self, cfg: ContainerConfig, *, egress: EgressSpec | None = None, managed_proxy: bool = False
+    ) -> str:
         with self._lock, operation("create"):
             cfg.validate()
             if egress is None:
+                if managed_proxy:
+                    raise DockerFailure(
+                        DockerCode.INVALID_CONFIG,
+                        "egress_spec",
+                        safe_detail="Proxy mode requires a local egress image and expected ID.",
+                    )
                 return self._create_agent(cfg)
             if cfg.session_id in self._session_networks:
                 raise DockerFailure(DockerCode.CONFLICT, "create")
-            self._require_network_engine()
-            session = _SessionNetwork(cfg.session_id, egress)
-            self._session_networks[cfg.session_id] = session
+            out_before = self._created_out_id
+            session = _SessionNetwork(cfg.session_id, egress, managed_proxy=managed_proxy)
             try:
+                if managed_proxy:
+                    self.preflight(egress)
+                else:
+                    self._require_network_engine()
+                self._session_networks[cfg.session_id] = session
                 self._create_session_network(session)
+                if session.managed_proxy:
+                    self._prepare_managed_egress(session)
                 self._start_egress(session)
                 return self._create_agent(cfg, session)
             except Exception:
                 self._teardown_network(session, retain=False)
+                if managed_proxy:
+                    self._rollback_new_out(out_before)
                 raise
 
     def _create_agent(self, cfg: ContainerConfig, session: _SessionNetwork | None = None) -> str:
@@ -785,6 +1190,9 @@ class DockerManager:
         name = session_network_name(session.session_id)
         values["network_mode"] = "none" if staging else name
         if not staging:
+            if session.managed_proxy:
+                assert session.subnet is not None
+                create["environment"] = proxy_environment(egress_address(session.subnet))
             endpoint = self.client.api.create_endpoint_config()
             create["networking_config"] = self.client.api.create_networking_config({name: endpoint})
         result = self.client.api.create_container(
@@ -860,7 +1268,7 @@ class DockerManager:
             container.start()
             self._records[container_id].ready = False
 
-    def resume(self, container_id: str) -> None:
+    def resume(self, container_id: str, *, egress: EgressSpec | None = None) -> None:
         """Reattach a retained agent to its original subnet before starting it."""
         with self._lock, operation("resume"):
             session = self._network_for_agent(container_id)
@@ -872,8 +1280,12 @@ class DockerManager:
             self._require_network_engine()
             if self._get(container_id).status not in {"created", "exited"}:
                 raise DockerFailure(DockerCode.CONFLICT, "resume")
+            if egress is not None:
+                session.spec = egress
             try:
                 self._create_session_network(session)
+                if session.managed_proxy:
+                    self._prepare_managed_egress(session)
                 self._start_egress(session)
                 session.agent_network_id = session.network_id
                 self.client.networks.get(session.network_id).connect(container_id)
@@ -1082,6 +1494,10 @@ class DockerManager:
                 "exit_code": state.get("ExitCode"),
             }
 
+    def local_image_digest(self, image: str) -> str:
+        with self._lock, operation("inspect_agent_image"):
+            return str(self.client.images.get(image).id)
+
     def image_digest(self, container_id: str) -> str:
         with self._lock, operation("image_digest"):
             digest: str = self._get(container_id).attrs["Image"]
@@ -1145,7 +1561,11 @@ class DockerManager:
                     labels.get("sa.role") == "egress"
                     and container.name == f"sa-egress-{session.hex[:16]}"
                 )
-                if not (agent or egress):
+                preflight = labels.get("sa.role") == "preflight" and container.name in {
+                    f"sa-preflight-{session.hex[:16]}-control",
+                    f"sa-preflight-{session.hex[:16]}-isolated",
+                }
+                if not (agent or egress or preflight):
                     continue
                 if self._try_cleanup(
                     failures, "remove_orphan_container", container.remove, force=True
@@ -1170,7 +1590,13 @@ class DockerManager:
             for network in self.client.networks.list(filters=filters):
                 labels = network.attrs.get("Labels") or {}
                 session = self._orphan_session(labels, active)
-                if session is not None and network.name == session_network_name(session):
+                if session is not None and (
+                    network.name == session_network_name(session)
+                    or (
+                        labels.get("sa.role") == "preflight"
+                        and network.name == f"sa-preflight-{session.hex[:16]}"
+                    )
+                ):
                     self._try_cleanup(failures, "remove_orphan_network", network.remove)
                 elif network.name == EGRESS_OUT_NETWORK:
                     shared_ids.append(network.id)
@@ -1227,7 +1653,7 @@ class DockerManager:
                 for session in tuple(self._session_networks.values()):
                     record = self._records.get(session.agent_id) if session.agent_id else None
                     retain = record is not None and not record.config.fresh
-                    self._teardown_network(session, retain=retain)
+                    failures.extend(self._teardown_network(session, retain=retain))
                     if retain and (directory := session.directory) is not None:
                         self._try_cleanup(
                             failures, "remove_session_files", lambda: self._remove_files(directory)
@@ -1238,3 +1664,5 @@ class DockerManager:
                     )
             finally:
                 self._client.close()
+            if failures:
+                raise failures[0]

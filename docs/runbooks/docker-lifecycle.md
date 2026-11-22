@@ -39,6 +39,34 @@ or physical termination fails. The Linux socket is mode 0666 inside that
 protected host parent so an arbitrary
 guest's fixed UID can connect. Authentication still requires the session token.
 
+## Native Linux proxy preflight
+
+In `SAW_EGRESS_MODE=proxy`, the first launch runs an isolation preflight. Its
+positive control requires a real TCP connection from a temporary plain Docker
+bridge to a supervisor listener. Hosts with a default-deny inbound firewall
+such as UFW can block that connection. The supervisor logs the probe address,
+port, originating network, outcome and duration. A refusal is reported
+separately from a timeout. Either result is inconclusive if no target connects.
+
+For such hosts, choose a dedicated available port and allow only that TCP port
+from the Docker bridge address ranges in use. For example, if the bridges are
+in `172.16.0.0/12` and the chosen port is `18765`, an administrator can run:
+
+```sh
+ufw allow from 172.16.0.0/12 to any port 18765 proto tcp
+```
+
+Start the supervisor with `SAW_EGRESS_PREFLIGHT_PORT=18765` in its environment.
+For the Docker-marked topology and online tests, use `SA_EGRESS_PREFLIGHT_PORT=18765`.
+The setting accepts integers from 1024 through 65535, uses an ephemeral port when
+unset, and fails if the selected port is occupied. Restart the supervisor after
+changing the setting or firewall because it caches the preflight result.
+
+This rule is for the preflight positive control. The temporary listener closes
+after the probe, and the supervisor never edits host firewall rules. The
+isolated container must still be unable to reach the host listener. A bridge
+config inspection cannot measure real host reachability.
+
 ## Control API
 
 Every endpoint below requires the supervisor control bearer credential; a

@@ -12,6 +12,7 @@ import uvicorn
 
 from supervisor.app import create_app
 from supervisor.docker_mgr import DockerManager, RuntimeLaunch
+from supervisor.egress_preflight import PREFLIGHT_PORT_ENV, parse_preflight_port
 from supervisor.listeners import MAX_MESSAGE_BYTES, bind_loopback
 from supervisor.model_proxy import ModelProxy, ProxySettings
 from supervisor.private_files import private_directory
@@ -37,11 +38,26 @@ def main() -> None:
     )
     parser.add_argument("--image-id", default="ubuntu-python")
     parser.add_argument(
+        "--egress-mode", choices=("off", "proxy"), default=os.getenv("SAW_EGRESS_MODE", "off")
+    )
+    parser.add_argument("--egress-image", default=os.getenv("SAW_EGRESS_IMAGE"))
+    parser.add_argument("--egress-image-id", default=os.getenv("SAW_EGRESS_IMAGE_ID"))
+    parser.add_argument(
         "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"
     )
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
+    if args.egress_mode not in {"off", "proxy"}:
+        parser.error("SAW_EGRESS_MODE must be off or proxy")
+    if args.egress_mode == "proxy" and args.runtime_dir is None:
+        parser.error("Proxy mode requires --runtime-dir")
+    preflight_port = None
+    if args.egress_mode == "proxy":
+        try:
+            preflight_port = parse_preflight_port(os.environ.get(PREFLIGHT_PORT_ENV))
+        except ValueError as error:
+            parser.error(str(error))
     token = secrets.token_urlsafe(32)
     if args.runtime_dir is not None and args.state_dir is None:
         parser.error("--runtime-dir requires --state-dir")
@@ -63,13 +79,16 @@ def main() -> None:
                     args.channel_socket or state_dir / "channels" / "channel.sock"
                 ).resolve()
                 private_directory(channel_socket.parent)
-            docker_manager = DockerManager(state_dir)
+            docker_manager = DockerManager(state_dir, preflight_port=preflight_port)
             runtime_launch = RuntimeLaunch(
                 runtime_dir=args.runtime_dir.resolve(),
                 channel_base_url=f"ws://host.docker.internal:{listener.getsockname()[1]}",
                 image_id=args.image_id,
                 channel_socket=channel_socket,
                 network="none" if channel_socket is not None else "bridge",
+                egress_mode=args.egress_mode,
+                egress_image=args.egress_image,
+                expected_image_id=args.egress_image_id,
             )
         app = create_app(
             token,

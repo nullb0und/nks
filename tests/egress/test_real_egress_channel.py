@@ -743,3 +743,49 @@ async def test_proxy_reports_best_effort_backlog_loss_to_real_audit_writer(tmp_p
         await session.stop()
         assert [event["dropped_events"] for event in session.records("net.audit_gap")] == [2]
         assert verify(session.trail, anchor=True).valid
+
+
+async def test_proxy_restart_unix_reconnect_after_interrupted_close(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("Native Linux egress Unix socket")
+    async with supervisor(tmp_path, unix=True) as control, listen(held_origin) as upstream:
+        session = await control.session()
+        endpoint = session.endpoint
+        assert endpoint.socket_path is not None
+        role = control.app.state.egress_channels[endpoint.session_id]
+        async with (
+            real_link(endpoint) as first,
+            real_proxy(endpoint, first, upstream) as port,
+        ):
+            reader, writer = await admitted(port, end=False)
+            async with asyncio.timeout(5):
+                duplicate = WebSocketLink(
+                    endpoint.url,
+                    endpoint.session_id,
+                    endpoint.token_file,
+                    socket_path=endpoint.socket_path,
+                )
+                duplicate.start()
+                try:
+                    await eventually(lambda: duplicate.last_error is not None)
+                    assert (
+                        duplicate.last_error is not None and duplicate.last_error.status_code == 403
+                    )
+                    role.accept_reconnect(False)
+                    await role.drop_peer()
+                    await first.wait_disconnected()
+                    assert await eof(reader) == b""
+                    await shut(writer)
+                    await eventually(lambda: bool(session.records("net.close")))
+                    await first.close()
+                    role.accept_reconnect(True)
+                    await duplicate.wait_connected()
+                    assert duplicate.connected
+                finally:
+                    await duplicate.close()
+        await session.stop()
+    (record,) = session.records("net.close")
+    (admission,) = session.records("net.admission")
+    assert record["interrupted"] and record["reason"] == "link_lost"
+    assert record["connection_id"] == admission["connection_id"]
+    assert verify(session.trail, anchor=True).valid

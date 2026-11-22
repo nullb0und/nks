@@ -243,6 +243,71 @@ and `codeload.github.com` for
 Everything else defaults to deny. The maintainer approved the list for
 Phase 4. Package-manager requests and actual redirects are verified there.
 
+### Native Linux opt-in
+
+Phase 4a adds `--egress-mode proxy` or `SAW_EGRESS_MODE=proxy`. The default
+`off` preserves the existing Linux A4 and Windows launch behavior. Proxy mode
+requires native Linux, the agent A4 socket, auditing, a non-root supervisor,
+and both `SAW_EGRESS_IMAGE` and `SAW_EGRESS_IMAGE_ID` (or their CLI flags).
+The ID is passed through the existing `EgressSpec.expected_image_id`. The
+default flips in Phase 4b after acceptance.
+
+Open the audit writer and a separate egress-role Unix WebSocket before starting
+egress. The proxy token belongs to the supervisor with mode 0600. The token
+and socket are mounted read-only into egress alone, which runs as the
+supervisor's UID and GID. The agent retains its existing A4 mount and receives
+only the six proxy variables. The manager verifies the local image ID, creates
+the isolated bridge, derives the egress address from the actual subnet, starts
+egress and checks its health before starting the agent. It inspects the default
+Docker bridge and `sa-egress-out` for their IPv4 gateways and blocks both
+gateways, the two session and out subnets, and the host addresses found via
+`ip -j address show`. An unknown required gateway rejects the launch.
+
+Run the behavioral preflight once per supervisor lifetime and cache either
+outcome. Verify Engine 28.0 or later and use the pinned local egress image to
+run two short probes. A temporary normal bridge must reach a supervisor IPv4
+listener on an ephemeral port by default. This positive control makes an unreachable
+listener or a host firewall that hides it an inconclusive result. The
+temporary isolated bridge uses the real session bridge settings and verified
+IPv6-off IPAM. It must show no default route and must fail to connect to the
+same listener via each discovered IPv4 host address and Docker gateway,
+including an isolated IPAM gateway when present. UDP and unprivileged ICMP
+sends to 1.1.1.1 must fail with no route. Remove the temporary containers and
+networks by ID even on failure. Startup cleanup recognizes their managed
+names and labels if the supervisor crashed.
+
+On default-deny hosts, set `SAW_EGRESS_PREFLIGHT_PORT` to a dedicated TCP port
+from 1024 through 65535 and allow that port from the Docker bridge address
+ranges. For example, for local bridges within `172.16.0.0/12` use
+`ufw allow from 172.16.0.0/12 to any port <port> proto tcp`. The supervisor
+binds the listener for the preflight only and never changes firewall rules.
+This allowance is for the positive control and leaves the isolated-network
+criteria intact. A refusal is reported separately from a timeout and cannot
+satisfy the positive control. Logs record target, network, outcome and
+duration. Structural inspection alone cannot show whether host ports are
+actually reachable. See the [Docker lifecycle runbook](../runbooks/docker-lifecycle.md#native-linux-proxy-preflight).
+
+Poll egress state every 0.5 seconds during an active launch. The isolated
+agent has no route while egress is unavailable. Disable proxy-role acceptance
+and record interrupted closes on the old link before retrying. Start the same
+container first to preserve its address, and recreate it at that address if
+start or readiness fails. Reopen the role after readiness. Back off by
+0.5, 1, then 2 seconds, with up to five attempts in a rolling five-minute
+window. On exhaustion, remove egress, keep the agent and its A4 channel live,
+write `egress.unavailable`, and expose `egress_error` on the session's
+container status. Intentional stop and kill cancel pending recovery. Logical
+pause and resume keep the channel and supervision alive. A physically
+retained agent can reattach to the original subnet within the same
+DockerManager lifetime with a live egress spec.
+
+On teardown close the proxy role and remove its private per-session directory.
+The managed credential root is `<state-dir>/eg`. Proxy-mode startup cleanup
+after Docker orphan removal recognizes same-owner directories named by the first
+16 hexadecimal UUID characters, containing only the known token (`t`) and
+socket (`e`). It leaves symlinks and directories with unexpected contents
+alone. Neither the token nor the proxy-role endpoint is exposed in the
+control API or mounted into the agent.
+
 ### Implementation order
 
 1. Record this contract, its pure launch helpers, and the proxy message schema.
@@ -251,9 +316,8 @@ Phase 4. Package-manager requests and actual redirects are verified there.
    dispatch, presets and audit (3b), then the local image and hardening (3c).
 4. Integrate the real image and run Linux acceptance. From egress A, verify
    that TCP connections to the external-bridge IP of egress B fail on both
-   ports 3128 and 8765. Wire the `blocked_networks_value` helper into launch to
-   populate `SA_EGRESS_BLOCKED_NETWORKS` from the session subnet, shared bridge
-   subnet and host gateway. Mount the egress-only socket and token on Linux.
+   ports 3128 and 8765. Complete package-manager, Desktop and latency
+   acceptance before enabling proxy mode by default.
 5. Run the Desktop acceptance suite manually from a runbook and record the
    results in Spike A. Unit test the Desktop relay on Linux first.
 
