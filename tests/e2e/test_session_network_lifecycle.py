@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -698,13 +699,16 @@ _APT_OPTIONS = [
 
 
 async def package_manager_probes(agent: Any, tool: str) -> None:
-    async def run(cmd: list[str], *, denied: bool = False) -> None:
+    async def run(step: str, cmd: list[str], *, denied: bool = False) -> None:
         result = await asyncio.to_thread(agent.exec_run, cmd)
         output = result.output.decode("utf-8", errors="replace")
+        diagnostic = f"{tool} {step} (exit {result.exit_code})\n{output}"
         if denied:
-            assert result.exit_code != 0 and "403" in output, output
+            assert result.exit_code != 0, diagnostic
+            if tool != "pip":
+                assert "403" in output, diagnostic
         else:
-            assert result.exit_code == 0, output
+            assert result.exit_code == 0, diagnostic
 
     if tool == "pip":
         args = [
@@ -713,23 +717,40 @@ async def package_manager_probes(agent: Any, tool: str) -> None:
             "pip",
             "install",
             "--disable-pip-version-check",
-            "--verbose",
             "--no-cache-dir",
             "--no-deps",
             "--only-binary=:all:",
             "--retries",
             "0",
-            "--timeout",
-            "10",
         ]
         await run(
-            args
-            + ["--index-url", "https://pypi.org/simple", "--target", "/workspace/pip", "idna==3.10"]
-        )
-        await run(["test", "-f", "/workspace/pip/idna-3.10.dist-info/METADATA"])
-        await run(
+            "install from PyPI",
             args
             + [
+                "--verbose",
+                "--timeout",
+                "10",
+                "--index-url",
+                "https://pypi.org/simple",
+                "--target",
+                "/workspace/pip",
+                "idna==3.10",
+            ],
+        )
+        await run(
+            "verify installed metadata",
+            [
+                "test",
+                "-f",
+                "/workspace/pip/idna-3.10.dist-info/METADATA",
+            ],
+        )
+        await run(
+            "reject example.com index",
+            args
+            + [
+                "--timeout",
+                "5",
                 "--index-url",
                 "https://example.com/simple",
                 "--target",
@@ -748,10 +769,19 @@ async def package_manager_probes(agent: Any, tool: str) -> None:
             "--fetch-retries=0",
             "--fetch-timeout=10000",
         ]
-        await run(["mkdir", "-p", "/workspace/npm", "/workspace/npm-denied"])
-        await run(args + ["--prefix", "/workspace/npm", "is-number@7.0.0"])
-        await run(["test", "-f", "/workspace/npm/node_modules/is-number/package.json"])
         await run(
+            "create workspace directories",
+            ["mkdir", "-p", "/workspace/npm", "/workspace/npm-denied"],
+        )
+        await run(
+            "install from npm registry", args + ["--prefix", "/workspace/npm", "is-number@7.0.0"]
+        )
+        await run(
+            "verify installed package",
+            ["test", "-f", "/workspace/npm/node_modules/is-number/package.json"],
+        )
+        await run(
+            "reject example.com registry",
             args
             + [
                 "--prefix",
@@ -763,24 +793,27 @@ async def package_manager_probes(agent: Any, tool: str) -> None:
         )
     else:
         await run(
+            "create lists and cache directories",
             [
                 "mkdir",
                 "-p",
                 "/workspace/sa-apt/lists/partial",
                 "/workspace/sa-apt/cache/archives/partial",
-            ]
+            ],
         )
         args = ["apt-get", "update", "--error-on=any", *_APT_OPTIONS]
-        await run(args)
+        await run("update from configured mirrors", args)
         await run(
+            "write denied source list",
             [
                 "sh",
                 "-c",
                 "printf '%s\n' 'deb https://example.com/debian stable main' "
                 "> /workspace/sa-apt/denied.list",
-            ]
+            ],
         )
         await run(
+            "reject example.com mirror",
             args
             + [
                 "-o",
@@ -792,7 +825,31 @@ async def package_manager_probes(agent: Any, tool: str) -> None:
         )
 
 
-def package_audit_complete(trail: Path, hosts: tuple[str, ...]) -> bool:
+@pytest.mark.anyio
+async def test_pip_denied_probe_accepts_nonzero_without_http_status() -> None:
+    commands: list[list[str]] = []
+
+    def exec_run(cmd: list[str]) -> SimpleNamespace:
+        commands.append(cmd)
+        if "https://example.com/simple" in cmd:
+            return SimpleNamespace(
+                exit_code=1,
+                output=b"Could not find a version that satisfies the requirement idna==3.10",
+            )
+        return SimpleNamespace(exit_code=0, output=b"")
+
+    await package_manager_probes(SimpleNamespace(exec_run=exec_run), "pip")
+    install, verify_metadata, denied = commands
+    assert "https://pypi.org/simple" in install
+    assert verify_metadata == ["test", "-f", "/workspace/pip/idna-3.10.dist-info/METADATA"]
+    assert "https://example.com/simple" in denied
+    assert denied[denied.index("--retries") + 1] == "0"
+    assert denied[denied.index("--timeout") + 1] == "5"
+
+
+def package_audit_complete(
+    trail: Path, hosts: tuple[str, ...], *, require_local_denial: bool = False
+) -> bool:
     events = [
         json.loads(row)["event"]
         for row in trail.read_bytes().splitlines(keepends=True)
@@ -819,8 +876,19 @@ def package_audit_complete(trail: Path, hosts: tuple[str, ...]) -> bool:
             for event in admissions
         ):
             return False
-    return any(
-        not event["allow"] and event["payload"]["host"] == "example.com" for event in verdicts
+    denied_ids = {
+        event["payload"]["connection_id"]
+        for event in verdicts
+        if not event["allow"] and event["payload"]["host"] == "example.com"
+    }
+    return bool(denied_ids) and (
+        not require_local_denial
+        or any(
+            event["type"] == "net.denial"
+            and event["reason"] == "policy_denied"
+            and event["connection_id"] in denied_ids
+            for event in events
+        )
     )
 
 
@@ -891,10 +959,10 @@ async def test_package_managers_through_managed_proxy(
         trail = audit_root / "sessions" / str(session) / "audit.jsonl"
         try:
             async with asyncio.timeout(5):
-                while not package_audit_complete(trail, hosts):
+                while not package_audit_complete(trail, hosts, require_local_denial=tool == "pip"):
                     await asyncio.sleep(0.05)
         except TimeoutError:
-            pytest.fail(f"Missing correlated package-manager audit records for {hosts} in {trail}")
+            pytest.fail(f"{tool} audit check failed for {(*hosts, 'example.com')} in {trail}")
         stopped = await client.post(url + "/stop")
         assert stopped.status_code == 200, stopped.text
         assert not (rig.manager.state_dir / "eg" / session.hex[:16]).exists()
