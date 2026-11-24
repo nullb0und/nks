@@ -10,6 +10,7 @@ from supervisor.policy.locations import PolicyLocations
 from infra.dev.build_supervisor_sidecar import stage_data
 
 PRESETS = Path(__file__).resolve().parents[1] / "src/supervisor/presets"
+EGRESS_PRESETS = ("strict", "balanced", "permissive")
 PACKAGE_HOSTS = {
     "pypi.org",
     "files.pythonhosted.org",
@@ -20,13 +21,17 @@ PACKAGE_HOSTS = {
 GITHUB_HOSTS = {"github.com", "codeload.github.com", "release-assets.githubusercontent.com"}
 
 
-@pytest.mark.parametrize("name", ["strict", "balanced", "permissive"])
+def shipped_preset_names() -> list[str]:
+    names = sorted(path.stem for path in PRESETS.glob("*.yaml") if path.is_file())
+    assert set(EGRESS_PRESETS).issubset(names)
+    return names
+
+
+@pytest.mark.parametrize("name", EGRESS_PRESETS)
 def test_shipped_network_presets(tmp_path: Path, name: str) -> None:
     locations = PolicyLocations(tmp_path, PRESETS)
     assert [(item.name, item.source) for item in locations.list_policies()] == [
-        ("balanced", "preset"),
-        ("permissive", "preset"),
-        ("strict", "preset"),
+        (preset_name, "preset") for preset_name in shipped_preset_names()
     ]
     path = locations.resolve_policy(name)
     assert path.name == f"{name}.yaml" and "PROPOSED" in path.read_text()
@@ -41,7 +46,8 @@ def test_shipped_network_presets(tmp_path: Path, name: str) -> None:
 
 
 def test_frozen_supervisor_stages_all_shipped_presets(tmp_path: Path) -> None:
+    expected_names = shipped_preset_names()
     args = stage_data(tmp_path)
-    assert sum(arg.endswith("supervisor/presets") for arg in args) == 3
+    assert sum(arg.endswith("supervisor/presets") for arg in args) == len(expected_names)
     locations = PolicyLocations(tmp_path / "data", tmp_path / "supervisor/presets")
-    assert [item.name for item in locations.list_policies()] == ["balanced", "permissive", "strict"]
+    assert [item.name for item in locations.list_policies()] == expected_names
