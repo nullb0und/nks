@@ -68,7 +68,8 @@ fn main() {
     let mut tools = serde_json::Map::new();
     for (kind, file) in [
         ("exec.request", "exec-request.schema.json"),
-        ("file.request", "file-request.schema.json"),
+        ("file.request", "v3/file-read.schema.json"),
+        ("file.list", "v3/file-list.schema.json"),
         ("file.submit", "file-submit.schema.json"),
         ("host.request", "host-request.schema.json"),
         ("net.connect", "net-connect.schema.json"),

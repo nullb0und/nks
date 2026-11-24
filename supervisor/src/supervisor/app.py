@@ -11,7 +11,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -33,6 +33,7 @@ from supervisor.catalog import ImageCatalog
 from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.model_proxy import ModelProxy
 from supervisor.model_proxy.protocol import ProxyError, normalize
@@ -46,6 +47,7 @@ from supervisor.policy import (
 from supervisor.policy.locations import PolicyLocationError, PolicyLocations
 from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
+from supervisor.project_paths import ProjectRoot
 from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import (
     CHAT_SUBPROTOCOL,
@@ -168,6 +170,8 @@ def create_app(
     audits: dict[UUID, AuditWriter] = {}
     feed_for = lru_cache(maxsize=4)(AuditFeed)
     request_handler = RequestHandler()
+    file_brokers: dict[UUID, FileBroker] = {}
+    file_limits = FileLimits.from_env()
     if audit_root is not None:
         audit_root = audit_root.resolve()
         if runtime_launch is not None:
@@ -486,11 +490,11 @@ def create_app(
     ) -> CreatedSession:
         response.headers["Cache-Control"] = "no-store"
         project_root = launch.project_root if launch is not None else None
+        project = None
         if project_root is not None:
-            path = Path(project_root)
             try:
-                if not path.is_absolute() or not await asyncio.to_thread(path.is_dir):
-                    raise ValueError
+                project = await asyncio.to_thread(ProjectRoot, project_root)
+                project_root = str(project.path)
             except (ValueError, OSError):
                 raise HTTPException(422, detail={"code": "invalid_project_root"}) from None
         if (
@@ -505,10 +509,20 @@ def create_app(
                 raise SessionConflict("Retry stop or kill for the previous container first")
             selected_snapshot = legacy_snapshot
             selected_platform: Platform = "windows" if os.name == "nt" else "posix"
-            if launch is not None and launch.policy_ref is not None:
+            permitted_roots = (project_root,) if project_root is not None else ()
+            policy_ref = launch.policy_ref if launch is not None else None
+            if policy_ref is not None or (project is not None and selected_snapshot is None):
                 try:
-                    source_path = policy_locations.resolve_policy(launch.policy_ref)
-                    loaded = load_policy_file(source_path, platform=selected_platform)
+                    source_path = (
+                        policy_locations.resolve_policy(policy_ref)
+                        if policy_ref is not None
+                        else Path(__file__).resolve().parent / "presets" / "project-read.yaml"
+                    )
+                    loaded = load_policy_file(
+                        source_path,
+                        platform=selected_platform,
+                        permitted_roots=permitted_roots,
+                    )
                 except PolicyLocationError as error:
                     raise HTTPException(status_code=422, detail=str(error)) from None
                 except PolicyFileError as error:
@@ -573,6 +587,7 @@ def create_app(
                         mem_limit=options.mem_limit,
                         channel_socket=channel_socket,
                         network=runtime_launch.network,
+                        project_read=project is not None and audit_root is not None,
                     )
                     containers[created.id] = await asyncio.to_thread(docker_manager.create, config)
                     if audit_root is not None:
@@ -598,6 +613,18 @@ def create_app(
                         ),
                         image_digest=image_digest,
                     )
+                    if (
+                        project is not None
+                        and docker_manager is not None
+                        and session_id in containers
+                    ):
+                        file_brokers[session_id] = FileBroker(
+                            project,
+                            audit_root / "sessions" / str(session_id) / "file-grants.sqlite",
+                            partial(docker_manager.copy_project_file, containers[session_id]),
+                            file_limits,
+                            (audit_root, docker_manager.state_dir.resolve()),
+                        )
                 if (
                     launch is not None
                     and launch.policy_ref is not None
@@ -608,7 +635,11 @@ def create_app(
                     reload_service = ReloadService(
                         active_holder,
                         selected_snapshot.source_path,
-                        load_fn=lambda path: load_policy_file(path, platform=selected_platform),
+                        load_fn=lambda path: load_policy_file(
+                            path,
+                            platform=selected_platform,
+                            permitted_roots=permitted_roots,
+                        ),
                         emit_warning=lambda event: audit_event(session_id, event),
                     )
                     reload_service.start()
@@ -620,6 +651,7 @@ def create_app(
                     transcript.initialize(created)
                     chats[session_id] = Chat(transcript)
             except BaseException:
+                file_brokers.pop(session_id, None)
                 if reload_service is not None:
                     reload_services.pop(session_id, None)
                     await reload_service.stop()
@@ -667,6 +699,8 @@ def create_app(
             async with gate:
                 stopping = action in {"stop", "kill"}
                 session = manager.transition(session_id, "stop" if stopping else action)
+                if stopping:
+                    file_brokers.pop(session_id, None)
                 if action == "pause" and (chat := chats.get(session_id)) is not None and chat.turn:
                     await cancel_turn(session_id)
                 if stopping and model_proxy is not None:
@@ -681,6 +715,7 @@ def create_app(
                         await asyncio.to_thread(docker_manager.start, container_id)
                     except DockerFailure:
                         manager.transition(session_id, "stop")
+                        file_brokers.pop(session_id, None)
                         listener = listeners.pop(session_id, None)
                         reload_service = reload_services.pop(session_id, None)
                         if reload_service is not None:
@@ -942,6 +977,30 @@ def create_app(
 
     app.include_router(api)
 
+    async def send_tool_reply(
+        websocket: WebSocket,
+        session_id: UUID,
+        reply: dict[str, Any],
+        version: int,
+    ) -> None:
+        await websocket.send_json(
+            envelope(
+                session_id,
+                "verdict",
+                {"id": reply["id"], "allow": reply["allow"]},
+                version=version,
+            )
+        )
+        if "result" in reply:
+            await websocket.send_json(
+                envelope(
+                    session_id,
+                    "tool.response",
+                    {"id": reply["id"], "result": reply["result"]},
+                    version=version,
+                )
+            )
+
     @app.websocket("/sessions/{session_id}/ws")
     async def runtime_channel(websocket: WebSocket, session_id: UUID) -> None:
         # Runtime clients can send headers; the browser-side spike protocol is separate.
@@ -1102,14 +1161,14 @@ def create_app(
                 allowed = (
                     {"model.request", "heartbeat"}
                     if version == 2
-                    else REQUEST_TYPES | {"heartbeat"}
+                    else REQUEST_TYPES | {"heartbeat"} | (FILE_REQUESTS if version >= 3 else set())
                 )
                 if kind not in allowed:
                     raise ValueError("Wrong message direction")
                 if (
                     connection is not None
                     and connection.interactive
-                    and kind in REQUEST_TYPES - {"model.request"}
+                    and kind in (REQUEST_TYPES | FILE_REQUESTS) - {"model.request"}
                 ):
                     # Policy and audit run in a task so heartbeats and cancellation
                     # can still be received during a slow decision.
@@ -1135,6 +1194,11 @@ def create_app(
                                 audit_required=audit_root is not None,
                                 running=manager.get(session_id).state == "running",
                                 schema_version=version,
+                                file_broker=file_brokers.get(session_id),
+                                still_running=lambda: (
+                                    manager.get(session_id).state == "running"
+                                    and not active_turn.cancelling
+                                ),
                             )
                             current_chat = chats.get(session_id)
                             if (
@@ -1145,9 +1209,7 @@ def create_app(
                                 and manager.get(session_id).state == "running"
                             ):
                                 async with asyncio.timeout(0.75):
-                                    await websocket.send_json(
-                                        envelope(session_id, "verdict", verdict, version=version)
-                                    )
+                                    await send_tool_reply(websocket, session_id, verdict, version)
                         except (WebSocketDisconnect, OSError, RuntimeError, TimeoutError):
                             await _close_channels([websocket])
 
@@ -1230,9 +1292,8 @@ def create_app(
                         session_id, {"type": kind, "input_bytes": len(text.encode())}
                     )
                     if managed_runtime:
-                        if kind in {
+                        if kind in FILE_REQUESTS | {
                             "exec.request",
-                            "file.request",
                             "file.submit",
                             "host.request",
                             "net.connect",
@@ -1246,11 +1307,10 @@ def create_app(
                                 audit_required=audit_root is not None,
                                 running=manager.get(session_id).state == "running",
                                 schema_version=version,
+                                file_broker=file_brokers.get(session_id),
                             )
                             if verdict is not None:
-                                await websocket.send_json(
-                                    envelope(session_id, "verdict", verdict, version=version)
-                                )
+                                await send_tool_reply(websocket, session_id, verdict, version)
                         elif (
                             not model_audited
                             or kind not in {"model.request", "heartbeat"}

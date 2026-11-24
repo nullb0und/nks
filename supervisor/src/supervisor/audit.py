@@ -335,6 +335,7 @@ class AuditWriter:
         self._stream = stream
         self._lock = lock
         self._seq = seq
+        self._next_seq = seq
         self._head = head
         self.committed_bytes = os.fstat(stream.fileno()).st_size
         self._committed_seq = seq - 1
@@ -397,12 +398,27 @@ class AuditWriter:
             raise
 
     def record(self, event: Mapping[str, Any]) -> None:
+        self._enqueue(_sanitize(event))
+
+    def _enqueue(self, event: dict[str, Any]) -> int:
         if self._stop_task is not None or self._task.done():
             raise AuditError(self._seq, "writer unavailable")
         try:
-            self._queue.put_nowait(_sanitize(event))
+            self._queue.put_nowait(event)
         except asyncio.QueueFull:
             raise AuditError(self._seq, "audit queue full") from None
+        seq = self._next_seq
+        self._next_seq += 1
+        return seq
+
+    async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None:
+        sanitized = _sanitize(event)
+        if sanitized.get("type") != event.get("type"):
+            raise AuditError(self._seq, "invalid durable audit event")
+        seq = self._enqueue(sanitized)
+        await self.wait_after(seq - 1, timeout)
+        if self._committed_seq < seq:
+            raise AuditError(seq, "audit write failed")
 
     def _write(self, events: list[dict[str, Any]]) -> int:
         for event in events:

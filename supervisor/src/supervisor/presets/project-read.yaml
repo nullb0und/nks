@@ -1,0 +1,12 @@
+version: 1
+preset: strict
+hard_deny: []
+allow:
+  - id: project.read
+    match:
+      kind: path
+      glob: "**"
+host_tools:
+  default: deny
+  allow: []
+default: deny

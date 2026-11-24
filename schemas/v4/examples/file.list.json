@@ -1,0 +1,8 @@
+{
+  "schema_version": 4,
+  "ts": "2026-10-16T12:00:00Z",
+  "session": "session",
+  "id": "file.list-1",
+  "type": "file.list",
+  "payload": {"path": "docs"}
+}
