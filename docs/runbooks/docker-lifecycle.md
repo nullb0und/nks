@@ -193,3 +193,17 @@ probe uses a separate 64 MiB container. No host fork bomb or disk-fill probe run
 [Combined validation](sa12-runtime-validation.md) records measured readiness and
 artifact evidence. Windows bridge networking is not an egress allowlist;
 SA-30/31 and SA-35/36 still own network enforcement and syscall isolation.
+
+## Phase 4c network acceptance
+
+The Linux matrix reuses the configured preflight port after the preflight
+listener closes. It needs no additional host firewall port. Cross-session
+positive controls listen inside the containers, with no published ports.
+Use `SA_NETWORK_TEST_LAN_HOST` to add a LAN target. That target needs a working
+positive control on the configured port. The test prints a skip if it is unset.
+
+On Docker Desktop, the supervisor's per-session runtime and proxy-role
+listeners also need to be reachable through the Desktop host mapping. These
+are OS-assigned TCP ports. Use the separate
+[Desktop validation procedure](desktop-egress-validation.md) to measure that
+path and record firewall requirements.

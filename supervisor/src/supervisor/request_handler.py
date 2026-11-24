@@ -54,6 +54,7 @@ class RequestHandler:
         legacy_policy_requests: bool = False,
         schema_version: int = 1,
         proxy_network: bool = False,
+        proxy_guest_exec: bool = False,
         audit_context: Mapping[str, Any] | None = None,
     ) -> dict[str, str | bool] | None:
         request_id = message.get("id")
@@ -109,7 +110,9 @@ class RequestHandler:
                         if legacy_policy_requests:
                             return snapshot.policy_set.evaluate_message(message)
                         events = events_from_message(message)
-                        return snapshot.policy_set.evaluate_all(events)
+                        return snapshot.policy_set.evaluate_all(
+                            events, proxy_guest_exec=kind == "exec.request" and proxy_guest_exec
+                        )
 
                     if schema_version != 1:
                         # The shared SA-13 adapter currently accepts only the v1 envelope.

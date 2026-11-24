@@ -242,3 +242,43 @@ def test_timeout_denies_and_audits_the_deny(monkeypatch: pytest.MonkeyPatch) -> 
     assert verdict == {"id": "request-1", "allow": False}
     assert len(writer.records) == 1
     assert writer.records[0]["allow"] == verdict["allow"]
+
+
+@pytest.mark.parametrize(
+    ("active", "platform", "cwd", "command", "allowed"),
+    [
+        (False, "posix", "/workspace", "ls", False),
+        (True, "posix", "/workspace", "ls", True),
+        (True, "windows", "/workspace/sub", "ls", True),
+        (True, "posix", "/workspace/../etc", "ls", False),
+        (True, "posix", "/workspace-other", "ls", False),
+        (True, "posix", "/workspace", "rm", False),
+        (True, "posix", "/workspace", "ls && rm", False),
+    ],
+)
+def test_proxy_guest_exec_scopes_the_linux_cwd_and_keeps_policy(
+    active: bool, platform: str, cwd: str, command: str, allowed: bool
+) -> None:
+    source = snapshot()
+    selected = PolicySnapshot(
+        PolicySet(
+            rules=source.policy_set.rules, platform="windows" if platform == "windows" else "posix"
+        ),
+        source.policy_hash,
+        source.source_name,
+        source.source_path,
+    )
+    message = request(command)
+    message["payload"] = {"command": command, "cwd": cwd}
+    writer = RecordingWriter()
+    verdict = asyncio.run(
+        RequestHandler().handle(
+            "session",
+            message,
+            selected,
+            proxy_guest_exec=active,
+            audit_writer=writer,
+        )
+    )
+    assert verdict == {"id": "request-1", "allow": allowed}
+    assert writer.records[0]["payload"]["cwd"] == cwd

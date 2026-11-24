@@ -3,10 +3,14 @@
 import asyncio
 import json
 import os
+import shlex
+import shutil
 import socket
-from collections.abc import Iterator
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +19,15 @@ from uuid import UUID, uuid4
 import docker
 import httpx2
 import pytest
+from e2e.egress_acceptance import (
+    CONNECT_PROBE,
+    DESKTOP_HOST_PROBE,
+    LISTEN_PROBE,
+    RELAY_AUTH_PROBE,
+    ROUTE_PROBE,
+    ToolGateway,
+)
+from fastapi import FastAPI
 from supervisor.app import create_app
 from supervisor.audit import verify
 from supervisor.docker_mgr import (
@@ -36,8 +49,9 @@ from supervisor.egress_contract import (
     session_network_name,
     session_subnet,
 )
-from supervisor.egress_preflight import parse_preflight_port
+from supervisor.egress_preflight import desktop_host_addresses, host_addresses, parse_preflight_port
 from supervisor.egress_spec import build_egress_spec
+from supervisor.policy.locations import PolicyLocations
 from supervisor.private_files import private_file
 
 AGENT_IMAGE = "saw/ubuntu-python:1.0.0"
@@ -133,7 +147,7 @@ def network_rig(tmp_path: Path, docker_client: Any) -> Iterator[NetworkRig]:
     runtime.mkdir()
     agent = runtime / "agent"
     # A stand-in for the agent executable. Phase 2 tests membership and lifecycle.
-    agent.write_text("#!/bin/sh\nexec sleep 600\n", encoding="utf-8")
+    agent.write_text("#!/bin/sh\nexec sleep 600\n", encoding="utf-8", newline="\n")
     agent.chmod(0o755)
     address = f'"${EGRESS_BIND_ENV}"'
     spec = EgressSpec(
@@ -440,14 +454,20 @@ if mode == "isolation":
     sys.exit(0)
 
 if mode == "gap":
+    ports = [port] + [int(item) for item in sys.argv[4:]]
     with open("/tmp/sa-proxy-gap-ready", "w"):
         pass
     until = time.monotonic() + 8
     while time.monotonic() < until:
-        try:
-            with socket.create_connection((address, port), timeout=0.2):
-                pass
-        except OSError:
+        unavailable = []
+        for candidate in ports:
+            try:
+                with socket.create_connection((address, candidate), timeout=0.2):
+                    pass
+            except OSError:
+                unavailable.append(candidate)
+        if unavailable == ports:
+            print("PASS outage observed on ports " + ",".join(map(str, ports)))
             sys.exit(0)
         time.sleep(0.05)
     raise AssertionError("Agent did not observe an outage while egress restarted")
@@ -504,13 +524,16 @@ async def test_managed_proxy_docker_path(
     if not image or not expected:
         pytest.skip("Set SA_EGRESS_TEST_IMAGE and SA_EGRESS_TEST_IMAGE_ID to the built image")
     assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Use a new run ID"
-    assert os.getuid() != 0, "Run as the normal non-root supervisor user"
+    desktop = sys.platform == "win32" and os.environ.get("SA_NETWORK_TEST_DESKTOP") == "1"
+    if not desktop:
+        assert os.getuid() != 0, "Run as the normal non-root supervisor user"
     audit_root = tmp_path / "audit"
     launch = RuntimeLaunch(
         rig.runtime_dir,
         "ws://localhost",
-        channel_socket=tmp_path / "ch" / "c",
-        network="none",
+        channel_socket=None if desktop else tmp_path / "ch" / "c",
+        network="bridge" if desktop else "none",
+        desktop_proxy=desktop,
         egress_mode="proxy",
         egress_image=image,
         expected_image_id=expected,
@@ -534,8 +557,9 @@ async def test_managed_proxy_docker_path(
         url = f"/sessions/{sid}"
         role = app.state.egress_channels[sid]
         directory = credentials_root / sid.hex[:16]
-        assert (directory / "t").is_file() and (directory / "e").is_socket()
-        assert role._socket.family == socket.AF_UNIX
+        assert (directory / "t").is_file()
+        assert (directory / "e").is_socket() is not desktop
+        assert role._socket.family == (socket.AF_INET if desktop else socket.AF_UNIX)
         started = await client.post(url + "/start")
         assert started.status_code == 200, started.text
         state = (await client.get(url + "/container")).json()
@@ -552,7 +576,7 @@ async def test_managed_proxy_docker_path(
         target = str(egress_address(subnet))
         peer = await asyncio.to_thread(rig.egress, cfg)
         mounts = {mount["Destination"] for mount in agent.attrs["Mounts"]}
-        assert "/run/sa/channel.sock" in mounts
+        assert ("/run/sa/channel.sock" in mounts) is not desktop
         assert "/run/sa-egress/token" not in mounts and "/run/sa-egress/channel.sock" not in mounts
         assert not {str(directory / name) for name in ("t", "e")} & {
             mount["Source"] for mount in agent.attrs["Mounts"]
@@ -578,8 +602,8 @@ async def test_managed_proxy_docker_path(
                     mode,
                     target,
                     str(PROXY_PORT),
-                    str(directory / "t"),
-                    str(directory / "e"),
+                    *(["8765"] if desktop and mode == "gap" else []),
+                    *([str(directory / "t"), str(directory / "e")] if mode == "isolation" else []),
                 ],
             )
             assert result.exit_code == 0, result.output.decode("utf-8", errors="replace")
@@ -636,6 +660,10 @@ async def test_managed_proxy_docker_path(
                 == target
             )
             await probe("allow")
+            if desktop:
+                await probe_output(
+                    agent, RELAY_AUTH_PROBE, target, str(sid), label="relay recovery"
+                )
         action = "kill" if scenario == "online" else "stop"
         ended = await client.post(f"{url}/{action}")
         assert ended.status_code == 200, ended.text
@@ -855,7 +883,11 @@ def package_audit_complete(
         for row in trail.read_bytes().splitlines(keepends=True)
         if row.endswith(b"\n")
     ]
-    verdicts = [event for event in events if event["type"] == "policy.verdict"]
+    verdicts = [
+        event
+        for event in events
+        if event["type"] == "policy.verdict" and event["request_type"] == "net.connect"
+    ]
     admissions = [event for event in events if event["type"] == "net.admission"]
     closes = {
         event["connection_id"]
@@ -869,7 +901,9 @@ def package_audit_complete(
         approved = {
             event["payload"]["connection_id"]
             for event in verdicts
-            if event["allow"] and event["payload"]["host"] == host
+            if event["allow"]
+            and event["payload"]["host"] == host
+            and "connection_id" in event["payload"]
         }
         if not any(
             event["dest_host"] == host and event["connection_id"] in approved & closes
@@ -877,7 +911,7 @@ def package_audit_complete(
         ):
             return False
     denied_ids = {
-        event["payload"]["connection_id"]
+        event["payload"].get("connection_id")
         for event in verdicts
         if not event["allow"] and event["payload"]["host"] == "example.com"
     }
@@ -914,14 +948,17 @@ async def test_package_managers_through_managed_proxy(
     if not image or not expected:
         pytest.skip("Set SA_EGRESS_TEST_IMAGE and SA_EGRESS_TEST_IMAGE_ID to the built image")
     assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Use a new run ID"
-    assert os.getuid() != 0, "Run as the normal non-root supervisor user"
+    desktop = sys.platform == "win32" and os.environ.get("SA_NETWORK_TEST_DESKTOP") == "1"
+    if not desktop:
+        assert os.getuid() != 0, "Run as the normal non-root supervisor user"
     rig = network_rig
     audit_root = tmp_path / "audit"
     launch = RuntimeLaunch(
         rig.runtime_dir,
         "ws://localhost",
-        channel_socket=tmp_path / "ch" / "c",
-        network="none",
+        channel_socket=None if desktop else tmp_path / "ch" / "c",
+        network="bridge" if desktop else "none",
+        desktop_proxy=desktop,
         egress_mode="proxy",
         egress_image=image,
         expected_image_id=expected,
@@ -967,3 +1004,658 @@ async def test_package_managers_through_managed_proxy(
         assert stopped.status_code == 200, stopped.text
         assert not (rig.manager.state_dir / "eg" / session.hex[:16]).exists()
     assert verify(trail, anchor=True).valid
+
+
+@pytest.mark.parametrize(
+    "script",
+    [ROUTE_PROBE, LISTEN_PROBE, CONNECT_PROBE],
+    ids=[
+        "route",
+        "listener",
+        "connect",
+    ],
+)
+def test_acceptance_probe_compiles(script: str) -> None:
+    compile(script, "<managed acceptance probe>", "exec")
+
+
+@dataclass
+class AcceptanceSession:
+    client: httpx2.AsyncClient
+    docker: Any
+    agent: Any
+    peer: Any
+    session: UUID
+    subnet: IPv4Network
+    trail: Path
+    state: Path
+    root: Path
+
+    @property
+    def base(self) -> str:
+        return f"/sessions/{self.session}"
+
+    @property
+    def address(self) -> str:
+        return str(egress_address(self.subnet))
+
+    def network_ip(self, container: Any, name: str | None = None) -> str:
+        name = name or session_network_name(self.session)
+        address: str = container.attrs["NetworkSettings"]["Networks"][name]["IPAddress"]
+        return address
+
+    async def finish(self, action: str) -> None:
+        reply = await self.client.post(f"{self.base}/{action}")
+        assert reply.status_code == 200, reply.text
+        label = {"label": ["sa.managed=1", f"sa.session={self.session}"]}
+        assert not await asyncio.to_thread(self.docker.containers.list, all=True, filters=label)
+        assert not await asyncio.to_thread(self.docker.networks.list, filters=label)
+        assert not await asyncio.to_thread(self.docker.volumes.list, filters=label)
+        assert not (self.state / str(self.session)).exists()
+        assert not (self.state / "eg" / self.session.hex[:16]).exists()
+        assert not (self.root / "ch" / self.session.hex[:16] / "c").exists()
+        checked = verify(self.trail, anchor=True)
+        assert checked.valid, checked
+
+
+def acceptance_settings() -> tuple[str, str, bool]:
+    assert os.environ.get("SA_NETWORK_TEST_RUN_ID"), "Set a fresh SA_NETWORK_TEST_RUN_ID"
+    image = os.environ.get("SA_EGRESS_TEST_IMAGE")
+    expected = os.environ.get("SA_EGRESS_TEST_IMAGE_ID")
+    assert image and expected, "Set the prebuilt egress image and immutable image ID"
+    desktop = os.environ.get("SA_NETWORK_TEST_DESKTOP") == "1"
+    assert desktop == (sys.platform == "win32"), "Desktop checks require the Windows supervisor"
+    return image, expected, desktop
+
+
+def stage_real_agent(rig: NetworkRig) -> None:
+    binary = os.environ.get("SA_AGENT_BINARY")
+    assert binary, "Set SA_AGENT_BINARY to the built Linux static sa-agent"
+    target = rig.runtime_dir / "agent"
+    shutil.copyfile(binary, target)
+    target.chmod(0o755)
+
+
+@asynccontextmanager
+async def acceptance_supervisor(
+    rig: NetworkRig,
+    root: Path,
+    *,
+    gateway: ToolGateway | None = None,
+    manager: DockerManager | None = None,
+    exec_commands: tuple[str, ...] = (),
+) -> AsyncIterator[tuple[httpx2.AsyncClient, DockerManager, FastAPI]]:
+    image, expected, desktop = acceptance_settings()
+    manager = manager or rig.manager
+    audit = root / "audit"
+    launch = RuntimeLaunch(
+        rig.runtime_dir,
+        "ws://host.docker.internal",
+        channel_socket=None if desktop else root / "ch" / "c",
+        network="bridge" if desktop else "none",
+        desktop_proxy=desktop,
+        egress_mode="proxy",
+        egress_image=image,
+        expected_image_id=expected,
+    )
+    if exec_commands:
+        # Balanced's network rules are unchanged. Authorize only these test commands.
+        policy = (
+            Path(__file__).resolve().parents[2] / "supervisor/src/supervisor/presets/balanced.yaml"
+        )
+        body = policy.read_text()
+        rules = []
+        for index, command in enumerate(exec_commands):
+            executable, *args = shlex.split(command)
+            rules.append(
+                f"  - id: acceptance-tool-{index}\n"
+                f"    match: {{kind: exec, binary: {executable}, argv: {json.dumps(args)}}}\n"
+            )
+        path = PolicyLocations(audit, policy.parent).user_dir / "acceptance.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(body.replace("\nhost_tools:", "\n" + "".join(rules) + "host_tools:"))
+    proxy = gateway.proxy() if gateway else None
+    app = create_app(
+        "control",
+        docker_manager=manager,
+        runtime_launch=launch,
+        audit_root=audit,
+        model_proxy=proxy,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        yield client, manager, app
+
+
+async def acceptance_start(
+    rig: NetworkRig,
+    root: Path,
+    control: tuple[httpx2.AsyncClient, DockerManager, FastAPI],
+    *,
+    policy: str = "balanced",
+    image_id: str = "ubuntu-python",
+) -> AcceptanceSession:
+    client, manager, app = control
+    response = await client.post(
+        "/sessions",
+        json={"image_id": image_id, "policy_ref": policy, "read_only": True},
+    )
+    assert response.status_code == 201, response.text
+    session = UUID(response.json()["id"])
+    started = await client.post(f"/sessions/{session}/start")
+    assert started.status_code == 200, started.text
+    state = (await client.get(f"/sessions/{session}/container")).json()
+    agent = await asyncio.to_thread(rig.docker.containers.get, state["id"])
+    peer = await asyncio.to_thread(rig.docker.containers.get, f"sa-egress-{session.hex[:16]}")
+    net = await asyncio.to_thread(rig.docker.networks.get, session_network_name(session))
+    await wait_for(
+        lambda: app.state.egress_channels[session]._peer is not None,
+        "authenticated egress link",
+    )
+    return AcceptanceSession(
+        client,
+        rig.docker,
+        agent,
+        peer,
+        session,
+        subnet_of(net),
+        root / "audit/sessions" / str(session) / "audit.jsonl",
+        manager.state_dir,
+        root,
+    )
+
+
+async def probe_output(container: Any, script: str, *args: str, label: str) -> str:
+    result = await asyncio.to_thread(container.exec_run, ["python3", "-c", script, *args])
+    output: str = result.output.decode("utf-8", errors="replace")
+    print(output, end="")
+    assert result.exit_code == 0, f"{label} (exit {result.exit_code})\n{output}"
+    return output
+
+
+RouteCheck = tuple[str, str, str, int, str]
+
+
+async def check_routes(container: Any, checks: list[RouteCheck]) -> None:
+    await probe_output(container, ROUTE_PROBE, json.dumps(checks), label="route probes")
+
+
+async def wait_for(test: Callable[[], bool], label: str, timeout: float = 10) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            while not test():
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"Timed out waiting for {label}")
+
+
+async def run_real_task(session: AcceptanceSession, gateway: ToolGateway) -> None:
+    try:
+        async with asyncio.timeout(12):
+            while (await session.client.get(session.base + "/runtime")).json()["heartbeats"] < 1:
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail("The real runtime did not send a heartbeat")
+    submitted = await session.client.post(session.base + "/task", json={"content": "Run checks"})
+    assert submitted.status_code == 202, submitted.text
+    await wait_for(lambda: gateway.finished, "real runtime task round trip", timeout=45)
+    try:
+        async with asyncio.timeout(8):
+            while b'"final_answer"' not in await asyncio.to_thread(session.agent.logs):
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail("The real runtime did not process the final model response")
+    print("PASS real runtime heartbeat and task round trip")
+
+
+async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desktop: bool) -> None:
+    port = parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT"))
+    assert port, "Set SA_EGRESS_PREFLIGHT_PORT to the firewall-allowed preflight port"
+    # Both POST /sessions calls have returned. The preflight socket context has exited.
+    listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with listen:
+        if not desktop:
+            listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen.bind(("0.0.0.0", port))
+        listen.listen(64)
+        addresses = (desktop_host_addresses if desktop else host_addresses)()
+        hosts = {str(ip) for ip in addresses if isinstance(ip, IPv4Address)}
+        lan = os.environ.get("SA_NETWORK_TEST_LAN_HOST")
+        if lan:
+            hosts.add(str(IPv4Address(lan)))
+        else:
+            print("SKIP extra LAN address: SA_NETWORK_TEST_LAN_HOST is unset")
+        bridge_gateways: set[str] = set()
+        for name in ("bridge", EGRESS_OUT_NETWORK):
+            network = await asyncio.to_thread(rig.docker.networks.get, name)
+            bridge_gateways.update(
+                str(gateway)
+                for entry in network.attrs["IPAM"]["Config"]
+                if (gateway := entry.get("Gateway")) and ":" not in gateway
+            )
+        internal = await asyncio.to_thread(
+            rig.docker.networks.get, session_network_name(session.session)
+        )
+        isolated_gateways = {
+            str(gateway)
+            for entry in internal.attrs["IPAM"]["Config"]
+            if (gateway := entry.get("Gateway")) and ":" not in gateway
+        }
+        # The isolated bridge may have no IPAM gateway. It has no host-side listener.
+        if not isolated_gateways:
+            print("SKIP session IPAM gateway: Docker reports no gateway")
+        if desktop:
+            gateway_ip = await probe_output(
+                session.peer,
+                DESKTOP_HOST_PROBE,
+                label="resolve Desktop host from egress",
+            )
+            hosts.add(str(IPv4Address(gateway_ip.strip())))
+            print("NOTE Desktop VM bridge gateways are negative-only; the listener is on Windows")
+        else:
+            hosts.update(bridge_gateways)
+        controls = [
+            ("plain bridge host control", "tcp", host, port, "open") for host in sorted(hosts)
+        ]
+        image, image_id, _ = acceptance_settings()
+        resolved = await asyncio.to_thread(rig.docker.images.get, image)
+        assert resolved.id == image_id
+        labels = {"sa.managed": "1", "sa.test": rig.run_id}
+        bridge = await asyncio.to_thread(
+            rig.docker.networks.create,
+            f"sa-accept-{rig.run_id}",
+            driver="bridge",
+            labels=labels,
+        )
+        try:
+            options = {"extra_hosts": {"host.docker.internal": "host-gateway"}} if desktop else {}
+            control = await asyncio.to_thread(
+                rig.docker.containers.create,
+                image_id,
+                [ROUTE_PROBE, json.dumps(controls)],
+                entrypoint=["python3", "-c"],
+                network=bridge.name,
+                labels=labels,
+                **options,
+            )
+            try:
+                await asyncio.to_thread(control.start)
+                result = await asyncio.to_thread(control.wait, timeout=15)
+                output = (await asyncio.to_thread(control.logs)).decode("utf-8", errors="replace")
+                print(output, end="")
+                assert result["StatusCode"] == 0, f"Plain bridge positive controls failed\n{output}"
+                await check_routes(
+                    session.agent,
+                    [
+                        ("isolated host/gateway", "tcp", host, port, "unreachable")
+                        for host in sorted(hosts | isolated_gateways | bridge_gateways)
+                    ],
+                )
+            finally:
+                await asyncio.to_thread(control.remove, force=True)
+        finally:
+            await asyncio.to_thread(bridge.remove)
+
+
+async def start_witness(container: Any, address: str, port: int) -> None:
+    await asyncio.to_thread(
+        container.exec_run,
+        ["python3", "-c", LISTEN_PROBE, address, str(port)],
+        detach=True,
+    )
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                attempted = await asyncio.to_thread(
+                    container.exec_run,
+                    [
+                        "python3",
+                        "-c",
+                        ROUTE_PROBE,
+                        json.dumps([("listener ready", "tcp", address, port, "open")]),
+                    ],
+                )
+                if attempted.exit_code == 0:
+                    break
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"Controlled container listener did not become ready at {address}:{port}")
+
+
+@pytest.mark.docker
+@pytest.mark.anyio
+async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path: Path) -> None:
+    rig = network_rig
+    stage_real_agent(rig)
+    _, _, desktop = acceptance_settings()
+    other = DockerManager(
+        tmp_path / "b/state",
+        cleanup_scope=rig.run_id,
+        preflight_port=parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT")),
+    )
+    gateway = ToolGateway([])
+    # Start both lifespans before creating either session. Both share the scoped out bridge.
+    async with (
+        acceptance_supervisor(rig, tmp_path / "a", gateway=gateway) as first,
+        acceptance_supervisor(rig, tmp_path / "b", manager=other) as second,
+    ):
+        a = await acceptance_start(rig, tmp_path / "a", first)
+        b = await acceptance_start(rig, tmp_path / "b", second)
+        await host_listener_checks(rig, a, desktop)
+        await check_routes(
+            a.agent,
+            [
+                ("public raw HTTPS", "tcp", "1.1.1.1", 443, "route"),
+                ("public raw DNS", "tcp", "8.8.8.8", 53, "route"),
+                ("external UDP", "udp", "1.1.1.1", 53, "route"),
+                ("external ICMP", "icmp", "1.1.1.1", 0, "route"),
+                ("metadata", "tcp", "169.254.169.254", 80, "route"),
+                ("global IPv6", "tcp", "2606:4700:4700::1111", 443, "route"),
+                (
+                    "external DNS",
+                    "dns",
+                    "pypi.org",
+                    443,
+                    "dns-observe" if desktop else "dns-failed",
+                ),
+            ],
+        )
+        for address in (desktop_host_addresses if desktop else host_addresses)():
+            if isinstance(address, IPv6Address):
+                await check_routes(
+                    a.agent,
+                    [
+                        ("host IPv6", "tcp", str(address), 18765, "route"),
+                    ],
+                )
+        await check_routes(
+            a.agent,
+            [
+                (
+                    "session listener scan",
+                    "tcp",
+                    str(ip),
+                    port,
+                    "open" if str(ip) == a.address and (port == 3128 or desktop) else "closed",
+                )
+                for ip in a.subnet
+                for port in (3128, 8765)
+            ],
+        )
+        assert not (a.agent.attrs["HostConfig"].get("ExtraHosts") or []), "Agent got a host mapping"
+        if desktop:
+            assert "host.docker.internal:host-gateway" in a.peer.attrs["HostConfig"]["ExtraHosts"]
+            await probe_output(a.agent, RELAY_AUTH_PROBE, a.address, str(a.session), label="relay")
+        witness_port = 18765
+        b_agent = b.network_ip(b.agent)
+        b_peer = b.network_ip(b.peer, EGRESS_OUT_NETWORK)
+        assert not a.subnet.overlaps(b.subnet)
+        await start_witness(b.agent, b_agent, witness_port)
+        await start_witness(b.peer, b_peer, witness_port)
+        await check_routes(
+            b.peer, [("B internal agent control", "tcp", b_agent, witness_port, "open")]
+        )
+        await check_routes(b.agent, [("B internal proxy control", "tcp", b.address, 3128, "open")])
+        await check_routes(
+            a.agent,
+            [
+                ("other session agent", "tcp", b_agent, witness_port, "route"),
+                ("other session egress", "tcp", b.address, 3128, "route"),
+            ],
+        )
+        await check_routes(
+            a.peer,
+            [
+                ("B outbound address control", "tcp", b_peer, witness_port, "open"),
+                ("proxy closed on B outbound address", "tcp", b_peer, 3128, "closed"),
+                ("relay closed on B outbound address", "tcp", b_peer, 8765, "closed"),
+            ],
+        )
+        if os.environ.get("SA_NETWORK_TEST_ONLINE") == "1":
+            await probe_output(a.agent, CONNECT_PROBE, a.address, "3128", "denial", label="deny")
+        await run_real_task(a, gateway)
+        await a.finish("stop")
+        await b.finish("kill")
+
+
+def acceptance_audit(trail: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(line)["event"]
+        for line in trail.read_bytes().splitlines(keepends=True)
+        if line.endswith(b"\n")
+    ]
+
+
+@pytest.mark.docker
+@pytest.mark.anyio
+async def test_sa30_managed_cached_admission_latency(
+    network_rig: NetworkRig, tmp_path: Path
+) -> None:
+    """Time from writing CONNECT to reading its 200 status in the agent container.
+
+    The timer includes veth and the real supervisor link's audit acknowledgment.
+    It excludes the client TCP handshake, upstream connect and TLS because the
+    proxy sends 200 before reading the ClientHello or dialing the upstream.
+    """
+    if os.environ.get("SA_NETWORK_TEST_ONLINE") != "1":
+        pytest.skip("Set SA_NETWORK_TEST_ONLINE=1 for cached proxy measurements")
+    async with acceptance_supervisor(network_rig, tmp_path) as control:
+        session = await acceptance_start(network_rig, tmp_path, control)
+        output = await probe_output(
+            session.agent,
+            CONNECT_PROBE,
+            session.address,
+            "3128",
+            "latency",
+            label="latency",
+        )
+        numbers = json.loads(output)
+        assert numbers["samples"] == 320 and numbers["warmup"] == 30, numbers
+
+        def enough_admissions() -> bool:
+            return (
+                sum(
+                    1
+                    for event in acceptance_audit(session.trail)
+                    if event["type"] == "net.admission" and event["dest_host"] == "pypi.org"
+                )
+                >= 351
+            )
+
+        await wait_for(enough_admissions, "all 351 benchmark admission records")
+        await session.finish("stop")
+    admissions = [
+        event["cached"]
+        for event in acceptance_audit(session.trail)
+        if event["type"] == "net.admission" and event["dest_host"] == "pypi.org"
+    ]
+    assert admissions == [False] + [True] * 350, "A measured request missed the allow cache"
+    assert numbers["p95_ms"] < 30, f"Cached CONNECT p95 exceeded 30 ms: {numbers}"
+
+
+@pytest.mark.docker
+@pytest.mark.anyio
+@pytest.mark.parametrize("image_id", ["ubuntu-python", "node"])
+async def test_sa30_managed_runtime_tools(
+    network_rig: NetworkRig, tmp_path: Path, image_id: str
+) -> None:
+    if os.environ.get("SA_NETWORK_TEST_ONLINE") != "1":
+        pytest.skip("Set SA_NETWORK_TEST_ONLINE=1 for runtime tool egress")
+    stage_real_agent(network_rig)
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+    proxy_keys = [*keys, "NO_PROXY", "no_proxy", "SA_MANAGED_EGRESS_PROXY"]
+    if image_id == "ubuntu-python":
+        proxy_keys.extend(["PIP_PROXY", "PIP_CACHE_DIR"])
+    else:
+        proxy_keys.extend(["npm_config_proxy", "npm_config_https_proxy", "npm_config_cache"])
+    printenv = shlex.join(["printenv", *proxy_keys])
+    pip = (
+        "pip3 install --index-url https://pypi.org/simple --disable-pip-version-check "
+        "--no-cache-dir --no-deps --only-binary=:all: --retries 0 --timeout 10 "
+        "--target /workspace/acceptance-pip idna==3.10"
+    )
+
+    pip_metadata = "test -f /workspace/acceptance-pip/idna-3.10.dist-info/METADATA"
+
+    def shell(cmd: str) -> tuple[str, dict[str, Any]]:
+        return "shell", {"cwd": "/workspace", "command": cmd}
+
+    tools = [shell(printenv)]
+    commands: tuple[str, ...] = (printenv,)
+    if image_id == "ubuntu-python":
+        tools.extend(
+            [
+                ("http", {"url": "https://pypi.org/", "method": "HEAD"}),
+                ("http", {"url": "https://example.com/", "method": "HEAD"}),
+                shell(pip),
+                shell(pip_metadata),
+            ]
+        )
+        commands += (pip, pip_metadata)
+    gateway = ToolGateway(tools)
+    async with acceptance_supervisor(
+        network_rig,
+        tmp_path,
+        gateway=gateway,
+        exec_commands=commands,
+    ) as control:
+        session = await acceptance_start(
+            network_rig,
+            tmp_path,
+            control,
+            policy="acceptance",
+            image_id=image_id,
+        )
+        await run_real_task(session, gateway)
+        env, *results = gateway.results
+        proxy_url = f"http://{session.address}:3128"
+        wanted = [*[proxy_url] * len(keys), "", "", "1"]
+        if image_id == "ubuntu-python":
+            wanted.extend([proxy_url, "/tmp/sa-pip-cache"])
+        else:
+            wanted.extend([proxy_url, proxy_url, "/tmp/sa-npm-cache"])
+        assert env.get("exit_code") == 0, "The runtime printenv tool failed"
+        assert env["stdout"].splitlines() == wanted
+        if image_id == "ubuntu-python":
+            allowed, denied, installed, metadata = results
+            assert 200 <= allowed.get("status", 0) < 400, allowed
+            assert denied == {"error": "tool_refused"}, denied
+            assert installed.get("exit_code") == 0, installed
+            assert metadata.get("exit_code") == 0, metadata
+            await wait_for(
+                lambda: package_audit_complete(
+                    session.trail, ("pypi.org", "files.pythonhosted.org")
+                ),
+                "runtime HTTP and pip audit records",
+            )
+        await session.finish("stop")
+    if image_id == "ubuntu-python":
+        audit = acceptance_audit(session.trail)
+        verdicts = [event for event in audit if event["type"] == "policy.verdict"]
+        (pip_started,) = (
+            index
+            for index, event in enumerate(audit)
+            if event["type"] == "policy.verdict"
+            and event["allow"]
+            and event["request_type"] == "exec.request"
+            and event["payload"]["command"] == pip
+        )
+        for host in ("pypi.org", "files.pythonhosted.org"):
+            assert any(
+                event["type"] == "net.admission" and event["dest_host"] == host
+                for event in audit[pip_started + 1 :]
+            ), f"pip had no subsequent proxy admission for {host}"
+        network = [
+            event
+            for event in verdicts
+            if event["request_type"] == "net.connect" and event["payload"]["host"] == "pypi.org"
+        ]
+        assert network[0]["allow"] and "connection_id" not in network[0]["payload"]
+        assert network[1]["allow"] and "connection_id" in network[1]["payload"]
+        (rejected,) = (
+            event
+            for event in verdicts
+            if event["request_type"] == "net.connect" and event["payload"]["host"] == "example.com"
+        )
+        assert not rejected["allow"] and "connection_id" not in rejected["payload"]
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux sa-agent shell smoke test")
+async def test_acceptance_gateway_with_native_runtime(tmp_path: Path) -> None:
+    binary = os.environ.get("SA_AGENT_BINARY")
+    if not binary:
+        pytest.skip("Set SA_AGENT_BINARY to run the acceptance gateway against the native runtime")
+    from supervisor.policy import ExecMatch, PolicySet, Rule
+
+    gateway = ToolGateway(
+        [
+            ("shell", {"command": "printenv SA_ACCEPTANCE_VALUE", "cwd": str(tmp_path)}),
+        ]
+    )
+    policy = PolicySet(
+        rules=(
+            Rule(
+                id="allow-env",
+                kind="allow",
+                match=ExecMatch(
+                    binary="printenv",
+                    argv=("SA_ACCEPTANCE_VALUE",),
+                ),
+            ),
+        ),
+        permitted_roots=(str(tmp_path),),
+    )
+    app = create_app("control", model_proxy=gateway.proxy(), audit_root=tmp_path, policy=policy)
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8120",
+            headers={"Authorization": "Bearer control"},
+            trust_env=False,
+        ) as client,
+    ):
+        created = await client.post("/sessions")
+        assert created.status_code == 201, created.text
+        data = created.json()
+        route = f"/sessions/{data['id']}"
+        assert (await client.post(route + "/start")).status_code == 200
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "session": data["id"],
+                    "channel_url": f"ws://127.0.0.1:{data['runtime_port']}{route}/ws",
+                }
+            )
+        )
+        private_file(tmp_path / "token", data["runtime_token"])
+        process = await asyncio.create_subprocess_exec(
+            str(Path(binary).resolve()),
+            "--config-dir",
+            str(tmp_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "SA_ACCEPTANCE_VALUE": "inherited"},
+        )
+        try:
+            async with asyncio.timeout(12):
+                while (await client.get(route + "/runtime")).json()["heartbeats"] < 1:
+                    await asyncio.sleep(0.05)
+                reply = await client.post(route + "/task", json={"content": "Run checks"})
+                assert reply.status_code == 202, reply.text
+                output, _ = await process.communicate()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        assert process.returncode == 0 and b'"final_answer"' in output
+        (result,) = gateway.results
+        assert result.get("exit_code") == 0 and result.get("stdout") == "inherited\n"

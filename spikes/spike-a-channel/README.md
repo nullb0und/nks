@@ -121,3 +121,9 @@ since the unix socket's viability there is the main unknown.
 Code here is throwaway per repo spike rules; findings should move to a
 docs/ ADR when the team accepts them (repo decision, not mine to make).
 Nothing outside `spikes/spike-a-channel/` was modified.
+
+### Phase 4c Desktop evidence
+
+Real Docker Desktop validation is pending. Use the
+[Desktop egress validation procedure](../../docs/runbooks/desktop-egress-validation.md)
+and paste its results table here after the manual run.

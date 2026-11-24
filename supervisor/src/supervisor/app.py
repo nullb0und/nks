@@ -1487,6 +1487,7 @@ def create_app(
                                 running=manager.get(session_id).state == "running",
                                 schema_version=version,
                                 proxy_network=network_tool,
+                                proxy_guest_exec=egress is not None,
                             )
                             if verdict is not None:
                                 await websocket.send_json(

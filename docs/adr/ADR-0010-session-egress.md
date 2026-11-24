@@ -376,3 +376,44 @@ Phase 2 exposes explicit DockerManager opt-in via a caller-supplied egress
 specification. It provides the internal address to that container as
 `SA_EGRESS_BIND_IP`. Managed production launches keep their existing network
 modes until Phase 4.
+
+### Phase 4c acceptance evidence
+
+The maintainer verified native Linux managed topology and online egress,
+restart and teardown in Phase 4a. In 4b the maintainer verified all five
+package-manager cases (pip, npm and APT on all three catalog images) with clean
+teardown, then rebuilt the runtime and passed 14 native runtime tests.
+
+The runtime's approved `exec.request` calls `/bin/sh -c` with the environment
+inherited from the agent process. There is no child environment clear or
+allowlist in the shell tool. The container launch supplies the existing
+per-image proxy settings and does not inject proxy-role secrets, so no Rust
+change is needed. The managed proxy dispatcher checks the Linux guest working
+directory against `/workspace` before submitting the literal command for
+policy evaluation. The policy still needs an explicit exec allow rule. The
+Phase 4c real-runtime case uses a scripted local model fixture with the
+production dispatcher and policy. Its test policy adds only the exact exec
+commands to the balanced rule list. The native loopback smoke test confirmed
+that the existing Linux binary heartbeats, completes a task, and returns an
+inherited environment value through the real shell tool.
+
+Phase 4c adds scoped real-Docker acceptance for raw isolation, host positive
+controls, two concurrent sessions, the shared bridge, successful runtime
+channel traffic, and stop/kill cleanup. The fixed preflight port is reused
+after its listener closes. Linux needs no other container-to-host TCP port.
+The optional extra LAN target is skipped when unset. Session IPAM gateway
+checks are skipped when Docker reports no gateway. The cached p95 test uses
+320 samples after 30 warm-ups and distinguishes the first cache miss. It
+starts at CONNECT write and ends at receipt of HTTP 200, including veth and
+the real AuditWriter acknowledgment. Upstream connect and TLS follow the timer.
+
+The maintainer's real-Docker run is still needed for the Phase 4c Linux matrix,
+the real exec and HTTP cases, and the real-Docker 30 ms p95 gate. Docker Desktop
+reachability, host-gateway mapping, Windows token-mount readability, internal
+DNS, relay authentication and restart, isolation, package installs, audit
+verification and latency remain unverified on real Desktop. Desktop uses two
+OS-assigned host TCP listeners in addition to the preflight listener. Record
+the environment and results using the
+[Desktop validation runbook](../runbooks/desktop-egress-validation.md).
+
+The default remains `off`. The ADR remains proposed.
