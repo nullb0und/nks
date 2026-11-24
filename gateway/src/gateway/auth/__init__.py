@@ -14,6 +14,7 @@ from .service import AuthService
 AUTH_PATHS = frozenset(
     {
         "/v1/auth/register",
+        "/v1/auth/config",
         "/v1/auth/verify-email",
         "/v1/auth/login",
         "/v1/auth/refresh",

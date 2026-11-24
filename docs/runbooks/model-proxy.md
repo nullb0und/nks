@@ -45,10 +45,16 @@ named `agent` in its own directory. See [the runtime setup](sa12-runtime-validat
 Set `SAW_RUNTIME_DIR` to that directory and `SAW_STATE_DIR` to a private state
 directory. Set `SAW_MODEL_GATEWAY_URL` and match the gateway's model alias.
 Launch the desktop app from that environment with `just sidecar-build` and
-`just ui-dev`. Open **Sessions**, start a session, and sign in with a verified
-Gateway account. The interim sign-in forwards credentials over HTTPS and
-keeps the access token in supervisor memory. SA-27 owns refresh and keychain
-integration. If the access token expires, sign in again to resume the reply.
+`just ui-dev`. In **Settings**, sign in with a verified Gateway account.
+Open **Sessions** and pick a project folder before starting a session. The
+supervisor records the folder as session metadata. Project access enforcement
+is tracked in SA-28.
+
+The desktop app keeps its access token in Rust memory and stores the refresh
+token in Windows Credential Manager or Linux Secret Service. If the keychain
+is unavailable, choose **Stay signed in for this session only** to keep the
+refresh token in memory until the app closes. Session defaults and recent
+project folders are saved in the app config directory.
 
 **Stop** cancels the current reply, including the upstream model stream.
 **End session** stops the runtime. With **Save chat locally** enabled, the
@@ -75,13 +81,16 @@ requests and invalid Host headers.
 2. Poll `GET /gateway/events?after=<cursor>`. The response has `events` and `cursor`
    with a history of 100 notifications. A gateway 401 clears the rejected token
    and emits `credentials.expired` containing only sequence and session ID.
-3. Refresh through SA-18 in the UI and push the new access token. The waiting
-   model request resumes with its original normalized payload. A delayed 401
-   for an old token cannot erase a newer credential.
+3. The desktop Rust client rotates the refresh token through SA-18 about 60
+   seconds before expiry or upon `credentials.expired`, and pushes the new
+   access token. The waiting model request resumes with its original normalized
+   payload. A delayed 401 for an old token cannot erase a newer credential.
+4. `DELETE /gateway/credentials` clears the supervisor credential and wakes
+   waiting requests when the desktop account signs out.
 
 The proxy does not persist credentials or return them in responses, events or
-audits. Shutdown clears its token reference. Refresh UI and keychain storage
-remain Sprint 4 work. The 300-second model deadline bounds credential waiting.
+audits. Shutdown clears its token reference. The 300-second model deadline
+bounds credential waiting.
 
 ## Limits, errors and cancellation
 

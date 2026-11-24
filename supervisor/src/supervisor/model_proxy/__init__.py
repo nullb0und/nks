@@ -56,16 +56,20 @@ class Credentials:
     _token: str | None = field(default=None, repr=False)
     generation: int = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    signed_out: bool = False
 
     def set(self, token: str) -> None:
         if not 1 <= len(token) <= 16384 or not all(33 <= ord(c) <= 126 for c in token):
             raise ValueError("Invalid access token")
         self._token = token
+        self.signed_out = False
         self.generation += 1
         self.changed.set()
 
     async def get(self) -> tuple[str, int]:
         while self._token is None:
+            if self.signed_out:
+                raise ProxyError("credentials_expired")
             self.changed.clear()
             await self.changed.wait()
         return self._token, self.generation
@@ -79,6 +83,9 @@ class Credentials:
 
     def clear(self) -> None:
         self._token = None
+        self.signed_out = True
+        self.generation += 1
+        self.changed.set()
 
     @property
     def available(self) -> bool:
@@ -141,32 +148,6 @@ class ModelProxy:
         await asyncio.gather(*(self.cancel(session) for session in tuple(self.tasks)))
         await self.client.aclose()
         self.credentials.clear()
-
-    async def sign_in(self, email: str, password: str) -> None:
-        try:
-            async with asyncio.timeout(15):
-                async with self.client.stream(
-                    "POST",
-                    self.settings.gateway_url.rstrip("/") + "/v1/auth/login",
-                    json={"email": email, "password": password, "device_name": "SAW Desktop"},
-                ) as response:
-                    if response.status_code in {400, 401, 422}:
-                        raise ProxyError("sign_in_rejected")
-                    if response.status_code == 429:
-                        raise ProxyError("rate_limited")
-                    if response.status_code != 200:
-                        raise ProxyError("gateway_unavailable")
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > 32768:
-                            raise ValueError("Invalid sign-in response")
-                        body.extend(chunk)
-                    token = strict_json(bytes(body))["access_token"]
-                    if not isinstance(token, str):
-                        raise ValueError("Invalid sign-in response")
-                    self.credentials.set(token)
-        except (TimeoutError, httpx2.HTTPError, ValueError, KeyError, TypeError, RecursionError):
-            raise ProxyError("gateway_unavailable") from None
 
     async def _run(
         self,

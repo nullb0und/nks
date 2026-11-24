@@ -45,6 +45,11 @@ def limit(auth: AuthService, request: Request, operation: str, email: str) -> No
     auth.rate_limit(operation, ip, email)
 
 
+@router.get("/config")
+def registration_config(request: Request) -> dict[str, bool]:
+    return {"invite_required": bool(request.app.state.settings.registration_invite_required)}
+
+
 @router.post("/register", status_code=202)
 def register(
     body: RegisterRequest,

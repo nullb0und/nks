@@ -37,6 +37,17 @@ PASSWORD = "Cobalt!narrow8-Velvet-harbor"
 NEW_PASSWORD = "Orbit5!marble-cedar-Falcon"
 
 
+@pytest.mark.parametrize("required", [False, True])
+def test_public_auth_config_only_exposes_invite_requirement(required: bool) -> None:
+    settings = Settings(
+        registration_invite_required=required, registration_invite_code=SecretStr("fixture")
+    )
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/v1/auth/config")
+        assert response.status_code == 200
+        assert response.json() == {"invite_required": required}
+
+
 def private_pem(key: Ed25519PrivateKey) -> str:
     return key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()

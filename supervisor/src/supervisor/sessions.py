@@ -27,6 +27,7 @@ class Session(BaseModel):
     state: SessionState
     created_at: datetime
     updated_at: datetime
+    project_root: str | None = None
 
 
 class CreatedSession(Session):
@@ -63,13 +64,17 @@ class SessionManager:
         self._active: UUID | None = None
         self._closed = False
 
-    def create(self) -> CreatedSession:
+    def create(self, project_root: str | None = None) -> CreatedSession:
         with self._lock:
             if self._closed or self._active is not None:
                 raise SessionConflict("A session already occupies the supervisor")
             now = datetime.now(UTC)
             session = Session(
-                id=uuid4(), state=SessionState.CREATED, created_at=now, updated_at=now
+                id=uuid4(),
+                state=SessionState.CREATED,
+                created_at=now,
+                updated_at=now,
+                project_root=project_root,
             )
             token = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
             self._sessions[session.id] = _Entry(session, hashlib.sha256(token.encode()).digest())
