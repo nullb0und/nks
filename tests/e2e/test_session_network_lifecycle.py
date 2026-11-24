@@ -1,6 +1,7 @@
 """Phase 2 topology tests. The Alpine listener is a fixture with no forwarding."""
 
 import asyncio
+import errno
 import json
 import os
 import shlex
@@ -8,12 +9,13 @@ import shutil
 import socket
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, Mock
 from uuid import UUID, uuid4
 
 import docker
@@ -1019,6 +1021,93 @@ def test_acceptance_probe_compiles(script: str) -> None:
     compile(script, "<managed acceptance probe>", "exec")
 
 
+@pytest.fixture
+def route_probe() -> dict[str, Any]:
+    scope: dict[str, Any] = {"__name__": "route_probe_test"}
+    exec(compile(ROUTE_PROBE, "<managed acceptance route probe>", "exec"), scope)
+    return scope
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected", "allowed"),
+    [
+        ("EINVAL", "route", False),
+        ("EINVAL", "controlled-unreachable", False),
+        ("EINVAL", "optional-open", None),
+        ("EAFNOSUPPORT", "route", False),
+        ("SOCKET_ERROR:ENETUNREACH", "route", False),
+        ("EPERM", "route", False),
+        ("ECONNREFUSED", "controlled-unreachable", False),
+        ("ENETUNREACH", "route", True),
+        ("EHOSTUNREACH", "route", True),
+        ("TIMEOUT", "route", False),
+        ("TIMEOUT", "controlled-unreachable", True),
+        ("TIMEOUT", "closed", False),
+        ("TIMEOUT", "controlled-closed", True),
+        ("ECONNREFUSED", "closed", True),
+        ("CONNECTED", "controlled-closed", False),
+    ],
+)
+def test_route_probe_rejects_inconclusive_errors(
+    route_probe: dict[str, Any], outcome: str, expected: str, allowed: bool | None
+) -> None:
+    route_probe["tcp"] = Mock(return_value=outcome)
+    passed, output = route_probe["probe"](("IPv6", "tcp", "2001:db8::1", 18765, expected))
+    assert passed is allowed
+    if allowed is None:
+        assert output.startswith("INCONCLUSIVE ")
+    assert output.endswith(f" {outcome}")
+
+
+def test_route_probe_preserves_socket_scope_and_reports_connect_errno(
+    route_probe: dict[str, Any],
+) -> None:
+    scoped = ("fe80::1", 18765, 0, 5)
+    resolve = Mock(
+        return_value=[(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", scoped)]
+    )
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.connect.side_effect = OSError(errno.EINVAL, "invalid argument")
+    route_probe["socket"] = SimpleNamespace(
+        getaddrinfo=resolve,
+        socket=Mock(return_value=connection),
+        gaierror=socket.gaierror,
+        SOCK_STREAM=socket.SOCK_STREAM,
+        IPPROTO_TCP=socket.IPPROTO_TCP,
+        AI_NUMERICHOST=socket.AI_NUMERICHOST,
+    )
+    assert route_probe["tcp"]("fe80::1%eth0", 18765) == "EINVAL"
+    resolve.assert_called_once_with(
+        "fe80::1%eth0",
+        18765,
+        type=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+        flags=socket.AI_NUMERICHOST,
+    )
+    connection.connect.assert_called_once_with(scoped)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected", "accepted"),
+    [
+        (socket.EAI_AGAIN, "dns-failed", True),
+        (getattr(socket, "EAI_SYSTEM", -1000), "dns-failed", False),
+        (getattr(socket, "EAI_SYSTEM", -1000), "dns-observe", False),
+    ],
+)
+def test_route_probe_distinguishes_dns_failure_from_resolver_setup_error(
+    route_probe: dict[str, Any], error: int, expected: str, accepted: bool
+) -> None:
+    route_probe["socket"] = SimpleNamespace(
+        getaddrinfo=Mock(side_effect=socket.gaierror(error, "resolver error")),
+        gaierror=socket.gaierror,
+        SOCK_STREAM=socket.SOCK_STREAM,
+    )
+    passed, _ = route_probe["probe"](("DNS", "dns", "pypi.org", 443, expected))
+    assert passed is accepted
+
+
 @dataclass
 class AcceptanceSession:
     client: httpx2.AsyncClient
@@ -1215,18 +1304,45 @@ async def run_real_task(session: AcceptanceSession, gateway: ToolGateway) -> Non
     print("PASS real runtime heartbeat and task round trip")
 
 
-async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desktop: bool) -> None:
-    port = parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT"))
-    assert port, "Set SA_EGRESS_PREFLIGHT_PORT to the firewall-allowed preflight port"
+def host_ipv6_targets(addresses: tuple[IPv4Address | IPv6Address, ...]) -> list[str]:
+    targets = []
+    for address in addresses:
+        if isinstance(address, IPv6Address):
+            if address.is_link_local:
+                print(
+                    f"SKIP host IPv6 {address}: a host interface cannot scope a socket "
+                    "in the agent's network namespace"
+                )
+            else:
+                targets.append(str(address))
+    return sorted(set(targets))
+
+
+def test_host_ipv6_targets_skip_link_local(capsys: pytest.CaptureFixture[str]) -> None:
+    assert host_ipv6_targets(
+        (IPv6Address("fe80::1"), IPv6Address("2001:db8::2"), IPv4Address("192.0.2.1"))
+    ) == ["2001:db8::2"]
+    assert "SKIP host IPv6 fe80::1" in capsys.readouterr().out
+
+
+async def host_listener_checks(
+    rig: NetworkRig,
+    session: AcceptanceSession,
+    desktop: bool,
+    port: int,
+    *,
+    online: bool,
+) -> set[str]:
     # Both POST /sessions calls have returned. The preflight socket context has exited.
-    listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    with listen:
+    with ExitStack() as listeners:
+        listen = listeners.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
         if not desktop:
             listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listen.bind(("0.0.0.0", port))
         listen.listen(64)
         addresses = (desktop_host_addresses if desktop else host_addresses)()
         hosts = {str(ip) for ip in addresses if isinstance(ip, IPv4Address)}
+        ipv6_hosts = host_ipv6_targets(addresses)
         lan = os.environ.get("SA_NETWORK_TEST_LAN_HOST")
         if lan:
             hosts.add(str(IPv4Address(lan)))
@@ -1248,7 +1364,8 @@ async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desk
             for entry in internal.attrs["IPAM"]["Config"]
             if (gateway := entry.get("Gateway")) and ":" not in gateway
         }
-        # The isolated bridge may have no IPAM gateway. It has no host-side listener.
+        assert set(internal.attrs["Containers"]) == {session.agent.id, session.peer.id}
+        # The isolated bridge may have no IPAM gateway or reachable control listener.
         if not isolated_gateways:
             print("SKIP session IPAM gateway: Docker reports no gateway")
         if desktop:
@@ -1258,12 +1375,13 @@ async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desk
                 label="resolve Desktop host from egress",
             )
             hosts.add(str(IPv4Address(gateway_ip.strip())))
-            print("NOTE Desktop VM bridge gateways are negative-only; the listener is on Windows")
         else:
             hosts.update(bridge_gateways)
         controls = [
             ("plain bridge host control", "tcp", host, port, "open") for host in sorted(hosts)
         ]
+        if online and not desktop:
+            controls.append(("plain bridge DNS control", "dns", "pypi.org", 443, "dns-open"))
         image, image_id, _ = acceptance_settings()
         resolved = await asyncio.to_thread(rig.docker.images.get, image)
         assert resolved.id == image_id
@@ -1275,6 +1393,26 @@ async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desk
             labels=labels,
         )
         try:
+            ipv6_control_label = "plain bridge IPv6 control"
+            ipv6_control_unavailable = "plain bridge has no IPv6"
+            if ipv6_hosts and bridge.attrs.get("EnableIPv6"):
+                try:
+                    listen6 = listeners.enter_context(
+                        socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                    )
+                    listen6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    if not desktop:
+                        listen6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listen6.bind(("::", port))
+                    listen6.listen(64)
+                except OSError as error:
+                    ipv6_control_unavailable = f"IPv6 listener setup failed: {error}"
+                else:
+                    ipv6_control_unavailable = "plain bridge did not reach the IPv6 listener"
+                    controls.extend(
+                        (ipv6_control_label, "tcp", host, port, "optional-open")
+                        for host in ipv6_hosts
+                    )
             options = {"extra_hosts": {"host.docker.internal": "host-gateway"}} if desktop else {}
             control = await asyncio.to_thread(
                 rig.docker.containers.create,
@@ -1291,17 +1429,27 @@ async def host_listener_checks(rig: NetworkRig, session: AcceptanceSession, desk
                 output = (await asyncio.to_thread(control.logs)).decode("utf-8", errors="replace")
                 print(output, end="")
                 assert result["StatusCode"] == 0, f"Plain bridge positive controls failed\n{output}"
-                await check_routes(
-                    session.agent,
-                    [
-                        ("isolated host/gateway", "tcp", host, port, "unreachable")
-                        for host in sorted(hosts | isolated_gateways | bridge_gateways)
-                    ],
+                checks = [
+                    ("isolated host/gateway", "tcp", host, port, "controlled-unreachable")
+                    for host in sorted(hosts)
+                ]
+                checks.extend(
+                    ("isolated gateway (negative-only)", "tcp", host, port, "route")
+                    for host in sorted((isolated_gateways | bridge_gateways) - hosts)
                 )
+                control_output = set(output.splitlines())
+                for host in ipv6_hosts:
+                    if f"PASS {ipv6_control_label} {host}:{port} CONNECTED" in control_output:
+                        checks.append(("host IPv6", "tcp", host, port, "controlled-unreachable"))
+                    else:
+                        print(f"NOTE host IPv6 {host} is negative-only: {ipv6_control_unavailable}")
+                        checks.append(("host IPv6 (negative-only)", "tcp", host, port, "route"))
+                await check_routes(session.agent, checks)
             finally:
                 await asyncio.to_thread(control.remove, force=True)
         finally:
             await asyncio.to_thread(bridge.remove)
+    return isolated_gateways
 
 
 async def start_witness(container: Any, address: str, port: int) -> None:
@@ -1310,6 +1458,7 @@ async def start_witness(container: Any, address: str, port: int) -> None:
         ["python3", "-c", LISTEN_PROBE, address, str(port)],
         detach=True,
     )
+    output = "no readiness probe completed"
     try:
         async with asyncio.timeout(5):
             while True:
@@ -1324,9 +1473,12 @@ async def start_witness(container: Any, address: str, port: int) -> None:
                 )
                 if attempted.exit_code == 0:
                     break
+                output = attempted.output.decode("utf-8", errors="replace").strip()
                 await asyncio.sleep(0.05)
     except TimeoutError:
-        pytest.fail(f"Controlled container listener did not become ready at {address}:{port}")
+        pytest.fail(
+            f"Controlled container listener did not become ready at {address}:{port}: {output}"
+        )
 
 
 @pytest.mark.docker
@@ -1335,10 +1487,13 @@ async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path:
     rig = network_rig
     stage_real_agent(rig)
     _, _, desktop = acceptance_settings()
+    port = parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT"))
+    assert port, "Set SA_EGRESS_PREFLIGHT_PORT to the firewall-allowed preflight port"
+    online = os.environ.get("SA_NETWORK_TEST_ONLINE") == "1"
     other = DockerManager(
         tmp_path / "b/state",
         cleanup_scope=rig.run_id,
-        preflight_port=parse_preflight_port(os.environ.get("SA_EGRESS_PREFLIGHT_PORT")),
+        preflight_port=port,
     )
     gateway = ToolGateway([])
     # Start both lifespans before creating either session. Both share the scoped out bridge.
@@ -1348,7 +1503,7 @@ async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path:
     ):
         a = await acceptance_start(rig, tmp_path / "a", first)
         b = await acceptance_start(rig, tmp_path / "b", second)
-        await host_listener_checks(rig, a, desktop)
+        isolated_gateways = await host_listener_checks(rig, a, desktop, port, online=online)
         await check_routes(
             a.agent,
             [
@@ -1357,9 +1512,9 @@ async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path:
                 ("external UDP", "udp", "1.1.1.1", 53, "route"),
                 ("external ICMP", "icmp", "1.1.1.1", 0, "route"),
                 ("metadata", "tcp", "169.254.169.254", 80, "route"),
-                ("global IPv6", "tcp", "2606:4700:4700::1111", 443, "route"),
+                ("global IPv6 (negative-only)", "tcp", "2606:4700:4700::1111", 443, "route"),
                 (
-                    "external DNS",
+                    "external DNS" if online or desktop else "external DNS (negative-only)",
                     "dns",
                     "pypi.org",
                     443,
@@ -1367,26 +1522,23 @@ async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path:
                 ),
             ],
         )
-        for address in (desktop_host_addresses if desktop else host_addresses)():
-            if isinstance(address, IPv6Address):
-                await check_routes(
-                    a.agent,
-                    [
-                        ("host IPv6", "tcp", str(address), 18765, "route"),
-                    ],
-                )
+        # Membership was verified above. Only assigned endpoints and any gateway
+        # can serve these ports; unassigned addresses have no listener to test.
+        a_agent = a.network_ip(a.agent)
+        assert a.network_ip(a.peer) == a.address != a_agent
+        endpoints = {a_agent, a.address} | isolated_gateways
         await check_routes(
             a.agent,
             [
                 (
                     "session listener scan",
                     "tcp",
-                    str(ip),
-                    port,
-                    "open" if str(ip) == a.address and (port == 3128 or desktop) else "closed",
+                    ip,
+                    service_port,
+                    "open" if ip == a.address and (service_port == 3128 or desktop) else "closed",
                 )
-                for ip in a.subnet
-                for port in (3128, 8765)
+                for ip in sorted(endpoints)
+                for service_port in (3128, 8765)
             ],
         )
         assert not (a.agent.attrs["HostConfig"].get("ExtraHosts") or []), "Agent got a host mapping"
@@ -1406,19 +1558,21 @@ async def test_sa31_managed_acceptance_matrix(network_rig: NetworkRig, tmp_path:
         await check_routes(
             a.agent,
             [
-                ("other session agent", "tcp", b_agent, witness_port, "route"),
-                ("other session egress", "tcp", b.address, 3128, "route"),
+                ("other session agent", "tcp", b_agent, witness_port, "controlled-unreachable"),
+                ("other session egress", "tcp", b.address, 3128, "controlled-unreachable"),
             ],
+        )
+        await check_routes(
+            a.peer, [("B outbound address control", "tcp", b_peer, witness_port, "open")]
         )
         await check_routes(
             a.peer,
             [
-                ("B outbound address control", "tcp", b_peer, witness_port, "open"),
-                ("proxy closed on B outbound address", "tcp", b_peer, 3128, "closed"),
-                ("relay closed on B outbound address", "tcp", b_peer, 8765, "closed"),
+                ("proxy closed on B outbound address", "tcp", b_peer, 3128, "controlled-closed"),
+                ("relay closed on B outbound address", "tcp", b_peer, 8765, "controlled-closed"),
             ],
         )
-        if os.environ.get("SA_NETWORK_TEST_ONLINE") == "1":
+        if online:
             await probe_output(a.agent, CONNECT_PROBE, a.address, "3128", "denial", label="deny")
         await run_real_task(a, gateway)
         await a.finish("stop")

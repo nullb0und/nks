@@ -29,6 +29,7 @@ from requests import exceptions as request_errors
 
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
+    GUEST_WORKSPACE,
     PROXY_PORT,
     SESSION_PREFIX_LENGTH,
     agent_proxy_environment,
@@ -1117,7 +1118,7 @@ class DockerManager:
                     str(cfg.runtime_dir.resolve()): {"bind": "/opt/sa/runtime", "mode": "ro"},
                     str(directory / "token"): {"bind": "/run/sa/token", "mode": "ro"},
                     str(directory / "config.json"): {"bind": "/run/sa/config.json", "mode": "ro"},
-                    volume_name: {"bind": "/workspace", "mode": "rw"},
+                    volume_name: {"bind": GUEST_WORKSPACE, "mode": "rw"},
                 }
                 if cfg.channel_socket is not None:
                     binds[str(cfg.channel_socket.resolve())] = {
@@ -1147,7 +1148,7 @@ class DockerManager:
                     pid_mode="",
                     ipc_mode="private",
                     volumes=binds,
-                    working_dir="/workspace",
+                    working_dir=GUEST_WORKSPACE,
                     extra_hosts={"host.docker.internal": "host-gateway"}
                     if session is None and sys.platform != "win32" and cfg.network != "none"
                     else None,

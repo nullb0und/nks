@@ -13,12 +13,13 @@ from dataclasses import replace
 from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import docker
 import httpx2
 import pytest
+from fastapi.testclient import TestClient
 from requests import Response
 from supervisor.app import create_app
 from supervisor.docker_mgr import (
@@ -33,6 +34,7 @@ from supervisor.docker_mgr import (
 )
 from supervisor.egress_contract import (
     EGRESS_OUT_NETWORK,
+    GUEST_WORKSPACE,
     agent_proxy_environment,
     egress_address,
     relay_authority,
@@ -48,7 +50,8 @@ from supervisor.egress_preflight import (
 )
 from supervisor.egress_restart import RestartBudget
 from supervisor.egress_spec import build_egress_spec
-from supervisor.runtime_v0 import MODEL_SUBPROTOCOL, envelope
+from supervisor.policy import ExecMatch, PathMatch, PolicySet, Rule
+from supervisor.runtime_v0 import CHAT_SUBPROTOCOL, MODEL_SUBPROTOCOL, envelope
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Subprotocol
@@ -1031,9 +1034,10 @@ async def test_proxy_managed_api_credentials_are_scoped_and_cleaned(
             "/opt/sa/runtime",
             "/run/sa/token",
             "/run/sa/config.json",
-            "/workspace",
+            GUEST_WORKSPACE,
             "/run/sa/channel.sock",
         }
+        assert args["working_dir"] == GUEST_WORKSPACE == args["environment"]["SA_MANAGED_EXEC_ROOT"]
         assert egress.args["host_config"]["binds"] == {
             str(token): {"bind": "/run/sa-egress/token", "mode": "ro"},
             str(egress_socket): {"bind": "/run/sa-egress/channel.sock", "mode": "ro"},
@@ -1102,6 +1106,86 @@ async def test_managed_egress_config_failure_and_off_mode(
             assert response.status_code == 422, response.text
             assert "image reference and its expected SHA-256 ID" in response.text
             assert not db.container_data and not db.volume_data
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux managed launch")
+@pytest.mark.parametrize("mode", ["proxy", "off"])
+@pytest.mark.parametrize("route", ["task", "chat", "legacy"])
+@pytest.mark.parametrize("check", ["workspace", "outside", "file"])
+def test_runtime_dispatch_preserves_policy_across_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["off", "proxy"],
+    route: str,
+    check: str,
+) -> None:
+    db = proxy_fake(monkeypatch)
+    db.probe_status = [0, 0]
+    launch = RuntimeLaunch(
+        config(tmp_path).runtime_dir,
+        "ws://localhost",
+        channel_socket=tmp_path / "ch" / "c",
+        network="none",
+        egress_mode=mode,
+        egress_image=SPEC.image,
+        expected_image_id=SPEC.expected_image_id,
+    )
+    policy = PolicySet(
+        rules=(
+            Rule(id="allow-ls", kind="allow", match=ExecMatch(binary="ls")),
+            Rule(id="allow-file", kind="allow", match=PathMatch(glob="/tmp/file")),
+        ),
+        permitted_roots=(GUEST_WORKSPACE, "/tmp"),
+    )
+    app = create_app(
+        "control",
+        docker_manager=manager(tmp_path, db),
+        runtime_launch=launch,
+        runtime_mock=True,
+        policy=policy,
+        audit_root=tmp_path / "audit",
+    )
+    subprotocols = {
+        "task": [MODEL_SUBPROTOCOL],
+        "chat": [CHAT_SUBPROTOCOL],
+        "legacy": [],
+    }
+    auth = {"Authorization": "Bearer control"}
+    with TestClient(app, headers=auth) as client:
+        created = client.post("/sessions")
+        assert created.status_code == 201, created.text
+        session = created.json()
+        base = f"/sessions/{session['id']}"
+        assert client.post(f"{base}/start").status_code == 200
+        headers = {"Authorization": f"Bearer {session['runtime_token']}"}
+        with client.websocket_connect(
+            f"{base}/ws", headers=headers, subprotocols=subprotocols[route]
+        ) as ws:
+            if route != "legacy":
+                endpoint, message_type = (
+                    ("message", "user.message") if route == "chat" else ("task", "task")
+                )
+                submitted = client.post(f"{base}/{endpoint}", json={"content": "Run ls"})
+                assert submitted.status_code == 202, submitted.text
+                assert ws.receive_json()["type"] == message_type
+            if check == "file":
+                kind = "file.request"
+                payload = {"path": "/tmp/file"}
+                allowed = route == "legacy"
+            else:
+                kind = "exec.request"
+                payload = {
+                    "command": "ls",
+                    "cwd": GUEST_WORKSPACE if check == "workspace" else "/tmp",
+                }
+                allowed = check == "workspace" or mode == "off" or route == "legacy"
+            version = 1 if route == "legacy" else 4
+            request = envelope(UUID(session["id"]), kind, payload, version=version)
+            ws.send_json(request)
+            verdict = ws.receive_json()
+            assert verdict["schema_version"] == version
+            assert verdict["type"] == "verdict"
+            assert verdict["payload"] == {"id": request["id"], "allow": allowed}
 
 
 def test_restart_budget_backoff_and_rolling_window() -> None:

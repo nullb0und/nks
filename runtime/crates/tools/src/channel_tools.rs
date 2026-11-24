@@ -98,7 +98,7 @@ impl Tool for ChannelTool {
     fn schema(&self) -> Value {
         sa_protocol::tool_schema(self.kind)
     }
-    async fn call(&self, args: Value) -> Result<Value, ToolError> {
+    async fn call(&self, mut args: Value) -> Result<Value, ToolError> {
         if !sa_protocol::valid_tool_args(self.kind, &args)
             || serde_json::to_vec(&args)
                 .map_err(|_| ToolError::InvalidArguments)?
@@ -112,8 +112,9 @@ impl Tool for ChannelTool {
             match self.kind {
                 "exec.request" => {
                     shell::validate(&args)?;
+                    let cwd = shell::prepare_cwd(&mut args)?;
                     self.channel.request(self.kind, args.clone(), false).await?;
-                    shell::execute(&args).await
+                    shell::execute(&args, cwd).await
                 }
                 "http" => http::execute(&args, self.channel.as_ref()).await,
                 _ => self.channel.request(self.kind, args, true).await,

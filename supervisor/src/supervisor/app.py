@@ -1235,6 +1235,30 @@ def create_app(
             if name.lower() != b"authorization"
         ]
         del token
+
+        async def dispatch_runtime_tool(
+            message: dict[str, Any], *, interactive: bool = False
+        ) -> dict[str, str | bool] | None:
+            holder = policy_holders.get(session_id)
+            egress = egress_channels.get(session_id) if managed_proxy else None
+            network_tool = (
+                message["type"] == "net.connect" and egress is not None and not interactive
+            )
+            snapshot = holder.get() if holder is not None else None
+            if network_tool and egress is not None:
+                snapshot = egress.snapshot()
+            return await request_handler.handle(
+                str(session_id),
+                message,
+                snapshot,
+                audit_writer=audits.get(session_id),
+                audit_required=audit_root is not None,
+                running=manager.get(session_id).state == "running",
+                schema_version=version,
+                proxy_network=network_tool,
+                proxy_guest_exec=egress is not None,
+            )
+
         loop = asyncio.get_running_loop()
         last_heartbeat = loop.time()
         try:
@@ -1354,23 +1378,13 @@ def create_app(
                         or (connection.tool_task is not None and not connection.tool_task.done())
                     ):
                         continue
-                    holder = policy_holders.get(session_id)
 
                     async def handle_chat_tool(
                         request_message: dict[str, Any] = message,
                         active_turn: Turn = turn,
-                        policy_holder: PolicyHolder | None = holder,
                     ) -> None:
                         try:
-                            verdict = await request_handler.handle(
-                                str(session_id),
-                                request_message,
-                                policy_holder.get() if policy_holder is not None else None,
-                                audit_writer=audits.get(session_id),
-                                audit_required=audit_root is not None,
-                                running=manager.get(session_id).state == "running",
-                                schema_version=version,
-                            )
+                            verdict = await dispatch_runtime_tool(request_message, interactive=True)
                             current_chat = chats.get(session_id)
                             if (
                                 verdict is not None
@@ -1472,23 +1486,7 @@ def create_app(
                             "host.request",
                             "net.connect",
                         }:
-                            holder = policy_holders.get(session_id)
-                            egress = egress_channels.get(session_id) if managed_proxy else None
-                            network_tool = kind == "net.connect" and egress is not None
-                            snapshot = holder.get() if holder is not None else None
-                            if network_tool and egress is not None:
-                                snapshot = egress.snapshot()
-                            verdict = await request_handler.handle(
-                                str(session_id),
-                                message,
-                                snapshot,
-                                audit_writer=audits.get(session_id),
-                                audit_required=audit_root is not None,
-                                running=manager.get(session_id).state == "running",
-                                schema_version=version,
-                                proxy_network=network_tool,
-                                proxy_guest_exec=egress is not None,
-                            )
+                            verdict = await dispatch_runtime_tool(message)
                             if verdict is not None:
                                 await websocket.send_json(
                                     envelope(session_id, "verdict", verdict, version=version)

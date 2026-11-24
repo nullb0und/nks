@@ -11,6 +11,8 @@ from types import MappingProxyType
 
 from wcmatch import glob
 
+from supervisor.egress_contract import GUEST_WORKSPACE
+
 from .adapter import events_from_message
 from .models import (
     Decision,
@@ -237,8 +239,14 @@ class PolicySet:
             updates["command"] = binary
         for name in ("cwd", "path"):
             path = updates.get(name)
-            roots = ("/workspace",) if guest_workspace and name == "cwd" else self.permitted_roots
-            if isinstance(path, str) and not within_roots(path, roots):
+            if not isinstance(path, str):
+                continue
+            if guest_workspace and name == "cwd":
+                if not within_roots(path, (GUEST_WORKSPACE,)):
+                    raise ValueError("Working directory outside guest workspace")
+                if not self.permitted_roots:
+                    continue
+            if not within_roots(path, self.permitted_roots):
                 raise ValueError("Path outside permitted roots")
         if event.host is not None:
             updates["host"] = _host(event.host)

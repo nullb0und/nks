@@ -7,6 +7,7 @@ import pytest
 from supervisor.egress_contract import (
     CHANNEL_RELAY_PORT,
     EGRESS_OUT_NETWORK,
+    GUEST_WORKSPACE,
     PROXY_MESSAGE_MAX_BYTES,
     PROXY_SUBPROTOCOL,
     agent_proxy_environment,
@@ -117,5 +118,6 @@ def test_blocked_networks_value() -> None:
 def test_catalog_proxy_environment(image: str, extra: dict[str, str]) -> None:
     address = IPv4Address("10.23.5.2")
     assert agent_proxy_environment(address, image) == proxy_environment(address) | extra | {
-        "SA_MANAGED_EGRESS_PROXY": "1"
+        "SA_MANAGED_EGRESS_PROXY": "1",
+        "SA_MANAGED_EXEC_ROOT": GUEST_WORKSPACE,
     }

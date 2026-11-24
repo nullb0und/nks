@@ -7,6 +7,7 @@ PROXY_PORT = 3128
 CHANNEL_RELAY_PORT = 8765
 DESKTOP_HOST = "host.docker.internal"
 EGRESS_OUT_NETWORK = "sa-egress-out"
+GUEST_WORKSPACE = "/workspace"
 SESSION_PREFIX_LENGTH = 28
 PROXY_SUBPROTOCOL = "sa.egress.v1"
 PROXY_MESSAGE_MAX_BYTES = 4096
@@ -66,7 +67,10 @@ def proxy_environment(address: IPv4Address) -> dict[str, str]:
 
 def agent_proxy_environment(address: IPv4Address, image: str) -> dict[str, str]:
     """Configure only the approved manager tools shipped by each catalog image."""
-    env = proxy_environment(address) | {"SA_MANAGED_EGRESS_PROXY": "1"}
+    env = proxy_environment(address) | {
+        "SA_MANAGED_EGRESS_PROXY": "1",
+        "SA_MANAGED_EXEC_ROOT": GUEST_WORKSPACE,
+    }
     name = image.rsplit("/", 1)[-1].split(":", 1)[0]
     if name == "ubuntu-python":
         env |= {"PIP_PROXY": proxy_url(address), "PIP_CACHE_DIR": "/tmp/sa-pip-cache"}

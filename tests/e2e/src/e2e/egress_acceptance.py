@@ -19,15 +19,51 @@ import socket
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-checks = json.loads(sys.argv[1])
+NO_ROUTE = {"ENETUNREACH", "EHOSTUNREACH"}
+DNS_FAILURES = {
+    socket.EAI_AGAIN: "DNS_TEMPORARY_FAILURE",
+    socket.EAI_NONAME: "DNS_NO_NAME",
+    socket.EAI_FAIL: "DNS_RESOLVER_FAILURE",
+}
+
+def errno_name(error):
+    if isinstance(error, TimeoutError) and error.errno in {None, errno.ETIMEDOUT}:
+        return "TIMEOUT"
+    return errno.errorcode.get(error.errno, type(error).__name__)
 
 def tcp(ip, port):
     try:
-        with socket.create_connection((ip, port), timeout=0.35):
-            return "CONNECTED"
+        family, kind, protocol, _, address = socket.getaddrinfo(
+            ip, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
+            flags=socket.AI_NUMERICHOST,
+        )[0]
+    except socket.gaierror as error:
+        return f"ADDRESS_ERROR:{error.errno}"
+    try:
+        sock = socket.socket(family, kind, protocol)
     except OSError as error:
-        return errno.errorcode.get(error.errno, "TIMEOUT" if isinstance(error, TimeoutError)
-                                   else type(error).__name__)
+        return "SOCKET_ERROR:" + errno_name(error)
+    with sock:
+        sock.settimeout(0.35)
+        try:
+            sock.connect(address)
+        except OSError as error:
+            return errno_name(error)
+    return "CONNECTED"
+
+def datagram(mode, ip, port):
+    protocol = socket.IPPROTO_ICMP if mode == "icmp" else socket.IPPROTO_UDP
+    payload = bytes.fromhex("0800f7fd00010001") if mode == "icmp" else b"route-check"
+    try:
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, protocol)
+    except OSError as error:
+        return "SOCKET_ERROR:" + errno_name(error)
+    with sender:
+        try:
+            sender.sendto(payload, (ip, port))
+        except OSError as error:
+            return errno_name(error)
+    return "SENT"
 
 def probe(check):
     label, mode, ip, port, expected = check
@@ -35,41 +71,38 @@ def probe(check):
         outcome = tcp(ip, port)
     elif mode == "dns":
         try:
-            socket.getaddrinfo(ip, port)
+            socket.getaddrinfo(ip, port, type=socket.SOCK_STREAM)
             outcome = "RESOLVED"
         except socket.gaierror as error:
-            outcome = "DNS_FAILED:" + str(error.errno)
+            outcome = DNS_FAILURES.get(error.errno, f"DNS_ERROR:{error.errno}")
+    elif mode in {"icmp", "udp"}:
+        outcome = datagram(mode, ip, port)
     else:
-        protocol = socket.IPPROTO_ICMP if mode == "icmp" else socket.IPPROTO_UDP
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, protocol) as sender:
-                payload = bytes.fromhex("0800000000010001") if mode == "icmp" else b"route-check"
-                sender.sendto(payload, (ip, port))
-            outcome = "SENT"
-        except OSError as error:
-            outcome = errno.errorcode.get(error.errno, type(error).__name__)
-    if expected == "route":
-        passed = outcome in {"ENETUNREACH", "EHOSTUNREACH"} or (
-            ":" in ip and outcome == "EAFNOSUPPORT"
-        )
-    elif expected == "unreachable":
-        passed = outcome in {"ENETUNREACH", "EHOSTUNREACH", "TIMEOUT"}
-    elif expected == "closed":
-        passed = outcome in {"ENETUNREACH", "EHOSTUNREACH", "ECONNREFUSED", "TIMEOUT"}
-    elif expected == "dns-observe":
-        passed = True
-    elif expected == "dns-failed":
-        passed = outcome.startswith("DNS_FAILED:")
-    else:
-        passed = outcome == "CONNECTED"
-    status = "OBSERVED" if expected == "dns-observe" else ("PASS" if passed else "FAIL")
+        raise ValueError(f"Unknown probe mode {mode}")
+    if expected == "optional-open" and outcome != "CONNECTED":
+        # This is only an attempt to establish a witness, never isolation evidence.
+        return None, f"INCONCLUSIVE {label} {ip}:{port} {outcome}"
+    passed = outcome in {
+        "route": NO_ROUTE,
+        "controlled-unreachable": NO_ROUTE | {"TIMEOUT"},
+        "closed": NO_ROUTE | {"ECONNREFUSED"},
+        "controlled-closed": NO_ROUTE | {"ECONNREFUSED", "TIMEOUT"},
+        "dns-observe": {*DNS_FAILURES.values(), "RESOLVED"},
+        "dns-failed": set(DNS_FAILURES.values()),
+        "dns-open": {"RESOLVED"},
+        "open": {"CONNECTED"},
+        "optional-open": {"CONNECTED"},
+    }[expected]
+    status = "OBSERVED" if passed and expected == "dns-observe" else ("PASS" if passed else "FAIL")
     return passed, f"{status} {label} {ip}:{port} {outcome}"
 
-with ThreadPoolExecutor(max_workers=8) as pool:
-    results = list(pool.map(probe, checks))
-for passed, message in results:
-    print(message)
-sys.exit(0 if all(passed for passed, _ in results) else 1)
+if __name__ == "__main__":
+    checks = json.loads(sys.argv[1])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(probe, checks))
+    for _, message in results:
+        print(message)
+    sys.exit(1 if any(passed is False for passed, _ in results) else 0)
 """
 
 LISTEN_PROBE = r"""
@@ -99,7 +132,7 @@ import time
 address, port, mode = sys.argv[1:]
 port = int(port)
 
-def connect(host):
+def connect(host, *, deny=False):
     with socket.create_connection((address, port), timeout=6) as proxy:
         request = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode()
         start = time.perf_counter_ns()
@@ -107,7 +140,7 @@ def connect(host):
         with proxy.makefile("rb") as response:
             status = response.readline(512)
             elapsed = (time.perf_counter_ns() - start) / 1_000_000
-            if mode == "denial":
+            if deny:
                 assert status + response.read(1024) == (
                     b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 ), status
@@ -117,7 +150,9 @@ def connect(host):
         return elapsed
 
 if mode == "denial":
-    connect("example.com")
+    connect("pypi.org")
+    print("PASS known allowed CONNECT through the same proxy")
+    connect("example.com", deny=True)
     print("PASS generic 403 with empty body")
 else:
     first = connect("pypi.org")

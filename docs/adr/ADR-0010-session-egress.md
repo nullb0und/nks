@@ -387,11 +387,24 @@ teardown, then rebuilt the runtime and passed 14 native runtime tests.
 The runtime's approved `exec.request` calls `/bin/sh -c` with the environment
 inherited from the agent process. There is no child environment clear or
 allowlist in the shell tool. The container launch supplies the existing
-per-image proxy settings and does not inject proxy-role secrets, so no Rust
-change is needed. The managed proxy dispatcher checks the Linux guest working
-directory against `/workspace` before submitting the literal command for
-policy evaluation. The policy still needs an explicit exec allow rule. The
-Phase 4c real-runtime case uses a scripted local model fixture with the
+per-image proxy settings and does not inject proxy-role secrets. Both task
+and interactive chat exec requests in managed proxy sessions use the same
+policy check. The guest working directory must be under `/workspace` and under
+a configured permitted root when that list is nonempty. With an empty list,
+`/workspace` is the cwd boundary. The policy still needs an explicit exec
+allow rule, and hard denies retain precedence.
+
+The launch uses the same workspace path for the volume mount, the container's
+initial working directory, and the managed exec root supplied to the runtime.
+The Linux runtime opens the requested directory and sends its kernel-resolved
+path for policy evaluation. Resolution follows symlinks and handles `..` in
+filesystem order. A directory outside the workspace returns
+`cwd_outside_workspace`. A directory that cannot be resolved or that moves
+before the launch check returns `cwd_unavailable`. After approval, the shell
+enters the checked directory through its open descriptor. Standalone runtime
+cwd handling is unchanged.
+
+The Phase 4c real-runtime case uses a scripted local model fixture with the
 production dispatcher and policy. Its test policy adds only the exact exec
 commands to the balanced rule list. The native loopback smoke test confirmed
 that the existing Linux binary heartbeats, completes a task, and returns an

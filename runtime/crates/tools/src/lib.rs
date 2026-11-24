@@ -16,6 +16,8 @@ pub enum ToolError {
     Unavailable,
     Timeout,
     Failed,
+    WorkspaceCwdOutside,
+    WorkspaceCwdUnavailable,
 }
 
 #[async_trait]
