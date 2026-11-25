@@ -113,9 +113,10 @@ async fn every_tool_emits_the_matching_request_and_refuses_errors() {
             (
                 "file_request",
                 "file.request",
-                json!({"path":"/host/input","destination":"/workspace/input"}),
+                json!({"path":"docs/input"}),
                 true,
             ),
+            ("file_list", "file.list", json!({"path":"."}), true),
             (
                 "file_submit",
                 "file.submit",
@@ -162,6 +163,7 @@ async fn broker_results_are_returned_without_local_file_or_process_operations() 
     let path = directory.path().join("must-not-exist");
     for (name, args) in [
         ("file_request", json!({"path":path})),
+        ("file_list", json!({"path":"."})),
         (
             "file_submit",
             json!({"path":path,"content":"would overwrite"}),
@@ -185,7 +187,7 @@ async fn broker_results_are_returned_without_local_file_or_process_operations() 
 async fn invalid_arguments_never_reach_the_channel() {
     let channel = mock(Ok(json!({})));
     let registry = Registry::with_channel(channel.clone());
-    assert_eq!(registry.definitions().as_array().unwrap().len(), 6);
+    assert_eq!(registry.definitions().as_array().unwrap().len(), 7);
     for (name, args) in [
         ("shell", json!({"command":"pwd","cwd":"relative"})),
         (
@@ -193,6 +195,7 @@ async fn invalid_arguments_never_reach_the_channel() {
             json!({"command":"pwd","cwd":"/workspace","timeout_ms":120001}),
         ),
         ("file_request", json!({"path":"/a","extra":1})),
+        ("file_list", json!({"path":".","extra":1})),
         (
             "file_submit",
             json!({"path":"/a","content":"x","patch":"x"}),

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v3/file-read.schema.json",
+  "title": "Request a read-only project file copy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["path"],
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Slash-separated file path relative to the project root. An allowed request returns a read-only path under /host."
+    }
+  }
+}

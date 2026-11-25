@@ -36,6 +36,7 @@
         "session.stop",
         "exec.request",
         "file.request",
+        "file.list",
         "file.submit",
         "host.request",
         "net.connect",
@@ -130,6 +131,16 @@
         },
         "payload": {
           "$ref": "../v1/file-request.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.list"
+        },
+        "payload": {
+          "$ref": "../v3/file-list.schema.json"
         }
       }
     },

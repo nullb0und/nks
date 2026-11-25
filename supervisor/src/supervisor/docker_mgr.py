@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import docker
-from docker.types import IPAMConfig, IPAMPool, Ulimit
+from docker.types import IPAMConfig, IPAMPool, Mount, Ulimit
 from requests import exceptions as request_errors
 
 from supervisor.egress_contract import (
@@ -215,6 +215,7 @@ class ContainerConfig:
     channel_socket: Path | None = None
     workspace: str | None = None
     capabilities: tuple[str, ...] = ()
+    project_read: bool = False
 
     def validate(self) -> None:
         invalid = DockerFailure(DockerCode.INVALID_CONFIG, "create")
@@ -319,6 +320,7 @@ class _SessionNetwork:
     agent_network_id: str | None = None
     directory: Path | None = None
     pending_volume: str | None = None
+    project_volume_created: bool = False
     managed_proxy: bool = False
 
 
@@ -1081,8 +1083,11 @@ class DockerManager:
                 "sa.session": str(cfg.session_id),
                 "sa.fresh": str(int(cfg.fresh)),
             } | self._scope_labels
+            if cfg.project_read:
+                labels["sa.project_read"] = "1"
             volume_name = cfg.workspace or f"sa-workspace-{cfg.session_id}"
             created = False
+            project_volume_created = False
             container = None
             try:
                 if session is not None:
@@ -1114,6 +1119,17 @@ class DockerManager:
                     created = True
                     if session is not None:
                         session.pending_volume = volume_name
+                project_volume = f"sa-files-{cfg.session_id}"
+                if cfg.project_read:
+                    try:
+                        self.client.volumes.get(project_volume)
+                    except docker.errors.NotFound:
+                        self.client.volumes.create(name=project_volume, labels=labels)
+                        project_volume_created = True
+                        if session is not None:
+                            session.project_volume_created = True
+                    else:
+                        raise DockerFailure(DockerCode.CONFLICT, "file_broker")
                 binds = {
                     str(cfg.runtime_dir.resolve()): {"bind": "/opt/sa/runtime", "mode": "ro"},
                     str(directory / "token"): {"bind": "/run/sa/token", "mode": "ro"},
@@ -1143,7 +1159,7 @@ class DockerManager:
                         "/run/sa": "size=1m,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec",
                     },
                     privileged=False,
-                    read_only=False if created else cfg.read_only,
+                    read_only=False if created or cfg.project_read else cfg.read_only,
                     network_mode=cfg.network,
                     pid_mode="",
                     ipc_mode="private",
@@ -1155,6 +1171,12 @@ class DockerManager:
                     stop_signal="SIGTERM",
                     use_config_proxy=False,
                 )
+                if cfg.project_read:
+                    # No project files are mounted. Docker writes approved copies into
+                    # a fresh volume, including when the container root is read-only.
+                    create_args["mounts"] = [
+                        Mount("/host", project_volume, type="volume", no_copy=True)
+                    ]
                 if os.name == "posix":
                     # Docker's archive API sets the fixed guest UID without a root
                     # helper process or host sudo. The staging container never starts.
@@ -1164,6 +1186,7 @@ class DockerManager:
                         str(directory): {"bind": "/sa-secrets", "mode": "rw"}
                     }
                     staging_args["read_only"] = False
+                    staging_args.pop("mounts", None)
                     container = self._new_agent(cfg.image, staging_args, session, staging=True)
                     self._credential_ownership(container, directory)
                     container.remove(force=True)
@@ -1190,15 +1213,20 @@ class DockerManager:
                         marker.uid, marker.gid, marker.mode = 10001, 10001, 0o600
                         tar.addfile(marker)
                     container.put_archive("/", archive.getvalue())
-                    if cfg.read_only:
-                        # Seed only metadata in the stopped writable container,
-                        # then create the final read-only container on that volume.
-                        # No helper process is ever started, even in shell-free images.
-                        container.remove(force=True)
-                        if session is not None:
-                            session.agent_id = None
-                        create_args["read_only"] = True
-                        container = self._new_agent(cfg.image, create_args, session)
+                if cfg.project_read and not container.put_archive(
+                    "/",
+                    self._project_archive(("host",)),
+                ):
+                    raise DockerFailure(DockerCode.OPERATION_FAILED, "file_broker")
+                if cfg.read_only and (created or cfg.project_read):
+                    # The writable container is only used to seed volume metadata.
+                    # The final read-only root filesystem reuses those volumes.
+                    container.remove(force=True)
+                    container = None
+                    if session is not None:
+                        session.agent_id = session.agent_network_id = None
+                    create_args["read_only"] = True
+                    container = self._new_agent(cfg.image, create_args, session)
                 self._records[container.id] = _Record(
                     replace(cfg, token=""), directory, volume_name, created
                 )
@@ -1212,6 +1240,9 @@ class DockerManager:
                 if created:
                     with suppress(Exception):
                         self.client.volumes.get(volume_name).remove()
+                if project_volume_created:
+                    with suppress(Exception):
+                        self._remove_project_volume(cfg.session_id)
                 self._remove_files(directory)
                 raise
 
@@ -1270,6 +1301,45 @@ class DockerManager:
                 tar.addfile(entry, io.BytesIO(data))
         if not container.put_archive("/sa-secrets", archive.getvalue()):
             raise DockerFailure(DockerCode.OPERATION_FAILED, "credentials")
+
+    @staticmethod
+    def _project_archive(parts: tuple[str, ...], data: bytes | None = None) -> bytes:
+        archive = io.BytesIO()
+        directories = parts if data is None else parts[:-1]
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for depth in range(1, len(directories) + 1):
+                directory = tarfile.TarInfo("/".join(directories[:depth]))
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o555
+                tar.addfile(directory)
+            if data is not None:
+                entry = tarfile.TarInfo("/".join(parts))
+                entry.mode, entry.size = 0o444, len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        return archive.getvalue()
+
+    def copy_project_file(self, container_id: str, name: str, data: bytes) -> None:
+        from supervisor.project_paths import relative_parts
+
+        parts = relative_parts(name)
+        with self._lock, operation("file_broker"):
+            record = self._records.get(container_id)
+            if record is None or record.removed or not record.config.project_read:
+                raise DockerFailure(DockerCode.PERMISSION_DENIED, "file_broker")
+            container = self._get(container_id)
+            if container.status != "running" or not container.put_archive(
+                "/host", self._project_archive(parts, data)
+            ):
+                raise DockerFailure(DockerCode.OPERATION_FAILED, "file_broker")
+
+    def _remove_project_volume(self, session: UUID) -> None:
+        with suppress(docker.errors.NotFound):
+            volume = self.client.volumes.get(f"sa-files-{session}")
+            labels = volume.attrs.get("Labels") or {}
+            if (
+                self._orphan_session(labels, set()) == session
+                and labels.get("sa.project_read") == "1"
+            ):
+                volume.remove()
 
     def _remove_files(self, directory: Path) -> None:
         # Only two known files under our resolved per-session directory; no
@@ -1446,6 +1516,17 @@ class DockerManager:
                 failures, "remove_workspace", lambda: self.client.volumes.get(volume).remove()
             ):
                 session.pending_volume = None
+            if (
+                session.project_volume_created
+                and session.agent_id is None
+                and self._try_cleanup(
+                    failures,
+                    "remove_project_volume",
+                    self._remove_project_volume,
+                    session.session_id,
+                )
+            ):
+                session.project_volume_created = False
             if (directory := session.directory) is not None and self._try_cleanup(
                 failures, "remove_session_files", lambda: self._remove_files(directory)
             ):
@@ -1456,6 +1537,7 @@ class DockerManager:
                     session.egress_id,
                     session.network_id,
                     session.pending_volume,
+                    session.project_volume_created,
                     session.directory,
                 )
             ):
@@ -1527,10 +1609,14 @@ class DockerManager:
                     raise failures[0]
                 return
             if record is not None and record.removed:
+                if record.config.project_read:
+                    self._remove_project_volume(record.config.session_id)
                 return
             self._get(container_id).remove(force=force)
             if record is not None:
                 record.removed = True
+                if record.config.project_read:
+                    self._remove_project_volume(record.config.session_id)
                 if record.config.fresh and record.volume_created:
                     self.client.volumes.get(record.volume).remove()
                 self._remove_files(record.directory)
@@ -1635,6 +1721,13 @@ class DockerManager:
                     removed.append(str(container.id))
                 if not agent:
                     continue
+                if labels.get("sa.project_read") == "1":
+                    self._try_cleanup(
+                        failures,
+                        "remove_orphan_project_volume",
+                        self._remove_project_volume,
+                        session,
+                    )
                 # Only remove fresh workspaces owned by this exact session.
                 if labels.get("sa.fresh") == "1":
                     self._try_cleanup(

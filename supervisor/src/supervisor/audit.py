@@ -335,6 +335,7 @@ class AuditWriter:
         self._stream = stream
         self._lock = lock
         self._seq = seq
+        self._next_seq = seq
         self._head = head
         self.committed_bytes = os.fstat(stream.fileno()).st_size
         self._committed_seq = seq - 1
@@ -400,12 +401,18 @@ class AuditWriter:
         self.record_batch((event,))
 
     def record_batch(self, events: Sequence[Mapping[str, Any]]) -> None:
+        self._enqueue_batch([_sanitize(event) for event in events])
+
+    def _enqueue_batch(self, events: Sequence[dict[str, Any]]) -> int:
         if self._stop_task is not None or self._task.done():
             raise AuditError(self._seq, "writer unavailable")
         if self._queue.qsize() + len(events) > self._queue.maxsize:
             raise AuditError(self._seq, "audit queue full")
-        for event in map(_sanitize, events):
+        first_seq = self._next_seq
+        for event in events:
             self._queue.put_nowait(event)
+        self._next_seq += len(events)
+        return first_seq
 
     async def record_wait(self, event: Mapping[str, Any]) -> None:
         """Queue teardown records even when the normal event queue is briefly full."""
@@ -414,14 +421,29 @@ class AuditWriter:
         if not self._queue.full():
             self.record(event)
             return
-        pending = asyncio.create_task(self._queue.put(_sanitize(event)))
+
+        async def enqueue() -> None:
+            await self._queue.put(_sanitize(event))
+            self._next_seq += 1
+
+        pending = asyncio.create_task(enqueue())
         try:
             await asyncio.wait((pending, self._task), return_when=asyncio.FIRST_COMPLETED)
             if not pending.done() or self._task.done():
                 raise AuditError(self._seq, "writer unavailable")
+            pending.result()
         finally:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+    async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None:
+        sanitized = _sanitize(event)
+        if sanitized.get("type") != event.get("type"):
+            raise AuditError(self._seq, "invalid durable audit event")
+        seq = self._enqueue_batch((sanitized,))
+        await self.wait_after(seq - 1, timeout)
+        if self._committed_seq < seq:
+            raise AuditError(seq, "audit write failed")
 
     def _write(self, events: list[dict[str, Any]]) -> int:
         for event in events:

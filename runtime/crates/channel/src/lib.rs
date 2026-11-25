@@ -236,13 +236,17 @@ impl Client {
             "model.request"
                 | "exec.request"
                 | "file.request"
+                | "file.list"
                 | "file.submit"
                 | "host.request"
                 | "net.connect"
         ) || !matches!(expected, "verdict" | "model.response" | "tool.response")
             || (expected == "model.response" && kind != "model.request")
             || (expected == "tool.response"
-                && !matches!(kind, "file.request" | "file.submit" | "host.request"))
+                && !matches!(
+                    kind,
+                    "file.request" | "file.list" | "file.submit" | "host.request"
+                ))
         {
             return Err(Error::Protocol);
         }

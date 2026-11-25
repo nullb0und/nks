@@ -28,6 +28,24 @@ async def _write_log(root: Path) -> Path:
     return root / "sessions" / str(session) / "audit.jsonl"
 
 
+def test_durable_record_waits_for_preceding_audit_batch(tmp_path: Path) -> None:
+    async def run() -> None:
+        session = uuid4()
+        writer = await AuditWriter.open(tmp_path, session, started_at=_STARTED)
+        path = tmp_path / "sessions" / str(session) / "audit.jsonl"
+        try:
+            # More than one flush batch precedes the file grant.
+            writer.record_batch([{"type": "egress.test"}] * 100)
+            await writer.record_durable({"type": "file.test"}, timeout=2)
+            rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+            assert len(rows) == 102
+            assert rows[-1]["event"] == {"type": "file.test"}
+        finally:
+            await writer.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("change", "seq", "reason"),
     [

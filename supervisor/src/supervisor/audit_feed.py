@@ -20,6 +20,8 @@ EVENT_TYPES = {
     "exec.request": "exec",
     "file.request": "file_read",
     "file.read": "file_read",
+    "file.list": "file_read",
+    "file.read_failed": "file_read",
     "file.submit": "file_write",
     "file.write": "file_write",
     "host.request": "host",

@@ -2,7 +2,27 @@
 
 from .models import ExecMatch, PathMatch, Rule, SyscallMatch
 
-FLOOR_VERSION = 1
+FLOOR_VERSION = 2
+
+FILE_READ_FLOOR = tuple(
+    Rule(id=f"floor.{name}", kind="hard_deny", match=PathMatch(glob=pattern))
+    for name, pattern in (
+        ("project-dotenv", "**/.env*"),
+        ("project-pem", "**/*.pem"),
+        ("project-key", "**/*.key"),
+        ("project-id-rsa", "**/id_rsa*"),
+        ("project-ssh-dir", "**/.ssh"),
+        ("project-ssh", "**/.ssh/**"),
+        ("project-aws-dir", "**/.aws"),
+        ("project-aws", "**/.aws/**"),
+        ("project-npmrc", "**/.npmrc"),
+        ("project-pypirc", "**/.pypirc"),
+        ("project-netrc", "**/.netrc"),
+        ("project-git-config", "**/.git/config"),
+        ("project-credentials", "**/credentials*"),
+        ("project-credentials-directory", "**/credentials*/**"),
+    )
+)
 
 # The Docker daemon socket grants control over containers and can expose the host.
 _DOCKER_VAR_RUN = Rule(
@@ -72,6 +92,7 @@ _KEXEC = Rule(
 )
 
 FLOOR_RULES = (
+    *FILE_READ_FLOOR,
     _DOCKER_VAR_RUN,
     _DOCKER_RUN,
     _SSH_HOME,

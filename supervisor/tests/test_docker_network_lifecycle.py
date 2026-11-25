@@ -1171,7 +1171,8 @@ def test_runtime_dispatch_preserves_policy_across_routes(
             if check == "file":
                 kind = "file.request"
                 payload = {"path": "/tmp/file"}
-                allowed = route == "legacy"
+                # A policy match cannot grant a host file without a file broker.
+                allowed = False
             else:
                 kind = "exec.request"
                 payload = {

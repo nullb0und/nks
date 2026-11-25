@@ -5,7 +5,6 @@
   "id": "file.request-1",
   "type": "file.request",
   "payload": {
-    "path": "C:\\work\\input.txt",
-    "destination": "/workspace/input.txt"
+    "path": "docs/input.txt"
   }
 }

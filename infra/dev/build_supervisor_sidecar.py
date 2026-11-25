@@ -121,6 +121,8 @@ def main() -> None:
             "jsonschema",
             "--collect-submodules",
             "rfc3339_validator",
+            "--collect-submodules",
+            "detect_secrets.plugins",
             *data_args,
             str(entry_script),
         ]
