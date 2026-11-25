@@ -269,6 +269,7 @@ def _semantic_warnings(
                 if (
                     isinstance(match, PathMatch)
                     and isinstance(deny.match, PathMatch)
+                    and deny.match.kind in {"path", match.kind}
                     and not glob.is_magic(match.glob)
                 ):
                     shadowed = glob.globmatch(
@@ -362,7 +363,10 @@ def load_policy_file(
     floor_expanded = _floor_for_platform(platform)
     try:
         policy = PolicySet(
-            rules=(*floor_expanded, *user_rules), permitted_roots=permitted_roots, platform=platform
+            rules=(*floor_expanded, *user_rules),
+            permitted_roots=permitted_roots,
+            platform=platform,
+            max_write_growth=None if data.preset == "permissive" else 10,
         )
     except (ValueError, ValidationError) as error:
         raise PolicyFileError([Diagnostic(name, 1, 1, str(error), "error")]) from None

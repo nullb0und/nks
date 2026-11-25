@@ -4,12 +4,9 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import stat
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -44,11 +41,24 @@ from detect_secrets.plugins.stripe import StripeDetector
 from detect_secrets.plugins.telegram_token import TelegramBotTokenDetector
 from detect_secrets.plugins.twilio import TwilioKeyDetector
 
+from supervisor.docker_mgr import DockerFailure
+from supervisor.file_changes import (
+    FILE_MUTATIONS,
+    FILE_WRITE_LIMIT,
+    HASH,
+    ChangeDenied,
+    FileChange,
+    commit_change,
+    grant_database,
+    plan_change,
+    restore_backup,
+    save_grant,
+)
 from supervisor.policy import Decision, PolicySet
-from supervisor.private_files import private_directory
-from supervisor.project_paths import ProjectRoot, relative_parts
+from supervisor.project_archive import WorkspaceFile, workspace_parts
+from supervisor.project_paths import ProjectConflict, ProjectLocked, ProjectRoot, relative_parts
 
-FILE_REQUESTS = frozenset({"file.request", "file.list"})
+FILE_REQUESTS = frozenset({"file.request", "file.list"}) | FILE_MUTATIONS
 _DENY = Decision(allow=False, source="default")
 _DETECTORS = (
     PrivateKeyDetector(),
@@ -150,6 +160,7 @@ class FileAccess:
     result: dict[str, Any] | None = None
     data: bytes | None = field(default=None, repr=False)
     mtime_ns: int = 0
+    change: FileChange | None = field(default=None, repr=False)
 
 
 def _metadata(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -164,12 +175,14 @@ class FileBroker:
         copy: Callable[[str, bytes], None],
         limits: FileLimits,
         protected: tuple[Path, ...],
+        pull: Callable[[str, int, float], WorkspaceFile] | None = None,
     ) -> None:
         self.root = root
         self.store = store
         self.copy = copy
         self.limits = limits
         self.protected = protected
+        self.pull = pull
         self._reads = 0
         self._bytes = 0
         self._lock = Lock()
@@ -185,9 +198,17 @@ class FileBroker:
         if not self._lock.acquire(blocking=False):
             return FileAccess(metadata={"reason": "broker_busy"})
         try:
+            if kind in FILE_MUTATIONS:
+                return self._prepare_change(kind, payload, policy, deadline)
             return self._prepare(kind, payload, policy, deadline)
         except TimeoutError:
             return FileAccess(metadata={"reason": "broker_timeout"})
+        except ProjectConflict:
+            return FileAccess(metadata={"reason": "conflict"})
+        except ProjectLocked:
+            return FileAccess(metadata={"reason": "locked"})
+        except ChangeDenied as error:
+            return FileAccess(metadata={"reason": str(error)})
         except (OSError, ValueError):
             return FileAccess(metadata={"reason": "invalid_project_entry"})
         finally:
@@ -245,7 +266,76 @@ class FileBroker:
                     "secret_type": secret_type,
                 },
             )
-        return FileAccess(decision, metadata, {"path": f"/host/{name}"}, data, info.st_mtime_ns)
+        return FileAccess(
+            decision, metadata, {"path": f"/host/{name}", "sha256": sha256}, data, info.st_mtime_ns
+        )
+
+    def _prepare_change(
+        self, kind: str, payload: dict[str, Any], policy: PolicySet, deadline: float
+    ) -> FileAccess:
+        deleting = kind == "file.delete"
+        keys = {"path", "base_hash"} if deleting else {"path", "base_hash", "container_path"}
+        if payload.keys() != keys or not isinstance(name := payload["path"], str):
+            raise ChangeDenied("invalid_payload")
+        base = payload["base_hash"]
+        if (
+            base is None
+            and deleting
+            or base is not None
+            and (not isinstance(base, str) or HASH.fullmatch(base) is None)
+        ):
+            raise ChangeDenied("invalid_payload")
+        target = self.root.path.joinpath(*relative_parts(name))
+        decision = self._policy(target, policy, "file_delete" if deleting else "file_write")
+        if not decision.allow:
+            return FileAccess(decision)
+        with grant_database(self.store) as db:
+            grant = db.execute("SELECT sha256 FROM grants WHERE path = ?", (name,)).fetchone()
+        if (grant[0] if grant else None) != base:
+            raise ProjectConflict("Expected the current grant hash")
+        limit = min(FILE_WRITE_LIMIT, self.limits.file_bytes)
+        previous = self.root.snapshot(target, limit, deadline)
+        if (previous.sha256 if previous else None) != base:
+            raise ProjectConflict("Host file changed since grant")
+        source = ""
+        data = None
+        executable = False
+        if not deleting:
+            source = payload["container_path"]
+            if self.pull is None or not isinstance(source, str):
+                raise ChangeDenied("invalid_workspace_file")
+            try:
+                workspace_parts(source)
+                budget = min(limit, self.limits.session_bytes - self._bytes)
+                if budget < 0 or self._reads >= self.limits.reads:
+                    raise ChangeDenied("file_limit")
+                self._reads += 1
+                incoming = self.pull(source, budget, deadline)
+                data, executable = incoming.data, incoming.executable
+            except (ChangeDenied, TimeoutError):
+                raise
+            except (DockerFailure, ValueError, OSError):
+                raise ChangeDenied("invalid_workspace_file") from None
+            self._bytes += len(data)
+            if len(data) > budget:
+                raise ChangeDenied("file_limit")
+        change = plan_change(
+            name, previous, data, executable, source, policy.max_write_growth, _secret, deadline
+        )
+        if change.data is not None and len(change.data) > limit:
+            raise ChangeDenied("file_limit")
+        metadata = {
+            "base_hash": base,
+            "sha256": change.sha256,
+            "change_id": change.id,
+            "added": change.added,
+            "removed": change.removed,
+            "diff_sha256": hashlib.sha256(change.diff.encode()).hexdigest(),
+        }
+        result = (
+            {"path": name, "deleted": True} if deleting else {"path": name, "sha256": change.sha256}
+        )
+        return FileAccess(decision, metadata, result, change=change)
 
     def _list(self, directory: Path, policy: PolicySet, deadline: float) -> list[dict[str, str]]:
         allowed = []
@@ -286,19 +376,14 @@ class FileBroker:
         data = access.data
         if data is None:
             return
-        private_directory(self.store.parent)
-        with closing(sqlite3.connect(self.store)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS grants (
-                path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, mtime INTEGER NOT NULL,
-                size INTEGER NOT NULL, granted_at TEXT NOT NULL)""")
-            db.execute(
-                "INSERT OR REPLACE INTO grants VALUES (?, ?, ?, ?, ?)",
-                (
-                    name,
-                    access.metadata["sha256"],
-                    access.mtime_ns,
-                    len(data),
-                    datetime.now(UTC).isoformat(),
-                ),
-            )
+        with self._lock, grant_database(self.store) as db:
+            save_grant(db, name, access.metadata["sha256"], len(data), access.mtime_ns)
             self.copy(name, data)
+
+    def apply_change(self, change: FileChange, deadline: float, active: Callable[[], bool]) -> None:
+        with self._lock:
+            commit_change(self.store, self.root, change, deadline, active)
+
+    def restore(self, backup_id: str) -> str:
+        with self._lock:
+            return restore_backup(self.store, backup_id, self.protected)

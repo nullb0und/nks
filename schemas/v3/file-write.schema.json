@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v3/file-write.schema.json",
+  "title": "Submit a workspace file for host write-back",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path",
+    "container_path",
+    "base_hash"
+  ],
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Slash-separated path relative to the project root."
+    },
+    "container_path": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 4096,
+      "pattern": "^/workspace/.+",
+      "description": "Path of a single regular file under /workspace."
+    },
+    "base_hash": {
+      "description": "SHA-256 returned by file_request, or null for a new file.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

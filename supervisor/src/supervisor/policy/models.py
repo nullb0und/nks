@@ -9,7 +9,17 @@ Pattern = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 ArgPattern = Annotated[str, StringConstraints(max_length=256)]
 Argument = Annotated[str, StringConstraints(max_length=4096)]
 Port = Annotated[int, Field(ge=1, le=65535)]
-EventKind = Literal["exec", "path", "file_read", "file_list", "network", "syscall", "host_tool"]
+EventKind = Literal[
+    "exec",
+    "path",
+    "file_read",
+    "file_list",
+    "file_write",
+    "file_delete",
+    "network",
+    "syscall",
+    "host_tool",
+]
 
 
 class FrozenModel(BaseModel):
@@ -25,7 +35,7 @@ class ExecMatch(FrozenModel):
 
 
 class PathMatch(FrozenModel):
-    kind: Literal["path"] = "path"
+    kind: Literal["path", "file_write", "file_delete"] = "path"
     glob: Pattern
 
 
@@ -79,6 +89,8 @@ class PolicyEvent(FrozenModel):
             "path": ("path",),
             "file_read": ("path",),
             "file_list": ("path",),
+            "file_write": ("path",),
+            "file_delete": ("path",),
             "network": ("host", "port", "protocol"),
             "syscall": ("syscall",),
         }[self.kind]

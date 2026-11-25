@@ -48,6 +48,7 @@ from supervisor.egress_contract import DESKTOP_HOST
 from supervisor.egress_restart import RestartBudget
 from supervisor.egress_spec import build_egress_spec
 from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
+from supervisor.file_changes import ChangeDenied, read_diff, restore_backup
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.model_proxy import ModelProxy
 from supervisor.model_proxy.protocol import ProxyError, normalize
@@ -61,7 +62,7 @@ from supervisor.policy import (
 from supervisor.policy.locations import PolicyLocationError, PolicyLocations
 from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
-from supervisor.project_paths import ProjectRoot
+from supervisor.project_paths import ProjectConflict, ProjectLocked, ProjectRoot
 from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import (
     CHAT_SUBPROTOCOL,
@@ -236,6 +237,7 @@ def create_app(
                         "rules": [rule.model_dump(mode="json") for rule in policy.rules],
                         "permitted_roots": policy.permitted_roots,
                         "platform": policy.platform,
+                        "max_write_growth": policy.max_write_growth,
                     }
                 )
             ).hexdigest(),
@@ -674,7 +676,57 @@ def create_app(
             raise HTTPException(status_code=404, detail="Audit event not found")
         event = page["events"][0]
         command = await asyncio.to_thread(parsed_command, event["event"])
-        return JSONResponse({"record": event, "parsed_command": command}, headers=no_store)
+        data = event["event"]
+        payload = data.get("payload")
+        diff = None
+        if (
+            audit_root is not None
+            and data.get("type") == "policy.verdict"
+            and data.get("request_type") in {"file.submit", "file.delete"}
+            and data.get("allow") is True
+            and isinstance(payload, dict)
+            and isinstance(change_id := payload.get("change_id"), str)
+            and isinstance(digest := payload.get("diff_sha256"), str)
+        ):
+            diff = await asyncio.to_thread(
+                read_diff, audit_path(audit_root, session_id).parent, change_id, digest
+            )
+        return JSONResponse(
+            {"record": event, "parsed_command": command, "diff": diff}, headers=no_store
+        )
+
+    @feed_api.post("/session/{session_id}/files/restore")
+    async def restore_session_file(session_id: UUID, request: Request) -> JSONResponse:
+        payload = await bounded_object(request, 1024)
+        if payload.keys() != {"backup_id"} or not isinstance(
+            backup_id := payload["backup_id"], str
+        ):
+            raise HTTPException(422, detail={"code": "invalid_backup"})
+        if audit_root is None:
+            raise HTTPException(404, detail={"code": "backup_not_found"})
+        async with gate:
+            try:
+                if (broker := file_brokers.get(session_id)) is not None:
+                    digest = await asyncio.to_thread(broker.restore, backup_id)
+                else:
+                    path = audit_path(audit_root, session_id)
+                    if not path.is_file():
+                        raise FileNotFoundError
+                    protected: tuple[Path, ...] = (audit_root,)
+                    if docker_manager is not None:
+                        protected += (docker_manager.state_dir.resolve(),)
+                    digest = await asyncio.to_thread(
+                        restore_backup, path.parent / "file-grants.sqlite", backup_id, protected
+                    )
+            except FileNotFoundError:
+                raise HTTPException(404, detail={"code": "backup_not_found"}) from None
+            except ProjectConflict:
+                raise HTTPException(409, detail={"code": "conflict"}) from None
+            except ProjectLocked:
+                raise HTTPException(409, detail={"code": "locked"}) from None
+            except (ChangeDenied, OSError, ValueError, sqlite3.Error):
+                raise HTTPException(409, detail={"code": "restore_failed"}) from None
+        return JSONResponse({"sha256": digest}, headers=no_store)
 
     app.include_router(feed_api)
 
@@ -853,6 +905,7 @@ def create_app(
                         partial(docker_manager.copy_project_file, containers[session_id]),
                         file_limits,
                         (audit_root, docker_manager.state_dir.resolve()),
+                        partial(docker_manager.read_workspace_file, containers[session_id]),
                     )
                 if (
                     launch is not None
@@ -1572,7 +1625,6 @@ def create_app(
                     if managed_runtime:
                         if kind in FILE_REQUESTS | {
                             "exec.request",
-                            "file.submit",
                             "host.request",
                             "net.connect",
                         }:

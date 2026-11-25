@@ -42,6 +42,7 @@ export interface EventQuery {
 }
 
 export interface EventDetails {
+  diff?: string | null
   record: AuditRecord
   parsed_command: {
     commands?: { argv: string[]; background: boolean; depth: number }[]

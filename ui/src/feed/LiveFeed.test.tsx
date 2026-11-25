@@ -13,7 +13,7 @@ import {
 } from './feedModel'
 import { LiveFeed } from './LiveFeed'
 import { FeedTable } from './FeedTable'
-import type { AuditRecord, EventPage, EventQuery } from './types'
+import type { AuditRecord, EventDetails, EventPage, EventQuery } from './types'
 
 const session: Session = {
   id: 'audit-session',
@@ -58,7 +58,7 @@ function setup(load: (query: EventQuery) => EventPage | Promise<EventPage>) {
   const api = {
     eventSessions: vi.fn(async () => [session]),
     events: vi.fn(async (_sessionId: string, query: EventQuery = {}) => load(query)),
-    eventDetails: vi.fn(async (_sessionId: string, seq: number) => ({
+    eventDetails: vi.fn(async (_sessionId: string, seq: number): Promise<EventDetails> => ({
       record: event(seq),
       parsed_command: {
         commands: [{ argv: ['echo', '1'], background: false, depth: 0 }],
@@ -238,15 +238,19 @@ it('opens an accessible drawer and treats diff content as inert text', async () 
   const write = event(0, {
     category: 'file_write',
     event: {
-      type: 'file.write',
-      payload: { path: '/workspace/report', diff },
+      type: 'policy.verdict',
+      request_type: 'file.submit',
+      allow: true,
+      payload: { path: '/workspace/report', change_id: 'test-change' },
     },
   })
-  setup(() => page([write]))
+  const { api } = setup(() => page([write]))
+  api.eventDetails.mockResolvedValueOnce({ record: write, parsed_command: null, diff })
   const button = await screen.findByRole('button', { name: 'Event 0, /workspace/report' })
   fireEvent.click(button)
   const drawer = screen.getByRole('dialog', { name: 'Event details' })
-  expect(within(drawer).getByLabelText('File diff').textContent).toBe(diff)
+  expect((await within(drawer).findByLabelText('File diff')).textContent).toBe(diff)
+  expect(api.eventDetails).toHaveBeenCalledWith(session.id, 0, expect.any(AbortSignal))
   expect(drawer.querySelector('script,img,[onerror]')).toBeNull()
   expect(within(drawer).getByRole<HTMLButtonElement>('button', { name: 'Override' }).disabled).toBe(
     true,

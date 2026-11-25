@@ -6,10 +6,14 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic, sleep
 from typing import IO
+from uuid import uuid4
 
 _ESCAPE = re.compile(r"%[0-9a-f]{2}", re.IGNORECASE)
 _DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
@@ -86,6 +90,39 @@ if sys.platform == "win32":
     _current_process = _kernel.GetCurrentProcess
     _current_process.argtypes = ()
     _current_process.restype = wintypes.HANDLE
+    _security = ctypes.WinDLL("advapi32", use_last_error=True)
+    _get_security = _security.GetKernelObjectSecurity
+    _get_security.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    _get_security.restype = wintypes.BOOL
+    _set_security = _security.SetFileSecurityW
+    _set_security.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID)
+    _set_security.restype = wintypes.BOOL
+    _DACL = 4
+
+    def _windows_acl(fd: int) -> bytes:
+        handle = msvcrt.get_osfhandle(fd)
+        needed = wintypes.DWORD()
+        _get_security(handle, _DACL, None, 0, ctypes.byref(needed))
+        if not 0 < needed.value <= 128 * 1024:
+            raise OSError("Invalid project file ACL")
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not _get_security(handle, _DACL, buffer, len(buffer), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.raw
+
+    def _set_windows_acl(path: Path, acl: bytes) -> None:
+        # A self-relative descriptor stores its control flags in bytes 2–3.
+        protected = bool(int.from_bytes(acl[2:4], "little") & 0x1000)
+        inheritance = 0x80000000 if protected else 0x20000000
+        buffer = ctypes.create_string_buffer(acl)
+        if not _set_security("\\\\?\\" + str(path), _DACL | inheritance, buffer):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def _read_fd(handle: int) -> int:
         process = _current_process()
@@ -115,7 +152,7 @@ if sys.platform == "win32":
             None,
         )
         if handle in {None, ctypes.c_void_p(-1).value}:
-            raise OSError("Cannot open project entry")
+            raise ctypes.WinError(ctypes.get_last_error())
         try:
             info = (wintypes.DWORD * 2)()
             if not _file_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
@@ -164,6 +201,39 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
 def _descriptor_path(fd: int, expected: Path) -> None:
     if os.readlink(f"/proc/self/fd/{fd}") != str(expected):
         raise OSError("Project entry moved")
+
+
+class ProjectConflict(ValueError):
+    pass
+
+
+class ProjectLocked(OSError):
+    pass
+
+
+@dataclass(frozen=True)
+class ProjectFile:
+    data: bytes
+    sha256: str
+    info: os.stat_result
+    windows_acl: bytes | None = None
+
+
+def _file_version(info: os.stat_result) -> tuple[int, ...]:
+    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
+def _retry_locked[T](operation: Callable[[], T], deadline: float) -> T:
+    until = min(deadline, monotonic() + 0.35)
+    while True:
+        try:
+            return operation()
+        except OSError as error:
+            if sys.platform != "win32" or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            if monotonic() + 0.05 >= until:
+                raise ProjectLocked("Project file is locked") from None
+            sleep(0.05)
 
 
 class ProjectRoot:
@@ -233,3 +303,122 @@ class ProjectRoot:
                 yield entries
             if fd is not None:
                 _descriptor_path(fd, candidate)
+
+    def snapshot(self, candidate: Path, limit: int, deadline: float) -> ProjectFile | None:
+        """Read one stable file or confirm a missing leaf under a real directory."""
+        if candidate == self.path or not candidate.is_relative_to(self.path):
+            raise ValueError("Invalid project target")
+
+        def read() -> ProjectFile | None:
+            self.resolve(candidate.parent.relative_to(self.path).parts)
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                return None
+            self.resolve(candidate.relative_to(self.path).parts)
+            with self.open_file(candidate) as stream:
+                info = os.fstat(stream.fileno())
+                named = candidate.lstat()
+                if _identity(named) != _identity(info):
+                    raise ProjectConflict("Project file changed while opening")
+                if info.st_size > limit:
+                    raise ValueError("Project file exceeds limit")
+                data = stream.read(info.st_size + 1)
+                if len(data) != info.st_size or _file_version(os.fstat(stream.fileno())) != (
+                    _file_version(info)
+                ):
+                    raise ProjectConflict("Project file changed while reading")
+                acl = None
+                if sys.platform == "win32":
+                    acl = _windows_acl(stream.fileno())
+            return ProjectFile(data, sha256(data).hexdigest(), named, acl)
+
+        return _retry_locked(read, deadline)
+
+    def replace_file(
+        self,
+        candidate: Path,
+        previous: ProjectFile | None,
+        data: bytes | None,
+        mode: int,
+        windows_acl: bytes | None,
+        deadline: float,
+        active: Callable[[], bool],
+    ) -> None:
+        """Publish a complete file, or remove a file with an existing durable backup."""
+        temp_name = f".saw-write-{uuid4().hex}.tmp"
+        with _directory(candidate.parent, self) as directory:
+            target = candidate if directory is None else Path(candidate.name)
+            temporary = candidate.with_name(temp_name) if directory is None else Path(temp_name)
+            staged = False
+            try:
+                if data is not None:
+                    fd = os.open(
+                        temporary,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                        0o600,
+                        dir_fd=directory,
+                    )
+                    staged = True
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        if sys.platform != "win32":
+                            os.fchmod(stream.fileno(), mode)
+                        else:
+                            os.chmod(temporary, mode)
+                            if windows_acl is not None:
+                                _set_windows_acl(temporary, windows_acl)
+                        os.fsync(stream.fileno())
+
+                def publish() -> None:
+                    if monotonic() >= deadline or not active():
+                        raise TimeoutError
+                    if directory is not None:
+                        _descriptor_path(directory, candidate.parent)
+                    try:
+                        current = os.stat(target, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        current = None
+                    if previous is None:
+                        if current is not None:
+                            raise ProjectConflict("Target already exists")
+                        try:
+                            if directory is None:
+                                os.rename(temporary, target)  # Windows refuses an existing target.
+                            else:
+                                os.link(
+                                    temporary,
+                                    target,
+                                    src_dir_fd=directory,
+                                    dst_dir_fd=directory,
+                                    follow_symlinks=False,
+                                )
+                        except FileExistsError:
+                            raise ProjectConflict("Target already exists") from None
+                    else:
+                        if current is None or _file_version(current) != _file_version(
+                            previous.info
+                        ):
+                            raise ProjectConflict("Target changed")
+                        if (
+                            current.st_nlink != 1
+                            or not stat.S_ISREG(current.st_mode)
+                            or getattr(current, "st_file_attributes", 0)
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        ):
+                            raise ProjectConflict("Target type changed")
+                        if data is None:
+                            os.unlink(target, dir_fd=directory)
+                        else:
+                            os.replace(
+                                temporary, target, src_dir_fd=directory, dst_dir_fd=directory
+                            )
+
+                _retry_locked(publish, deadline)
+                if directory is not None:
+                    os.fsync(directory)
+            finally:
+                if staged:
+                    with suppress(FileNotFoundError):
+                        os.unlink(temporary, dir_fd=directory)

@@ -240,7 +240,7 @@ def test_limits_and_binary_snapshot(tmp_path: Path, limits: FileLimits) -> None:
     (root / "large").write_bytes(b"12345")
     allowed = request(broker, policy, "picture")
     assert allowed.decision.allow and allowed.metadata["binary"] is True
-    assert allowed.result == {"path": "/host/picture"}
+    assert allowed.result == {"path": "/host/picture", "sha256": allowed.metadata["sha256"]}
     (root / "picture").write_bytes(b"new data")
     broker.grant("picture", allowed)
     assert copied == {"picture": data}

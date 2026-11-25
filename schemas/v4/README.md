@@ -1,7 +1,8 @@
 # Runtime streaming contract v4 (SA-24)
 
-Negotiate `sa.runtime.v4`. Envelopes have `schema_version: 4`. Versions 1, 2 and 3
-retain their original schemas and negotiation. New types are sent only to v4 clients.
+Negotiate `sa.runtime.v4`. Envelopes have `schema_version: 4`. Versions 1 and 2
+retain their original schemas and negotiation. Streaming model events are sent
+only to v4 clients.
 The v4 frame limit is 2 MiB plus 4096 bytes of envelope overhead. The normalized
 model payload itself is limited to 2 MiB. Other versions keep 1 MiB.
 
@@ -11,6 +12,12 @@ model payload itself is limited to 2 MiB. Other versions keep 1 MiB.
 | `model.request` | Runtime to supervisor | Existing SA-7 normalized text and tool history |
 | `model.event` | Supervisor to runtime | `{id, event}`, where `id` is the request envelope ID |
 | `model.error` | Supervisor to runtime | `{id, code, retryable}`, terminal for that request |
+
+The v3 and v4 broker contracts use `file.submit {path, container_path, base_hash}`
+and `file.delete {path, base_hash}`. A submit uses a workspace path instead of
+inline content. A null base hash requests creation of a new project file.
+Authorization and hash requirements are described in the
+[project file broker runbook](../../docs/runbooks/project-file-broker.md).
 
 The supervisor drops unknown request fields before shared-schema validation.
 Arbitrary JSON inside tool arguments and input schemas remains data. Generation

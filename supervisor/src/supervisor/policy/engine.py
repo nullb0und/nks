@@ -197,6 +197,7 @@ class PolicySet:
     permitted_roots: tuple[str, ...] = ()
     platform: Platform = "posix"
     fallback: Fallback = field(default=fallback, repr=False, compare=False)
+    max_write_growth: int | None = 10
     _index: Mapping[tuple[str, str, str], tuple[_Compiled, ...]] = field(
         init=False, repr=False, compare=False
     )
@@ -274,7 +275,13 @@ class PolicySet:
                 PolicyEvent.model_validate(event), proxy_guest_exec=proxy_guest_exec
             )
             kind_key = "path" if value.kind in {"file_read", "file_list"} else value.kind
-            if kind_key == "path" and (value.kind != "path" or self._file_floor_configured):
+            if kind_key in {"file_write", "file_delete"}:
+                if ".git" in (value.path or "").casefold().split("/"):
+                    return Decision(allow=False, source="rule", rule_id="floor.project-git")
+                for rule_id, matcher in _FILE_FLOOR.items():
+                    if matcher.match(value.path or ""):
+                        return Decision(allow=False, source="rule", rule_id=rule_id)
+            elif kind_key == "path" and (value.kind != "path" or self._file_floor_configured):
                 for rule_id, matcher in _FILE_FLOOR.items():
                     if matcher.match(value.path or ""):
                         return Decision(allow=False, source="rule", rule_id=rule_id)
@@ -282,13 +289,20 @@ class PolicySet:
                 "exec": value.command,
                 "host_tool": value.command,
                 "path": _path_key(value.path or ""),
+                "file_write": _path_key(value.path or ""),
+                "file_delete": _path_key(value.path or ""),
                 "network": value.host,
                 "syscall": value.syscall,
             }[kind_key]
             for kind in ("hard_deny", "allow"):
                 exact = self._index.get((kind, kind_key, key or ""), ())
                 wildcard = self._index.get((kind, kind_key, "*"), ())
-                candidates = merge(exact, wildcard, key=lambda item: item.order)
+                groups = [exact, wildcard]
+                if kind == "hard_deny" and kind_key in {"file_write", "file_delete"}:
+                    groups.extend(
+                        self._index.get((kind, "path", token), ()) for token in (key or "", "*")
+                    )
+                candidates = merge(*groups, key=lambda item: item.order)
                 for compiled in candidates:
                     if compiled.matches(value):
                         return Decision(
