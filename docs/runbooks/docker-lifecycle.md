@@ -39,6 +39,70 @@ or physical termination fails. The Linux socket is mode 0666 inside that
 protected host parent so an arbitrary
 guest's fixed UID can connect. Authentication still requires the session token.
 
+## Opt-in HTTP egress
+
+The default is `SAW_EGRESS_MODE=off`. This keeps native Linux sessions on
+`network=none` with their Unix channel. To opt in, build the local egress image
+and pass the printed immutable image ID to the supervisor. In fish:
+
+```fish
+set sa_egress_image_id (uv run --no-sync python infra/dev/build_sa_egress.py --tag sa-egress:1.0.0)
+env SAW_EGRESS_MODE=proxy SAW_EGRESS_IMAGE=sa-egress:1.0.0 SAW_EGRESS_IMAGE_ID=$sa_egress_image_id uv run saw-supervisor --runtime-dir .tools/runtime --state-dir .tools/sessions
+```
+
+On hosts with default-deny inbound rules, include `SAW_EGRESS_PREFLIGHT_PORT`
+and configure the firewall allowance described below. Choose a policy preset
+when creating the session. The shipped `strict`, `balanced` and `permissive`
+presets allow the documented package hosts on ports 80 and 443. Balanced and
+permissive also allow selected GitHub hosts. Other hosts and ports are denied
+unless an explicit policy permits them. With no selected policy, egress
+defaults to deny.
+
+The agent receives the session-specific proxy URL at launch. APT reads
+`http_proxy` and `https_proxy`, pip reads `PIP_PROXY`, and npm reads
+`npm_config_proxy` and `npm_config_https_proxy`. No catalog image rebuild is
+needed. For a read-only root, put package targets or APT lists and cache in
+`/workspace`. For example, the unprivileged APT probe uses:
+
+```sh
+mkdir -p /workspace/sa-apt/lists/partial /workspace/sa-apt/cache/archives/partial
+apt-get update --error-on=any -o Dir::State::lists=/workspace/sa-apt/lists -o Dir::Cache=/workspace/sa-apt/cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 -o Acquire::Retries=0 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+```
+
+Clients must support an HTTP proxy. Raw SSH and other raw TCP are unavailable
+in v1. CONNECT requires TLS and a ClientHello whose SNI matches the CONNECT
+host. Browsers that send the ECH extension, including GREASE ECH, are denied.
+The agent sees a generic HTTP 403 for a pre-tunnel denial. A denied ClientHello
+after HTTP 200 closes the tunnel. The audit log records the decision.
+
+## Native Linux proxy preflight
+
+In `SAW_EGRESS_MODE=proxy`, the first launch runs an isolation preflight. Its
+positive control requires a real TCP connection from a temporary plain Docker
+bridge to a supervisor listener. Hosts with a default-deny inbound firewall
+such as UFW can block that connection. The supervisor logs the probe address,
+port, originating network, outcome and duration. A refusal is reported
+separately from a timeout. Either result is inconclusive if no target connects.
+
+For such hosts, choose a dedicated available port and allow only that TCP port
+from the Docker bridge address ranges in use. For example, if the bridges are
+in `172.16.0.0/12` and the chosen port is `18765`, an administrator can run:
+
+```sh
+ufw allow from 172.16.0.0/12 to any port 18765 proto tcp
+```
+
+Start the supervisor with `SAW_EGRESS_PREFLIGHT_PORT=18765` in its environment.
+For the Docker-marked topology and online tests, use `SA_EGRESS_PREFLIGHT_PORT=18765`.
+The setting accepts integers from 1024 through 65535, uses an ephemeral port when
+unset, and fails if the selected port is occupied. Restart the supervisor after
+changing the setting or firewall because it caches the preflight result.
+
+This rule is for the preflight positive control. The temporary listener closes
+after the probe, and the supervisor never edits host firewall rules. The
+isolated container must still be unable to reach the host listener. A bridge
+config inspection cannot measure real host reachability.
+
 ## Control API
 
 Every endpoint below requires the supervisor control bearer credential; a
@@ -129,3 +193,17 @@ probe uses a separate 64 MiB container. No host fork bomb or disk-fill probe run
 [Combined validation](sa12-runtime-validation.md) records measured readiness and
 artifact evidence. Windows bridge networking is not an egress allowlist;
 SA-30/31 and SA-35/36 still own network enforcement and syscall isolation.
+
+## Phase 4c network acceptance
+
+The Linux matrix reuses the configured preflight port after the preflight
+listener closes. It needs no additional host firewall port. Cross-session
+positive controls listen inside the containers, with no published ports.
+Use `SA_NETWORK_TEST_LAN_HOST` to add a LAN target. That target needs a working
+positive control on the configured port. The test prints a skip if it is unset.
+
+On Docker Desktop, the supervisor's per-session runtime and proxy-role
+listeners also need to be reachable through the Desktop host mapping. These
+are OS-assigned TCP ports. Use the separate
+[Desktop validation procedure](desktop-egress-validation.md) to measure that
+path and record firewall requirements.

@@ -1,0 +1,25 @@
+# PROPOSED SA-30 network allowlist. See ADR-0010 for host evidence.
+version: 1
+preset: permissive
+hard_deny: []
+allow:
+  - id: pypi-index
+    match: {kind: network, host: pypi.org, ports: [80, 443], protocol: tcp}
+  - id: pypi-files
+    match: {kind: network, host: files.pythonhosted.org, ports: [80, 443], protocol: tcp}
+  - id: npm-registry
+    match: {kind: network, host: registry.npmjs.org, ports: [80, 443], protocol: tcp}
+  - id: ubuntu-snapshot
+    match: {kind: network, host: snapshot.ubuntu.com, ports: [80, 443], protocol: tcp}
+  - id: debian-mirror
+    match: {kind: network, host: deb.debian.org, ports: [80, 443], protocol: tcp}
+  - id: github-clone-release
+    match: {kind: network, host: github.com, ports: [80, 443], protocol: tcp}
+  - id: github-release-assets
+    match: {kind: network, host: release-assets.githubusercontent.com, ports: [80, 443], protocol: tcp}
+  - id: github-release-source
+    match: {kind: network, host: codeload.github.com, ports: [80, 443], protocol: tcp}
+host_tools:
+  default: deny
+  allow: []
+default: deny

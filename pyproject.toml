@@ -48,6 +48,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
 files = [
+    "egress",
     "supervisor/src",
     "supervisor/tests",
     "gateway/src",
@@ -60,6 +61,7 @@ files = [
     "tests/harness/test_docker_smoke.py",
     "infra/scripts",
     "tests/schemas",
+    "tests/egress",
 ]
 mypy_path = ["supervisor/src", "gateway/src", "tests/e2e/src", "tests/harness"]
 strict = true
@@ -71,7 +73,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = [".", "tests/harness"]
-testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness", "tests/schemas"]
+testpaths = ["supervisor/tests", "gateway/tests", "tests/e2e", "tests/harness", "tests/schemas", "tests/egress"]
 addopts = "-m 'not docker' --strict-markers"
 markers = [
     "docker: requires a reachable Docker daemon; run explicitly with `pytest -m docker` (Linux-only for now)",

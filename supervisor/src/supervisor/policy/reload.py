@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -56,6 +56,7 @@ class ReloadService:
         load_fn: LoadPolicy = load_policy_file,
         emit_warning: WarningEmitter | None = None,
         *,
+        on_reload: Callable[[], Awaitable[None]] | None = None,
         change_source_factory: ChangeSourceFactory | None = None,
         debounce_ms: int = 300,
         step_ms: int = 50,
@@ -64,6 +65,7 @@ class ReloadService:
         self.source_path = source_path.resolve()
         self.load_fn = load_fn
         self.emit_warning = emit_warning or (lambda _event: None)
+        self.on_reload = on_reload
         self.change_source_factory = change_source_factory or (
             lambda directory: _watch_directory(directory, debounce_ms=debounce_ms, step_ms=step_ms)
         )
@@ -180,6 +182,8 @@ class ReloadService:
             source_path=self.source_path,
         )
         self.holder.swap(replacement)
+        if self.on_reload is not None:
+            await self.on_reload()
 
     async def _warn(self, digest: str, message: str) -> None:
         if self._last_failure_digest == digest:

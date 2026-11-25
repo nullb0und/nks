@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -398,24 +398,49 @@ class AuditWriter:
             raise
 
     def record(self, event: Mapping[str, Any]) -> None:
-        self._enqueue(_sanitize(event))
+        self.record_batch((event,))
 
-    def _enqueue(self, event: dict[str, Any]) -> int:
+    def record_batch(self, events: Sequence[Mapping[str, Any]]) -> None:
+        self._enqueue_batch([_sanitize(event) for event in events])
+
+    def _enqueue_batch(self, events: Sequence[dict[str, Any]]) -> int:
         if self._stop_task is not None or self._task.done():
             raise AuditError(self._seq, "writer unavailable")
-        try:
+        if self._queue.qsize() + len(events) > self._queue.maxsize:
+            raise AuditError(self._seq, "audit queue full")
+        first_seq = self._next_seq
+        for event in events:
             self._queue.put_nowait(event)
-        except asyncio.QueueFull:
-            raise AuditError(self._seq, "audit queue full") from None
-        seq = self._next_seq
-        self._next_seq += 1
-        return seq
+        self._next_seq += len(events)
+        return first_seq
+
+    async def record_wait(self, event: Mapping[str, Any]) -> None:
+        """Queue teardown records even when the normal event queue is briefly full."""
+        if self._stop_task is not None or self._task.done():
+            raise AuditError(self._seq, "writer unavailable")
+        if not self._queue.full():
+            self.record(event)
+            return
+
+        async def enqueue() -> None:
+            await self._queue.put(_sanitize(event))
+            self._next_seq += 1
+
+        pending = asyncio.create_task(enqueue())
+        try:
+            await asyncio.wait((pending, self._task), return_when=asyncio.FIRST_COMPLETED)
+            if not pending.done() or self._task.done():
+                raise AuditError(self._seq, "writer unavailable")
+            pending.result()
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
     async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None:
         sanitized = _sanitize(event)
         if sanitized.get("type") != event.get("type"):
             raise AuditError(self._seq, "invalid durable audit event")
-        seq = self._enqueue(sanitized)
+        seq = self._enqueue_batch((sanitized,))
         await self.wait_after(seq - 1, timeout)
         if self._committed_seq < seq:
             raise AuditError(seq, "audit write failed")

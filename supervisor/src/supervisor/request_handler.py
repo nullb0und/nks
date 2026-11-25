@@ -59,6 +59,9 @@ class RequestHandler:
         running: bool = True,
         legacy_policy_requests: bool = False,
         schema_version: int = 1,
+        proxy_network: bool = False,
+        proxy_guest_exec: bool = False,
+        audit_context: Mapping[str, Any] | None = None,
         file_broker: FileBroker | None = None,
         still_running: Callable[[], bool] | None = None,
     ) -> dict[str, Any] | None:
@@ -95,7 +98,8 @@ class RequestHandler:
                     or snapshot is None
                 ):
                     raise ValueError("request unavailable")
-                if isinstance(kind, str) and kind in FILE_REQUESTS:
+                if is_file:
+                    assert isinstance(kind, str)
                     if file_broker is not None and schema_version >= 3:
                         file_access = await asyncio.to_thread(
                             file_broker.prepare,
@@ -105,7 +109,11 @@ class RequestHandler:
                             started + self.timeout,
                         )
                         decision = file_access.decision
-                elif kind == "exec.request" or legacy_policy_requests:
+                elif (
+                    kind == "exec.request"
+                    or legacy_policy_requests
+                    or (kind == "net.connect" and proxy_network)
+                ):
 
                     def evaluate() -> Decision:
                         payload = message.get("payload")
@@ -123,7 +131,9 @@ class RequestHandler:
                         if legacy_policy_requests:
                             return snapshot.policy_set.evaluate_message(message)
                         events = events_from_message(message)
-                        return snapshot.policy_set.evaluate_all(events)
+                        return snapshot.policy_set.evaluate_all(
+                            events, proxy_guest_exec=kind == "exec.request" and proxy_guest_exec
+                        )
 
                     if schema_version != 1:
                         # The shared SA-13 adapter currently accepts only the v1 envelope.
@@ -160,6 +170,8 @@ class RequestHandler:
                 "timeout_ms",
             }
         }
+        if proxy_network and audit_context is not None:
+            record_payload.update(audit_context)
         if file_access is not None:
             record_payload.update(file_access.metadata)
         if is_file and isinstance(path := record_payload.get("path"), str):

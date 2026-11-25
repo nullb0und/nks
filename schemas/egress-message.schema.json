@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v1/egress-message.schema.json",
+  "title": "Egress role message v1",
+  "description": "Messages carried on the authenticated sa.egress.v1 WebSocket.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "ts", "session", "type", "payload"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"$ref": "#/$defs/id"},
+    "ts": {"$ref": "common.schema.json#/$defs/timestamp", "maxLength": 40},
+    "session": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "type": {"type": "string"},
+    "payload": {"type": "object"}
+  },
+  "oneOf": [
+    {"properties": {"type": {"const": "net.connect"}, "payload": {"$ref": "#/$defs/connect"}}},
+    {"properties": {"type": {"const": "verdict"}, "payload": {"$ref": "#/$defs/verdict"}}},
+    {"properties": {"type": {"const": "net.admission"}, "payload": {"$ref": "#/$defs/admission"}}},
+    {"properties": {"type": {"const": "net.denial"}, "payload": {"$ref": "#/$defs/denial"}}},
+    {"properties": {"type": {"const": "net.close"}, "payload": {"$ref": "#/$defs/close"}}},
+    {"properties": {"type": {"const": "net.limit_exceeded"}, "payload": {"$ref": "#/$defs/limit"}}},
+    {"properties": {"type": {"const": "net.audit.ack"}, "payload": {"$ref": "#/$defs/auditAck"}}},
+    {"properties": {"type": {"const": "cache.flush"}, "payload": {"type": "object", "maxProperties": 0}}}
+  ],
+  "$defs": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/id",
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "dnsName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\.?$",
+      "not": {"pattern": "\\s"}
+    },
+    "ip": {
+      "type": "string",
+      "maxLength": 45,
+      "not": {"pattern": "[%\\s]"},
+      "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]
+    },
+    "target": {
+      "type": "object",
+      "required": ["dest_host", "dest_ip", "port", "protocol", "sni"],
+      "properties": {
+        "dest_host": {"anyOf": [{"$ref": "#/$defs/dnsName"}, {"$ref": "#/$defs/ip"}]},
+        "dest_ip": {"$ref": "#/$defs/ip"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "protocol": {"const": "tcp"},
+        "sni": {"anyOf": [{"$ref": "#/$defs/dnsName"}, {"type": "null"}]}
+      }
+    },
+    "connect": {
+      "$ref": "#/$defs/target",
+      "required": ["connection_id"],
+      "properties": {"connection_id": {"$ref": "#/$defs/id"}},
+      "unevaluatedProperties": false
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "allow"],
+      "properties": {"id": {"$ref": "#/$defs/id"}, "allow": {"type": "boolean"}}
+    },
+    "admission": {
+      "$ref": "#/$defs/target",
+      "required": ["connection_id", "cached"],
+      "properties": {
+        "connection_id": {"$ref": "#/$defs/id"},
+        "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"}
+      },
+      "unevaluatedProperties": false
+    },
+    "denial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connection_id", "cached", "reason"],
+      "properties": {
+        "connection_id": {"$ref": "#/$defs/id"},
+        "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"},
+        "reason": {
+          "enum": [
+            "invalid_request", "invalid_client_hello", "missing_sni", "sni_mismatch", "ech",
+            "dns_failed", "blocked_address", "policy_denied", "verdict_unavailable", "audit_unavailable",
+            "request_timeout", "invalid_body", "dns_timeout", "client_hello_timeout", "sni_ip_literal",
+            "invalid_verdict", "invalid_audit_ack", "verdict_timeout", "audit_timeout",
+            "upstream_timeout", "upstream_unavailable", "idle_timeout", "duration_exceeded",
+            "upload_cap_exceeded", "link_lost", "stream_failed"
+          ]
+        },
+        "sni": {
+          "description": "Observed ClientHello server name, or null if absent or unusable.",
+          "anyOf": [{"$ref": "#/$defs/dnsName"}, {"$ref": "#/$defs/ip"}, {"type": "null"}]
+        }
+      }
+    },
+    "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "dropped": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "close": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connection_id", "cached", "bytes_up", "bytes_down", "duration_ms"],
+      "properties": {
+        "connection_id": {"$ref": "#/$defs/id"},
+        "cached": {"type": "boolean"},
+        "dropped_events": {"$ref": "#/$defs/dropped"},
+        "bytes_up": {"$ref": "#/$defs/count"},
+        "bytes_down": {"$ref": "#/$defs/count"},
+        "duration_ms": {"$ref": "#/$defs/count"}
+      }
+    },
+    "limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connection_id", "cached"],
+      "properties": {
+        "connection_id": {"$ref": "#/$defs/id"},
+        "cached": {"const": false},
+        "dropped_events": {"$ref": "#/$defs/dropped"}
+      }
+    },
+    "auditAck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "accepted"],
+      "properties": {"id": {"$ref": "#/$defs/id"}, "accepted": {"type": "boolean"}}
+    }
+  }
+}

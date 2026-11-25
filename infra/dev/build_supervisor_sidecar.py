@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SUPERVISOR_PROJECT = ROOT / "supervisor" / "pyproject.toml"
 SCHEMA_DIR = ROOT / "schemas"
 CATALOG = ROOT / "infra" / "docker" / "catalog.yaml"
-PRESETS_DIR = ROOT / "supervisor" / "src" / "supervisor" / "presets"
+PRESETS = ROOT / "supervisor" / "src" / "supervisor" / "presets"
 TAURI_DIR = ROOT / "ui" / "src-tauri"
 BUILD_DIR = TAURI_DIR / "target" / "supervisor-sidecar-build"
 BIN_DIR = TAURI_DIR / "binaries"
@@ -38,6 +38,8 @@ def stage_data(stage: Path) -> list[str]:
     schemas_target = package_data / "_schemas"
     schemas_target.mkdir(parents=True)
     shutil.copy2(CATALOG, package_data / "_catalog.yaml")
+    presets_target = package_data / "presets"
+    presets_target.mkdir()
 
     data_args: list[str] = []
     separator = os.pathsep
@@ -57,8 +59,10 @@ def stage_data(stage: Path) -> list[str]:
         shutil.copy2(schema, destination)
         schema_parent = (Path("_schemas") / relative.parent).as_posix()
         data_args.extend(["--add-data", f"{destination}{separator}supervisor/{schema_parent}"])
-    for preset in sorted(PRESETS_DIR.glob("*.yaml")):
-        data_args.extend(["--add-data", f"{preset}{separator}supervisor/presets"])
+    for preset in sorted(PRESETS.glob("*.yaml")):
+        destination = presets_target / preset.name
+        shutil.copy2(preset, destination)
+        data_args.extend(["--add-data", f"{destination}{separator}supervisor/presets"])
     return data_args
 
 

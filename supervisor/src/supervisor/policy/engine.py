@@ -11,6 +11,8 @@ from types import MappingProxyType
 
 from wcmatch import glob
 
+from supervisor.egress_contract import GUEST_WORKSPACE
+
 from .adapter import events_from_message
 from .floor import FILE_READ_FLOOR
 from .models import (
@@ -226,11 +228,14 @@ class PolicySet:
             self, "_index", MappingProxyType({k: tuple(v) for k, v in index.items()})
         )
 
-    def _canonical(self, event: PolicyEvent) -> PolicyEvent:
+    def _canonical(self, event: PolicyEvent, *, proxy_guest_exec: bool = False) -> PolicyEvent:
         updates: dict[str, object] = {}
+        # Managed egress runs the agent in a Linux guest even on a Windows host.
+        guest_workspace = proxy_guest_exec and event.kind == "exec"
+        cwd_platform = "posix" if guest_workspace else self.platform
         cwd = None
         if event.cwd is not None:
-            cwd = normalize_path(event.cwd, self.platform)
+            cwd = normalize_path(event.cwd, cwd_platform)
             updates["cwd"] = cwd
         if event.path is not None:
             updates["path"] = normalize_path(event.path, self.platform, cwd)
@@ -248,7 +253,14 @@ class PolicySet:
             updates["command"] = binary
         for name in ("cwd", "path"):
             path = updates.get(name)
-            if isinstance(path, str) and not within_roots(path, self.permitted_roots):
+            if not isinstance(path, str):
+                continue
+            if guest_workspace and name == "cwd":
+                if not within_roots(path, (GUEST_WORKSPACE,)):
+                    raise ValueError("Working directory outside guest workspace")
+                if not self.permitted_roots:
+                    continue
+            if not within_roots(path, self.permitted_roots):
                 raise ValueError("Path outside permitted roots")
         if event.host is not None:
             updates["host"] = _host(event.host)
@@ -256,9 +268,11 @@ class PolicySet:
             raise ValueError("Invalid syscall")
         return event.model_copy(update=updates)
 
-    def evaluate(self, event: object) -> Decision:
+    def evaluate(self, event: object, *, proxy_guest_exec: bool = False) -> Decision:
         try:
-            value = self._canonical(PolicyEvent.model_validate(event))
+            value = self._canonical(
+                PolicyEvent.model_validate(event), proxy_guest_exec=proxy_guest_exec
+            )
             kind_key = "path" if value.kind in {"file_read", "file_list"} else value.kind
             if kind_key == "path" and (value.kind != "path" or self._file_floor_configured):
                 for rule_id, matcher in _FILE_FLOOR.items():
@@ -292,7 +306,7 @@ class PolicySet:
             log.warning("policy_evaluation_failed error_type=%s", type(error).__name__)
             return _deny(f"evaluation_error:{type(error).__name__}")
 
-    def evaluate_all(self, events: Iterable[object]) -> Decision:
+    def evaluate_all(self, events: Iterable[object], *, proxy_guest_exec: bool = False) -> Decision:
         try:
             trace: list[str] = []
             count = 0
@@ -300,7 +314,7 @@ class PolicySet:
             for count, event in enumerate(events, 1):
                 if count > 1024:
                     raise ValueError("Too many events")
-                decision = self.evaluate(event)
+                decision = self.evaluate(event, proxy_guest_exec=proxy_guest_exec)
                 trace.extend(decision.trace)
                 default_used |= decision.source == "default"
                 if not decision.allow:

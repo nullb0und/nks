@@ -242,3 +242,125 @@ def test_timeout_denies_and_audits_the_deny(monkeypatch: pytest.MonkeyPatch) -> 
     assert verdict == {"id": "request-1", "allow": False}
     assert len(writer.records) == 1
     assert writer.records[0]["allow"] == verdict["allow"]
+
+
+@pytest.mark.parametrize(
+    ("active", "platform", "cwd", "command", "allowed"),
+    [
+        (False, "posix", "/workspace", "ls", False),
+        (True, "posix", "/workspace", "ls", True),
+        (True, "windows", "/workspace/sub", "ls", True),
+        (True, "posix", "/workspace/../etc", "ls", False),
+        (True, "posix", "/workspace-other", "ls", False),
+        (True, "posix", "/workspace", "rm", False),
+        (True, "posix", "/workspace", "ls && rm", False),
+    ],
+)
+def test_proxy_guest_exec_scopes_the_linux_cwd_and_keeps_policy(
+    active: bool, platform: str, cwd: str, command: str, allowed: bool
+) -> None:
+    source = snapshot()
+    selected = PolicySnapshot(
+        PolicySet(
+            rules=source.policy_set.rules, platform="windows" if platform == "windows" else "posix"
+        ),
+        source.policy_hash,
+        source.source_name,
+        source.source_path,
+    )
+    message = request(command)
+    message["payload"] = {"command": command, "cwd": cwd}
+    writer = RecordingWriter()
+    verdict = asyncio.run(
+        RequestHandler().handle(
+            "session",
+            message,
+            selected,
+            proxy_guest_exec=active,
+            audit_writer=writer,
+        )
+    )
+    assert verdict == {"id": "request-1", "allow": allowed}
+    assert writer.records[0]["payload"]["cwd"] == cwd
+
+
+@pytest.mark.parametrize(
+    ("cwd", "allowed"),
+    [
+        ("relative", False),
+        ("", False),
+        (None, False),
+        (r"/workspace\sub", False),
+        ("~/workspace", False),
+        ("//workspace//sub/./child/../", True),
+        ("/workspace//./sub/../../etc", False),
+    ],
+)
+def test_proxy_guest_exec_cwd_validation(cwd: str | None, allowed: bool) -> None:
+    source = snapshot()
+    selected = PolicySnapshot(
+        PolicySet(rules=source.policy_set.rules),
+        source.policy_hash,
+        source.source_name,
+        source.source_path,
+    )
+    control = request(request_id="control")
+    message = request(request_id="candidate")
+    payload = {"command": "ls"}
+    if cwd is not None:
+        payload["cwd"] = cwd
+    message["payload"] = payload
+    handler = RequestHandler()
+
+    async def check() -> None:
+        assert await handler.handle("session", control, selected, proxy_guest_exec=True) == {
+            "id": "control",
+            "allow": True,
+        }
+        assert await handler.handle("session", message, selected, proxy_guest_exec=True) == {
+            "id": "candidate",
+            "allow": allowed,
+        }
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("cwd", "command", "allowed", "rule_ids"),
+    [
+        ("/workspace/allowed", "ls", True, ["allow-ls"]),
+        ("/workspace/sibling", "ls", False, []),
+        ("/tmp", "ls", False, []),
+        ("/workspace/allowed", "unmatched", False, []),
+        ("/workspace/allowed", "rm", False, ["deny-rm"]),
+        ("/workspace/allowed", "/tmp/tool", True, ["allow-binary"]),
+        ("/workspace/allowed", "/workspace/tool", False, []),
+    ],
+)
+def test_proxy_guest_exec_intersects_roots_and_still_matches_commands(
+    cwd: str, command: str, allowed: bool, rule_ids: list[str]
+) -> None:
+    source = snapshot()
+    selected = PolicySnapshot(
+        PolicySet(
+            rules=(
+                *source.policy_set.rules,
+                Rule(id="allow-rm", kind="allow", match=ExecMatch(binary="rm")),
+                Rule(id="allow-binary", kind="allow", match=ExecMatch(binary="/**")),
+            ),
+            permitted_roots=("/workspace/allowed", "/tmp"),
+        ),
+        source.policy_hash,
+        source.source_name,
+        source.source_path,
+    )
+    message = request(command)
+    message["payload"] = {"command": command, "cwd": cwd}
+    writer = RecordingWriter()
+    verdict = asyncio.run(
+        RequestHandler().handle(
+            "session", message, selected, proxy_guest_exec=True, audit_writer=writer
+        )
+    )
+    assert verdict == {"id": "request-1", "allow": allowed}
+    assert writer.records[0]["rule_ids"] == rule_ids

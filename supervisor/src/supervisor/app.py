@@ -6,12 +6,15 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import lru_cache, partial
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -32,7 +35,18 @@ from supervisor.audit_feed import AuditFeed, audit_path, audit_sessions, parsed_
 from supervisor.catalog import ImageCatalog
 from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
-from supervisor.docker_mgr import ContainerConfig, DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.docker_mgr import (
+    ContainerConfig,
+    DockerCode,
+    DockerFailure,
+    DockerManager,
+    EgressSpec,
+    RuntimeLaunch,
+)
+from supervisor.egress_channel import EgressChannel, EgressChannelConfig, cleanup_egress_credentials
+from supervisor.egress_contract import DESKTOP_HOST
+from supervisor.egress_restart import RestartBudget
+from supervisor.egress_spec import build_egress_spec
 from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.model_proxy import ModelProxy
@@ -146,6 +160,7 @@ def create_app(
     policy_locations: PolicyLocations | None = None,
     audit_root: Path | None = None,
     model_proxy: ModelProxy | None = None,
+    egress_config: EgressChannelConfig | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
@@ -154,6 +169,17 @@ def create_app(
         raise ValueError("Docker manager and runtime launch settings must be supplied together")
     if runtime_mock and model_proxy is not None:
         raise ValueError("The model mock and gateway proxy are mutually exclusive")
+    managed_proxy = runtime_launch is not None and runtime_launch.egress_mode == "proxy"
+    desktop_proxy = bool(managed_proxy and runtime_launch and runtime_launch.desktop_proxy)
+    if managed_proxy and docker_manager is not None and egress_config is None:
+        egress_config = EgressChannelConfig(
+            docker_manager.state_dir / "eg", use_unix_socket=not desktop_proxy
+        )
+    if egress_config is not None and runtime_launch is not None:
+        credentials = egress_config.credentials_root.resolve()
+        mount = runtime_launch.runtime_dir.resolve()
+        if credentials.is_relative_to(mount) or mount.is_relative_to(credentials):
+            raise ValueError("Egress credentials must be outside the agent runtime bind mount")
     catalog = image_catalog or ImageCatalog.load()
     manager = sessions if sessions is not None else SessionManager()
     validator = message_validator()
@@ -163,11 +189,13 @@ def create_app(
     runtime = RuntimeV0(enabled=runtime_mock)
     channels: dict[UUID, set[WebSocket]] = {}
     listeners: dict[UUID, SessionListener] = {}
+    relay_authorities: dict[UUID, str] = {}
     used_ports: set[int] = set()
     containers: dict[UUID, str] = {}
     unsettled_containers: set[UUID] = set()
     gate = asyncio.Lock()
     audits: dict[UUID, AuditWriter] = {}
+    egress_channels: dict[UUID, EgressChannel] = {}
     feed_for = lru_cache(maxsize=4)(AuditFeed)
     request_handler = RequestHandler()
     file_brokers: dict[UUID, FileBroker] = {}
@@ -258,11 +286,179 @@ def create_app(
         if manager.authentication_failed(session_id) == 5:
             channel_event("auth.failed", session_id, "attempt_limit")
 
+    restart_tasks: dict[UUID, tuple[asyncio.Event, asyncio.Task[None]]] = {}
+    egress_errors: dict[UUID, str] = {}
+
+    async def monitor_egress(
+        docker: DockerManager, session_id: UUID, container_id: str, stopping: asyncio.Event
+    ) -> None:
+        budget = RestartBudget()
+        failure = "The egress container stopped."
+
+        async def wait(seconds: float) -> bool:
+            try:
+                await asyncio.wait_for(stopping.wait(), seconds)
+            except TimeoutError:
+                return False
+            return True
+
+        while not stopping.is_set():
+            try:
+                if await asyncio.to_thread(docker.egress_running, container_id):
+                    if await wait(0.5):
+                        return
+                    continue
+            except DockerFailure as error:
+                failure = error.public_message
+            if stopping.is_set():
+                return
+            role = egress_channels.get(session_id)
+            if role is not None:
+                role.accept_reconnect(False)
+                await role.drop_peer()
+            delay = budget.delay()
+            if delay is None:
+                # Reject a new proxy connection before attempting physical removal.
+                egress_errors[session_id] = "Egress restart budget exhausted. " + failure
+                try:
+                    await asyncio.to_thread(docker.disable_egress, container_id)
+                except DockerFailure as error:
+                    egress_errors[session_id] += " Removal failed: " + error.public_message
+                if (writer := audits.get(session_id)) is not None:
+                    try:
+                        await writer.record_wait(
+                            {"type": "egress.unavailable", "reason": egress_errors[session_id]}
+                        )
+                    except AuditError:
+                        security_log.error("egress.unavailable_audit_failed session=%s", session_id)
+                return
+            if await wait(delay):
+                return
+            budget.attempted()
+            try:
+                await asyncio.to_thread(
+                    docker.restart_egress, container_id, cancelled=stopping.is_set
+                )
+                failure = "The egress container stopped again."
+                if role is not None and not stopping.is_set():
+                    role.accept_reconnect(True)
+            except DockerFailure as error:
+                failure = error.public_message
+                security_log.warning(
+                    "egress.restart_failed session=%s operation=%s status=%s code=%s",
+                    session_id,
+                    error.operation,
+                    error.status_code,
+                    error.code,
+                )
+
+    async def stop_monitor(session_id: UUID) -> None:
+        if monitor := restart_tasks.pop(session_id, None):
+            stopping, task = monitor
+            stopping.set()
+            await task
+
+    async def open_audit(
+        created: CreatedSession, snapshot: PolicySnapshot | None, image_digest: str | None
+    ) -> None:
+        if audit_root is not None:
+            audits[created.id] = await AuditWriter.open(
+                audit_root,
+                created.id,
+                started_at=created.created_at.isoformat(),
+                policy_hash=snapshot.policy_hash if snapshot is not None else None,
+                image_digest=image_digest,
+            )
+
+    async def start_egress_role(
+        session_id: UUID, explicit_policy: bool, runtime_port: int
+    ) -> EgressSpec | None:
+        if egress_config is None:
+            return None
+        holder = policy_holders.get(session_id) if explicit_policy else None
+        role = EgressChannel(
+            session_id,
+            egress_config,
+            holder.get if holder is not None else lambda: None,
+            lambda: manager.get(session_id).state == "running" and session_id not in egress_errors,
+            audits.get(session_id),
+        )
+        try:
+            endpoint = await role.start()
+        except OSError as error:
+            if not managed_proxy:
+                raise
+            raise DockerFailure(
+                DockerCode.OPERATION_FAILED,
+                "egress_channel",
+                safe_detail=f"Cannot create private egress files (errno {error.errno}).",
+            ) from error
+        egress_channels[session_id] = role
+        if not managed_proxy:
+            return None
+        assert runtime_launch is not None
+        assert runtime_launch.egress_image and runtime_launch.expected_image_id
+        return build_egress_spec(
+            image=runtime_launch.egress_image,
+            expected_image_id=runtime_launch.expected_image_id,
+            user="10001:10001" if desktop_proxy else f"{os.getuid()}:{os.getgid()}",
+            # Docker picks the subnet and substitutes its reserved address when creating egress.
+            bind_ip=IPv4Address("127.0.0.1"),
+            session_id=session_id,
+            token_path=endpoint.token_file,
+            channel_url=endpoint.url,
+            socket_path=endpoint.socket_path,
+            relay_target=(DESKTOP_HOST, runtime_port) if desktop_proxy else None,
+        )
+
+    def verify_proxy_config() -> None:
+        if not managed_proxy:
+            return
+        assert runtime_launch is not None
+        if desktop_proxy and runtime_launch.channel_socket is not None:
+            message = "Desktop proxy mode requires the agent's fixed TCP relay."
+        elif not desktop_proxy and (
+            sys.platform != "linux" or runtime_launch.channel_socket is None
+        ):
+            message = "Proxy mode requires native Linux with A4 or the Windows Desktop relay."
+        elif egress_config is None or egress_config.use_unix_socket == desktop_proxy:
+            message = "The proxy-role listener transport does not match the launch platform."
+        elif not runtime_launch.egress_image or not runtime_launch.expected_image_id:
+            message = (
+                "Proxy mode requires both an egress image reference and its expected SHA-256 ID."
+            )
+        elif not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_launch.expected_image_id):
+            message = "The expected egress image ID must be a SHA-256 image ID."
+        elif not desktop_proxy and os.getuid() == 0:
+            message = "Proxy mode requires a non-root supervisor for private credential mounts."
+        elif audit_root is None:
+            message = "Proxy mode requires a configured audit directory."
+        else:
+            return
+        raise DockerFailure(DockerCode.INVALID_CONFIG, "egress_config", safe_detail=message)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         archives.update({session.id: session for session in archived_sessions(chat_root)})
         if docker_manager is not None:
-            await asyncio.to_thread(docker_manager.cleanup_orphans)
+            try:
+                await asyncio.to_thread(docker_manager.cleanup_orphans)
+                if (
+                    managed_proxy
+                    and egress_config is not None
+                    and (desktop_proxy or sys.platform == "linux")
+                ):
+                    try:
+                        await asyncio.to_thread(
+                            cleanup_egress_credentials, egress_config.credentials_root
+                        )
+                    except OSError as error:
+                        raise RuntimeError(
+                            f"Cannot clean up private egress credentials (errno {error.errno})."
+                        ) from None
+            except DockerFailure as error:
+                # ASGI servers log lifespan tracebacks. Keep daemon diagnostics private.
+                raise RuntimeError(error.public_message) from None
         try:
             yield
         finally:
@@ -280,6 +476,9 @@ def create_app(
                 stopping_services = tuple(reload_services.values())
                 reload_services.clear()
             await asyncio.gather(*(service.stop() for service in stopping_services))
+            await asyncio.gather(*(stop_monitor(sid) for sid in tuple(restart_tasks)))
+            await asyncio.gather(*(channel.close() for channel in egress_channels.values()))
+            egress_channels.clear()
             await _close_channels(pending)
             await asyncio.gather(
                 *(request_handler.forget_session(str(session.id)) for session in manager.list())
@@ -293,7 +492,10 @@ def create_app(
                     except DockerFailure:
                         with suppress(DockerFailure):
                             await asyncio.to_thread(docker_manager.kill, container_id)
-                docker_manager.close()
+                try:
+                    docker_manager.close()
+                except DockerFailure as error:
+                    raise RuntimeError(error.public_message) from None
             results = await asyncio.gather(
                 *(finish_audit(session_id, "shutdown") for session_id in tuple(audits)),
                 return_exceptions=True,
@@ -307,6 +509,8 @@ def create_app(
     )
     app.state.policy_holders = policy_holders
     app.state.policy_reload_services = reload_services
+    if egress_config is not None:
+        app.state.egress_channels = egress_channels
     bearer = HTTPBearer(auto_error=False)
 
     @app.middleware("http")
@@ -323,7 +527,11 @@ def create_app(
         return JSONResponse(
             status_code=status,
             content={
-                "detail": {"code": error.code, "operation": error.operation, "message": str(error)}
+                "detail": {
+                    "code": error.code,
+                    "operation": error.operation,
+                    "message": error.public_message,
+                }
             },
         )
 
@@ -507,6 +715,7 @@ def create_app(
         async with gate:
             if unsettled_containers:
                 raise SessionConflict("Retry stop or kill for the previous container first")
+            verify_proxy_config()
             selected_snapshot = legacy_snapshot
             selected_platform: Platform = "windows" if os.name == "nt" else "posix"
             permitted_roots = (project_root,) if project_root is not None else ()
@@ -554,6 +763,7 @@ def create_app(
             listener: SessionListener | None = None
             reload_service: ReloadService | None = None
             image_digest = None
+            explicit_policy = launch is not None and launch.policy_ref is not None
             try:
                 listener = SessionListener(used_ports)
                 channel_socket = None
@@ -589,11 +799,35 @@ def create_app(
                         network=runtime_launch.network,
                         project_read=project is not None and audit_root is not None,
                     )
-                    containers[created.id] = await asyncio.to_thread(docker_manager.create, config)
-                    if audit_root is not None:
+                    if managed_proxy:
                         image_digest = await asyncio.to_thread(
-                            docker_manager.image_digest, containers[created.id]
+                            docker_manager.local_image_digest, image.image
                         )
+                        await open_audit(created, selected_snapshot, image_digest)
+                        spec = await start_egress_role(session_id, explicit_policy, listener.port)
+                        creation = asyncio.create_task(
+                            asyncio.to_thread(
+                                docker_manager.create, config, egress=spec, managed_proxy=True
+                            )
+                        )
+                        try:
+                            containers[session_id] = await asyncio.shield(creation)
+                        except asyncio.CancelledError:
+                            with suppress(Exception):
+                                containers[session_id] = await creation
+                            raise
+                        if desktop_proxy:
+                            relay_authorities[session_id] = await asyncio.to_thread(
+                                docker_manager.agent_relay_authority, containers[session_id]
+                            )
+                    else:
+                        containers[session_id] = await asyncio.to_thread(
+                            docker_manager.create, config
+                        )
+                        if audit_root is not None:
+                            image_digest = await asyncio.to_thread(
+                                docker_manager.image_digest, containers[session_id]
+                            )
                 elif launch is not None and not launch.model_fields_set <= {
                     "policy_ref",
                     "save_chat",
@@ -603,28 +837,23 @@ def create_app(
                     raise HTTPException(
                         status_code=409, detail="Docker lifecycle is not configured"
                     )
-                if audit_root is not None:
-                    audits[session_id] = await AuditWriter.open(
-                        audit_root,
-                        session_id,
-                        started_at=created.created_at.isoformat(),
-                        policy_hash=(
-                            selected_snapshot.policy_hash if selected_snapshot is not None else None
-                        ),
-                        image_digest=image_digest,
+                if not managed_proxy:
+                    await open_audit(created, selected_snapshot, image_digest)
+                    await start_egress_role(session_id, explicit_policy, listener.port)
+                role = egress_channels.get(session_id)
+                if (
+                    audit_root is not None
+                    and project is not None
+                    and docker_manager is not None
+                    and session_id in containers
+                ):
+                    file_brokers[session_id] = FileBroker(
+                        project,
+                        audit_root / "sessions" / str(session_id) / "file-grants.sqlite",
+                        partial(docker_manager.copy_project_file, containers[session_id]),
+                        file_limits,
+                        (audit_root, docker_manager.state_dir.resolve()),
                     )
-                    if (
-                        project is not None
-                        and docker_manager is not None
-                        and session_id in containers
-                    ):
-                        file_brokers[session_id] = FileBroker(
-                            project,
-                            audit_root / "sessions" / str(session_id) / "file-grants.sqlite",
-                            partial(docker_manager.copy_project_file, containers[session_id]),
-                            file_limits,
-                            (audit_root, docker_manager.state_dir.resolve()),
-                        )
                 if (
                     launch is not None
                     and launch.policy_ref is not None
@@ -641,6 +870,7 @@ def create_app(
                             permitted_roots=permitted_roots,
                         ),
                         emit_warning=lambda event: audit_event(session_id, event),
+                        on_reload=role.policy_changed if role is not None else None,
                     )
                     reload_service.start()
                     reload_services[session_id] = reload_service
@@ -655,7 +885,10 @@ def create_app(
                 if reload_service is not None:
                     reload_services.pop(session_id, None)
                     await reload_service.stop()
+                relay_authorities.pop(session_id, None)
                 policy_holders.pop(session_id, None)
+                if (failed_role := egress_channels.pop(session_id, None)) is not None:
+                    await failed_role.close()
                 with suppress(Exception):
                     await finish_audit(session_id, "creation_failed")
                 manager.transition(created.id, "stop")
@@ -672,6 +905,16 @@ def create_app(
                 raise
             listeners[created.id] = listener
             used_ports.add(listener.port)
+            if managed_proxy and docker_manager is not None:
+                stopping_egress = asyncio.Event()
+                restart_tasks[session_id] = (
+                    stopping_egress,
+                    asyncio.create_task(
+                        monitor_egress(
+                            docker_manager, session_id, containers[session_id], stopping_egress
+                        )
+                    ),
+                )
             return created
 
     @app.post(
@@ -698,6 +941,7 @@ def create_app(
         try:
             async with gate:
                 stopping = action in {"stop", "kill"}
+                already_running = managed_proxy and manager.get(session_id).state == "running"
                 session = manager.transition(session_id, "stop" if stopping else action)
                 if stopping:
                     file_brokers.pop(session_id, None)
@@ -709,14 +953,27 @@ def create_app(
                     finish_chat(session_id)
                 if stopping:
                     listener = listeners.pop(session_id, None)
+                    relay_authorities.pop(session_id, None)
+                    await stop_monitor(session_id)
+                    if (role := egress_channels.pop(session_id, None)) is not None:
+                        await role.close()
                 container_id = containers.get(session_id)
-                if action == "start" and docker_manager is not None and container_id is not None:
+                if (
+                    action == "start"
+                    and not already_running
+                    and docker_manager is not None
+                    and container_id is not None
+                ):
                     try:
                         await asyncio.to_thread(docker_manager.start, container_id)
                     except DockerFailure:
                         manager.transition(session_id, "stop")
                         file_brokers.pop(session_id, None)
                         listener = listeners.pop(session_id, None)
+                        relay_authorities.pop(session_id, None)
+                        await stop_monitor(session_id)
+                        if (failed_role := egress_channels.pop(session_id, None)) is not None:
+                            await failed_role.close()
                         reload_service = reload_services.pop(session_id, None)
                         if reload_service is not None:
                             await reload_service.stop()
@@ -787,7 +1044,10 @@ def create_app(
     @api.get("/{session_id}/container")
     async def container_status(session_id: UUID) -> dict[str, Any]:
         docker, container_id = container_for(session_id)
-        return await asyncio.to_thread(docker.status, container_id)
+        status = await asyncio.to_thread(docker.status, container_id)
+        if session_id in egress_errors:
+            status["egress_error"] = egress_errors[session_id]
+        return status
 
     @api.get("/{session_id}/container/logs")
     async def container_logs(session_id: UUID) -> dict[str, str]:
@@ -1016,12 +1276,18 @@ def create_app(
             else (2 if SUBPROTOCOL in offered_protocols else 1)
         )
         managed_runtime = version >= 2
-        if (
-            websocket.headers.get("origin") is not None
-            or not expected_host(
+        relay_host = relay_authorities.get(session_id)
+        valid_host = (
+            websocket.headers.getlist("host") == [relay_host]
+            if relay_host is not None
+            else expected_host(
                 websocket.scope,
                 {f"host.docker.internal:{listener.port}" for listener in listeners.values()},
             )
+        )
+        if (
+            websocket.headers.get("origin") is not None
+            or not valid_host
             or websocket.scope.get("query_string")
             or len(websocket.headers.getlist("authorization")) != 1
             or scheme.lower() != "bearer"
@@ -1059,6 +1325,33 @@ def create_app(
             if name.lower() != b"authorization"
         ]
         del token
+
+        async def dispatch_runtime_tool(
+            message: dict[str, Any], *, turn: Turn | None = None
+        ) -> dict[str, Any] | None:
+            holder = policy_holders.get(session_id)
+            egress = egress_channels.get(session_id) if managed_proxy else None
+            network_tool = message["type"] == "net.connect" and egress is not None and turn is None
+            snapshot = holder.get() if holder is not None else None
+            if network_tool and egress is not None:
+                snapshot = egress.snapshot()
+            return await request_handler.handle(
+                str(session_id),
+                message,
+                snapshot,
+                audit_writer=audits.get(session_id),
+                audit_required=audit_root is not None,
+                running=manager.get(session_id).state == "running",
+                schema_version=version,
+                proxy_network=network_tool,
+                proxy_guest_exec=egress is not None,
+                file_broker=file_brokers.get(session_id),
+                still_running=lambda: (
+                    manager.get(session_id).state == "running"
+                    and (turn is None or not turn.cancelling)
+                ),
+            )
+
         loop = asyncio.get_running_loop()
         last_heartbeat = loop.time()
         try:
@@ -1178,28 +1471,13 @@ def create_app(
                         or (connection.tool_task is not None and not connection.tool_task.done())
                     ):
                         continue
-                    holder = policy_holders.get(session_id)
 
                     async def handle_chat_tool(
                         request_message: dict[str, Any] = message,
                         active_turn: Turn = turn,
-                        policy_holder: PolicyHolder | None = holder,
                     ) -> None:
                         try:
-                            verdict = await request_handler.handle(
-                                str(session_id),
-                                request_message,
-                                policy_holder.get() if policy_holder is not None else None,
-                                audit_writer=audits.get(session_id),
-                                audit_required=audit_root is not None,
-                                running=manager.get(session_id).state == "running",
-                                schema_version=version,
-                                file_broker=file_brokers.get(session_id),
-                                still_running=lambda: (
-                                    manager.get(session_id).state == "running"
-                                    and not active_turn.cancelling
-                                ),
-                            )
+                            verdict = await dispatch_runtime_tool(request_message, turn=active_turn)
                             current_chat = chats.get(session_id)
                             if (
                                 verdict is not None
@@ -1298,17 +1576,7 @@ def create_app(
                             "host.request",
                             "net.connect",
                         }:
-                            holder = policy_holders.get(session_id)
-                            verdict = await request_handler.handle(
-                                str(session_id),
-                                message,
-                                holder.get() if holder is not None else None,
-                                audit_writer=audits.get(session_id),
-                                audit_required=audit_root is not None,
-                                running=manager.get(session_id).state == "running",
-                                schema_version=version,
-                                file_broker=file_brokers.get(session_id),
-                            )
+                            verdict = await dispatch_runtime_tool(message)
                             if verdict is not None:
                                 await send_tool_reply(websocket, session_id, verdict, version)
                         elif (

@@ -4,7 +4,7 @@ use sa_channel::{Client, Error};
 use sa_protocol::{
     model_request::ModelRequest, model_response::ModelResponse, task::Task, Message,
 };
-use sa_tools::Registry;
+use sa_tools::{Registry, ToolError};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 
@@ -166,7 +166,14 @@ async fn run_turn<C: Channel>(
                     )
                     .await?;
             }
-            let result = result.unwrap_or_else(|_| json!({"error":"tool_refused"}));
+            let result = result.unwrap_or_else(|error| {
+                let code = match error {
+                    ToolError::WorkspaceCwdOutside => "cwd_outside_workspace",
+                    ToolError::WorkspaceCwdUnavailable => "cwd_unavailable",
+                    _ => "tool_refused",
+                };
+                json!({"error": code})
+            });
             messages.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
         }
         if messages.len() > 480
