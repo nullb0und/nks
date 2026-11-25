@@ -6,8 +6,9 @@ import logging
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
+from supervisor.file_broker import FILE_REQUESTS, FileAccess, FileBroker
 from supervisor.metrics import RequestMetrics
 from supervisor.policy import Decision, PolicySnapshot
 from supervisor.policy.adapter import events_from_message
@@ -16,12 +17,17 @@ from supervisor.script_scanner import scan_script
 log = logging.getLogger(__name__)
 __all__ = ["RequestHandler", "events_from_message"]
 _REQUEST_TYPES = frozenset(
-    {"exec.request", "file.request", "file.submit", "host.request", "net.connect"}
+    {"exec.request", "file.submit", "host.request", "net.connect"} | FILE_REQUESTS
 )
 
 
 class AuditSink(Protocol):
     def record(self, event: Mapping[str, Any]) -> None: ...
+
+
+@runtime_checkable
+class DurableAuditSink(AuditSink, Protocol):
+    async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None: ...
 
 
 class RequestHandler:
@@ -53,7 +59,9 @@ class RequestHandler:
         running: bool = True,
         legacy_policy_requests: bool = False,
         schema_version: int = 1,
-    ) -> dict[str, str | bool] | None:
+        file_broker: FileBroker | None = None,
+        still_running: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
         request_id = message.get("id")
         if not isinstance(request_id, str) or not request_id:
             log.warning("request_ignored reason=invalid_id session=%s", session_id)
@@ -74,6 +82,8 @@ class RequestHandler:
         started = monotonic()
         decision = Decision(allow=False, source="default")
         kind = message.get("type")
+        is_file = isinstance(kind, str) and kind in FILE_REQUESTS
+        file_access: FileAccess | None = None
         try:
             async with asyncio.timeout(self.timeout):
                 if (
@@ -85,7 +95,17 @@ class RequestHandler:
                     or snapshot is None
                 ):
                     raise ValueError("request unavailable")
-                if kind == "exec.request" or legacy_policy_requests:
+                if isinstance(kind, str) and kind in FILE_REQUESTS:
+                    if file_broker is not None and schema_version >= 3:
+                        file_access = await asyncio.to_thread(
+                            file_broker.prepare,
+                            kind,
+                            message["payload"],
+                            snapshot.policy_set,
+                            started + self.timeout,
+                        )
+                        decision = file_access.decision
+                elif kind == "exec.request" or legacy_policy_requests:
 
                     def evaluate() -> Decision:
                         payload = message.get("payload")
@@ -140,6 +160,10 @@ class RequestHandler:
                 "timeout_ms",
             }
         }
+        if file_access is not None:
+            record_payload.update(file_access.metadata)
+        if is_file and isinstance(path := record_payload.get("path"), str):
+            record_payload["path"] = path.encode("utf-8", errors="replace").decode("utf-8")
         script_content = safe_payload.get("script")
         if isinstance(script_content, str):
             try:
@@ -170,7 +194,16 @@ class RequestHandler:
             "payload": record_payload,
         }
         try:
-            if audit_writer is not None:
+            if is_file:
+                allow = await self._file_result(
+                    audit_writer,
+                    file_broker,
+                    file_access,
+                    record,
+                    started + self.timeout,
+                    still_running,
+                )
+            elif audit_writer is not None:
                 remaining = self.timeout - (monotonic() - started)
                 if remaining <= 0:
                     allow = False
@@ -193,7 +226,47 @@ class RequestHandler:
             log.warning("request_event_publish_failed")
         with suppress(Exception):
             self._metrics.record_decision(allow, (monotonic() - started) * 1000)
-        return {"id": request_id, "allow": allow}
+        reply = {"id": request_id, "allow": allow}
+        if allow and file_access is not None and file_access.result is not None:
+            return {**reply, "result": file_access.result}
+        return reply
+
+    @staticmethod
+    async def _file_result(
+        writer: AuditSink | None,
+        broker: FileBroker | None,
+        access: FileAccess | None,
+        record: dict[str, Any],
+        deadline: float,
+        still_running: Callable[[], bool] | None,
+    ) -> bool:
+        if not isinstance(writer, DurableAuditSink):
+            if writer is not None:
+                writer.record({**record, "allow": False})
+            return False
+        if still_running is not None and not still_running():
+            record["allow"] = False
+        await writer.record_durable(record, max(0.1, deadline - monotonic()))
+        if not record["allow"] or access is None:
+            return False
+        if access.data is None:
+            return True
+        try:
+            if broker is None or (still_running is not None and not still_running()):
+                raise ValueError("File grant unavailable")
+            await asyncio.to_thread(broker.grant, record["payload"]["path"], access)
+        except Exception:
+            await writer.record_durable(
+                {
+                    **record,
+                    "type": "file.read_failed",
+                    "allow": False,
+                    "payload": {**record["payload"], "reason": "copy_failed"},
+                },
+                0.5,
+            )
+            return False
+        return True
 
     def metrics_snapshot(self) -> dict[str, Any]:
         try:

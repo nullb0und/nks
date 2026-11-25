@@ -12,6 +12,7 @@ from types import MappingProxyType
 from wcmatch import glob
 
 from .adapter import events_from_message
+from .floor import FILE_READ_FLOOR
 from .models import (
     Decision,
     ExecMatch,
@@ -29,6 +30,13 @@ _HOST = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
 )
 _SYSCALL = re.compile(r"[a-z_][a-z0-9_]{0,127}")
+_FILE_FLOOR = {
+    rule.id: glob.compile(
+        rule.match.glob, flags=glob.GLOBSTAR | glob.DOTGLOB | glob.FORCEUNIX | glob.IGNORECASE
+    )
+    for rule in FILE_READ_FLOOR
+    if isinstance(rule.match, PathMatch)
+}
 Predicate = Callable[[PolicyEvent], bool]
 Fallback = Callable[[PolicyEvent], Decision]
 
@@ -190,6 +198,7 @@ class PolicySet:
     _index: Mapping[tuple[str, str, str], tuple[_Compiled, ...]] = field(
         init=False, repr=False, compare=False
     )
+    _file_floor_configured: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.platform not in {"posix", "windows"}:
@@ -202,12 +211,17 @@ class PolicySet:
         roots = tuple(normalize_path(root, self.platform) for root in self.permitted_roots)
         index: dict[tuple[str, str, str], list[_Compiled]] = {}
         for order, rule in enumerate(rules):
+            if rule.id in _FILE_FLOOR:
+                continue
             keys, predicate = _compile(rule, self.platform)
             compiled = _Compiled(order, rule, predicate)
             for key in keys:
                 index.setdefault((rule.kind, rule.match.kind, key), []).append(compiled)
         object.__setattr__(self, "rules", rules)
         object.__setattr__(self, "permitted_roots", roots)
+        object.__setattr__(
+            self, "_file_floor_configured", any(rule.id in _FILE_FLOOR for rule in rules)
+        )
         object.__setattr__(
             self, "_index", MappingProxyType({k: tuple(v) for k, v in index.items()})
         )
@@ -245,16 +259,21 @@ class PolicySet:
     def evaluate(self, event: object) -> Decision:
         try:
             value = self._canonical(PolicyEvent.model_validate(event))
+            kind_key = "path" if value.kind in {"file_read", "file_list"} else value.kind
+            if kind_key == "path" and (value.kind != "path" or self._file_floor_configured):
+                for rule_id, matcher in _FILE_FLOOR.items():
+                    if matcher.match(value.path or ""):
+                        return Decision(allow=False, source="rule", rule_id=rule_id)
             key = {
                 "exec": value.command,
                 "host_tool": value.command,
                 "path": _path_key(value.path or ""),
                 "network": value.host,
                 "syscall": value.syscall,
-            }[value.kind]
+            }[kind_key]
             for kind in ("hard_deny", "allow"):
-                exact = self._index.get((kind, value.kind, key or ""), ())
-                wildcard = self._index.get((kind, value.kind, "*"), ())
+                exact = self._index.get((kind, kind_key, key or ""), ())
+                wildcard = self._index.get((kind, kind_key, "*"), ())
                 candidates = merge(exact, wildcard, key=lambda item: item.order)
                 for compiled in candidates:
                     if compiled.matches(value):

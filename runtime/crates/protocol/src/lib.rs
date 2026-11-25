@@ -148,7 +148,7 @@ mod tests {
             assert!(Message::parse(&text, "session").is_ok());
             count += 1;
         }
-        assert_eq!(count, 18);
+        assert_eq!(count, 19);
     }
     #[test]
     fn schema_rejects_wrong_version_direction_payload_and_session() {
