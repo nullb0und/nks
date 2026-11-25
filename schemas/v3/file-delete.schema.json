@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v3/file-delete.schema.json",
+  "title": "Request a backed-up deletion of a project file",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path",
+    "base_hash"
+  ],
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Slash-separated path relative to the project root."
+    },
+    "base_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 returned by file_request."
+    }
+  }
+}

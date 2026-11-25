@@ -23,6 +23,7 @@ EVENT_TYPES = {
     "file.list": "file_read",
     "file.read_failed": "file_read",
     "file.submit": "file_write",
+    "file.delete": "file_write",
     "file.write": "file_write",
     "host.request": "host",
     "net.connect": "network",

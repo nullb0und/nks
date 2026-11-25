@@ -5,7 +5,8 @@
   "id": "file.submit-1",
   "type": "file.submit",
   "payload": {
-    "path": "C:\\work\\output.txt",
-    "content": "hello\n"
+    "path": "output.txt",
+    "container_path": "/workspace/output.txt",
+    "base_hash": null
   }
 }

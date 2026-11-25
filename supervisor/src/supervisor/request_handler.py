@@ -12,13 +12,12 @@ from supervisor.file_broker import FILE_REQUESTS, FileAccess, FileBroker
 from supervisor.metrics import RequestMetrics
 from supervisor.policy import Decision, PolicySnapshot
 from supervisor.policy.adapter import events_from_message
+from supervisor.project_paths import ProjectConflict, ProjectLocked
 from supervisor.script_scanner import scan_script
 
 log = logging.getLogger(__name__)
 __all__ = ["RequestHandler", "events_from_message"]
-_REQUEST_TYPES = frozenset(
-    {"exec.request", "file.submit", "host.request", "net.connect"} | FILE_REQUESTS
-)
+_REQUEST_TYPES = frozenset({"exec.request", "host.request", "net.connect"} | FILE_REQUESTS)
 
 
 class AuditSink(Protocol):
@@ -258,6 +257,31 @@ class RequestHandler:
             return False
         if still_running is not None and not still_running():
             record["allow"] = False
+        if record["allow"] and access is not None and access.change is not None and broker:
+            change = access.change
+            pending = {key: value for key, value in record.items() if key != "allow"}
+            pending["type"] = "file.change_authorized"
+            await writer.record_durable(pending, max(0.1, deadline - monotonic()))
+            reason: str | None
+            try:
+                await asyncio.to_thread(
+                    broker.apply_change, change, deadline, still_running or (lambda: True)
+                )
+            except ProjectConflict:
+                reason = "conflict"
+            except ProjectLocked:
+                reason = "locked"
+            except TimeoutError:
+                reason = "broker_timeout"
+            except Exception:
+                reason = "write_failed"
+            else:
+                reason = None
+            if reason is not None:
+                record["allow"] = False
+                record["payload"] = {**record["payload"], "reason": reason}
+            await writer.record_durable(record, max(0.1, deadline - monotonic()))
+            return reason is None
         await writer.record_durable(record, max(0.1, deadline - monotonic()))
         if not record["allow"] or access is None:
             return False

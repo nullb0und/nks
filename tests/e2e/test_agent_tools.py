@@ -62,7 +62,11 @@ def test_real_tools_emit_requests_and_obey_decisions(
     arguments = {
         "shell": {"command": "printf PRIVATE_SHELL_OUTPUT", "cwd": str(tmp_path)},
         "file_request": {"path": str(tmp_path / "host-input")},
-        "file_submit": {"path": str(tmp_path / "host-output"), "content": "replacement"},
+        "file_submit": {
+            "path": "host-output",
+            "container_path": "/workspace/host-output",
+            "base_hash": None,
+        },
         "host_request": {"command": "must-not-run-locally", "cwd": str(tmp_path)},
         "http": {"url": http_server[0]},
     }[name]

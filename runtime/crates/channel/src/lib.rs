@@ -238,6 +238,7 @@ impl Client {
                 | "file.request"
                 | "file.list"
                 | "file.submit"
+                | "file.delete"
                 | "host.request"
                 | "net.connect"
         ) || !matches!(expected, "verdict" | "model.response" | "tool.response")
@@ -245,7 +246,7 @@ impl Client {
             || (expected == "tool.response"
                 && !matches!(
                     kind,
-                    "file.request" | "file.list" | "file.submit" | "host.request"
+                    "file.request" | "file.list" | "file.submit" | "file.delete" | "host.request"
                 ))
         {
             return Err(Error::Protocol);

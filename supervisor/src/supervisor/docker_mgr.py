@@ -1,5 +1,6 @@
 """SA-11 Docker lifecycle with a closed configuration surface and safe UI errors."""
 
+import base64
 import errno
 import io
 import json
@@ -12,7 +13,7 @@ import sys
 import tarfile
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_network
@@ -53,6 +54,7 @@ from supervisor.egress_preflight import (
     probe_results,
 )
 from supervisor.private_files import private_directory, private_file
+from supervisor.project_archive import WorkspaceFile, read_archive, workspace_parts
 
 log = logging.getLogger(__name__)
 DEFAULT_SUBNET_POOL = IPv4Network("10.213.0.0/16")
@@ -1330,6 +1332,49 @@ class DockerManager:
                 "/host", self._project_archive(parts, data)
             ):
                 raise DockerFailure(DockerCode.OPERATION_FAILED, "file_broker")
+
+    def read_workspace_file(
+        self, container_id: str, path: str, limit: int, deadline: float
+    ) -> WorkspaceFile:
+        parts = workspace_parts(path)
+        with self._lock, operation("file_broker"):
+            record = self._records.get(container_id)
+            if record is None or record.removed or not record.config.project_read:
+                raise DockerFailure(DockerCode.PERMISSION_DENIED, "file_broker")
+            container = self._get(container_id)
+            if container.status != "running" or monotonic() >= deadline:
+                raise DockerFailure(DockerCode.CONFLICT, "file_broker")
+            api = self.client.api
+            url = api._url("/containers/{0}/archive", container_id)
+            container.pause()
+            try:
+                # The workload cannot switch a parent to a link between the
+                # no-follow metadata checks and the archive request.
+                for index in range(len(parts) + 1):
+                    entry = "/".join(("", "workspace", *parts[:index]))
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    with api.head(url, params={"path": entry}, timeout=remaining) as response:
+                        api._raise_for_status(response)
+                        header = response.headers["X-Docker-Container-Path-Stat"]
+                    info = json.loads(base64.b64decode(header, validate=True))
+                    # Docker reports Go os.FileMode, whose directory bit is 31.
+                    directory = index < len(parts)
+                    mode = info["mode"]
+                    if info["linkTarget"] or mode & ~0o777 != (1 << 31 if directory else 0):
+                        raise ValueError("Unexpected workspace entry type")
+                    if not directory and not 0 <= info["size"] <= limit:
+                        raise ValueError("Workspace file exceeds limit")
+                bits, _ = container.get_archive(path, chunk_size=64 * 1024)
+                with closing(bits):
+                    result = read_archive(bits, parts[-1], limit, deadline)
+                token = (record.directory / "token").read_bytes().strip()
+                if token and token in result.data:
+                    raise ValueError("Workspace file contains the runtime credential")
+                return result
+            finally:
+                container.unpause()
 
     def _remove_project_volume(self, session: UUID) -> None:
         with suppress(docker.errors.NotFound):

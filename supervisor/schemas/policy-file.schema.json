@@ -63,6 +63,8 @@
           "discriminator": {
             "mapping": {
               "exec": "#/$defs/ExecMatch",
+              "file_delete": "#/$defs/PathMatch",
+              "file_write": "#/$defs/PathMatch",
               "host_tool": "#/$defs/HostToolMatch",
               "network": "#/$defs/NetworkMatch",
               "path": "#/$defs/PathMatch",
@@ -206,8 +208,12 @@
       "additionalProperties": false,
       "properties": {
         "kind": {
-          "const": "path",
           "default": "path",
+          "enum": [
+            "path",
+            "file_write",
+            "file_delete"
+          ],
           "title": "Kind",
           "type": "string"
         },

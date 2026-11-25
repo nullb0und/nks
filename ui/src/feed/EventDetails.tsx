@@ -26,7 +26,9 @@ export function EventDetails({
   const { seq, category, target, type } = row
   const event = details?.record.event ?? row.event
   const data = { ...event, ...object(event.payload) }
-  const diff = typeof data.diff === 'string' ? data.diff : null
+  const diff = details?.diff ?? (typeof data.diff === 'string' ? data.diff : null)
+  const hasDiff =
+    category === 'file_write' && event.allow === true && typeof data.change_id === 'string'
   const command = details?.parsed_command
   const record = { seq, ts: row.ts, event: row.event, prev_hash: row.prev_hash, hash: row.hash }
 
@@ -41,7 +43,7 @@ export function EventDetails({
   }, [])
 
   useEffect(() => {
-    if (category !== 'exec') return
+    if (category !== 'exec' && !hasDiff) return
     const controller = new AbortController()
     void api.eventDetails(sessionId, seq, controller.signal).then(
       (value) => {
@@ -52,7 +54,7 @@ export function EventDetails({
       },
     )
     return () => controller.abort()
-  }, [api, category, sessionId, seq])
+  }, [api, category, hasDiff, sessionId, seq])
 
   return (
     <dialog
@@ -90,10 +92,12 @@ export function EventDetails({
       {category === 'file_write' && (
         <section>
           <h3>File diff</h3>
-          {diff === null ? (
-            <p>No diff recorded for this write.</p>
-          ) : (
+          {error && <p role="alert">Could not load the file diff.</p>}
+          {!error && hasDiff && !details && <p role="status">Loading file diff…</p>}
+          {diff !== null ? (
             <pre aria-label="File diff">{diff}</pre>
+          ) : (
+            (!hasDiff || details) && <p>No diff recorded for this write.</p>
           )}
         </section>
       )}

@@ -77,6 +77,7 @@ pub fn tools(channel: Arc<dyn ToolChannel>) -> Vec<Arc<dyn Tool>> {
         ("file_request", "file.request"),
         ("file_list", "file.list"),
         ("file_submit", "file.submit"),
+        ("file_delete", "file.delete"),
         ("host_request", "host.request"),
         ("http", "http"),
     ]

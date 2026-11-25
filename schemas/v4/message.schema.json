@@ -38,6 +38,7 @@
         "file.request",
         "file.list",
         "file.submit",
+        "file.delete",
         "host.request",
         "net.connect",
         "tool.response",
@@ -150,7 +151,17 @@
           "const": "file.submit"
         },
         "payload": {
-          "$ref": "../v1/file-submit.schema.json"
+          "$ref": "../v3/file-write.schema.json"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "file.delete"
+        },
+        "payload": {
+          "$ref": "../v3/file-delete.schema.json"
         }
       }
     },

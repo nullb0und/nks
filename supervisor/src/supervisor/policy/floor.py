@@ -2,7 +2,7 @@
 
 from .models import ExecMatch, PathMatch, Rule, SyscallMatch
 
-FLOOR_VERSION = 2
+FLOOR_VERSION = 3
 
 FILE_READ_FLOOR = tuple(
     Rule(id=f"floor.{name}", kind="hard_deny", match=PathMatch(glob=pattern))

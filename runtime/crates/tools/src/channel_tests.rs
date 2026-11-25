@@ -120,7 +120,13 @@ async fn every_tool_emits_the_matching_request_and_refuses_errors() {
             (
                 "file_submit",
                 "file.submit",
-                json!({"path":"/host/output","content":"text"}),
+                json!({"path":"output","container_path":"/workspace/output","base_hash":null}),
+                true,
+            ),
+            (
+                "file_delete",
+                "file.delete",
+                json!({"path":"output","base_hash":"0".repeat(64)}),
                 true,
             ),
             (
@@ -166,9 +172,12 @@ async fn broker_results_are_returned_without_local_file_or_process_operations() 
         ("file_list", json!({"path":"."})),
         (
             "file_submit",
-            json!({"path":path,"content":"would overwrite"}),
+            json!({"path":"output","container_path":"/workspace/output","base_hash":null}),
         ),
-        ("file_submit", json!({"path":path,"patch":"--- a\n+++ b\n"})),
+        (
+            "file_delete",
+            json!({"path":"output","base_hash":"0".repeat(64)}),
+        ),
         (
             "host_request",
             json!({"command":"touch must-not-exist","cwd":directory.path()}),
@@ -187,7 +196,7 @@ async fn broker_results_are_returned_without_local_file_or_process_operations() 
 async fn invalid_arguments_never_reach_the_channel() {
     let channel = mock(Ok(json!({})));
     let registry = Registry::with_channel(channel.clone());
-    assert_eq!(registry.definitions().as_array().unwrap().len(), 7);
+    assert_eq!(registry.definitions().as_array().unwrap().len(), 8);
     for (name, args) in [
         ("shell", json!({"command":"pwd","cwd":"relative"})),
         (
@@ -200,6 +209,7 @@ async fn invalid_arguments_never_reach_the_channel() {
             "file_submit",
             json!({"path":"/a","content":"x","patch":"x"}),
         ),
+        ("file_delete", json!({"path":"output","base_hash":null})),
         ("host_request", json!({"command":"pwd"})),
         ("http", json!({"url":"file:///host/secret"})),
         ("http", json!({"url":"https://user:pass@example.org/"})),

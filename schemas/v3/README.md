@@ -7,7 +7,7 @@ are unchanged. V3 reuses v2 task/model-response/stop and v1 request, heartbeat
 and bare-verdict payloads by their stable IDs.
 
 In addition to the six v2 message types, v3 accepts agent-originated
-`exec.request`, `file.request`, `file.list`, `file.submit`, `host.request` and `net.connect`.
+`exec.request`, `file.request`, `file.list`, `file.submit`, `file.delete`, `host.request` and `net.connect`.
 The new supervisor-originated `tool.response` has exactly `id` and object
 `result`; its ID references the original request, not a verdict envelope.
 HTTP tool arguments have a separate shared schema; the channel receives the
@@ -17,7 +17,7 @@ derived `net.connect` payload, not an unversioned HTTP message.
 | --- | --- |
 | `exec.request` | Correlated `verdict`; only true permits local container shell execution |
 | `net.connect` | Correlated `verdict`; only true permits an HTTP connection to that destination |
-| `file.request`, `file.list`, `file.submit`, `host.request` | Correlated true `verdict`, then correlated `tool.response` with the broker result |
+| `file.request`, `file.list`, `file.submit`, `file.delete`, `host.request` | Correlated true `verdict`, then correlated `tool.response` with the broker result |
 
 False verdicts fail immediately. A broker result before allow is a protocol
 failure; allow without a result is not success. The existing five-second

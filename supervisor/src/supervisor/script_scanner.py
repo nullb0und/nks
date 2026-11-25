@@ -65,10 +65,12 @@ def _pipeline_denied(line: str) -> bool:
     return False
 
 
-def _etc_write_denied(line: str, tokens: list[str]) -> bool:
+def _system_write_denied(line: str, tokens: list[str]) -> bool:
     normalized = line.replace("\\", "/").casefold()
-    etc_target = any(token == "/etc" or token.startswith("/etc/") for token in tokens)
-    if not etc_target:
+    system_roots = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/proc", "/sys", "/dev")
+    if not any(
+        token == root or token.startswith(root + "/") for token in tokens for root in system_roots
+    ):
         return False
     basenames = {_basename(token) for token in tokens}
     if ">" in normalized or basenames & {"tee", "cp", "mv", "install"}:
@@ -77,7 +79,18 @@ def _etc_write_denied(line: str, tokens: list[str]) -> bool:
         return True
     if any(token == "open" or token.endswith(".open") for token in tokens):
         return True
-    return bool(basenames & {"write_text", "write_bytes"})
+    return any(
+        token.rsplit(".", 1)[-1]
+        in {
+            "write_text",
+            "write_bytes",
+            "writefile",
+            "writefilesync",
+            "appendfile",
+            "appendfilesync",
+        }
+        for token in basenames
+    )
 
 
 def _line_denied(line: str) -> bool:
@@ -91,7 +104,7 @@ def _line_denied(line: str) -> bool:
         for component in token.split("/")
     ):
         return True
-    return _pipeline_denied(normalized) or _etc_write_denied(normalized, tokens)
+    return _pipeline_denied(normalized) or _system_write_denied(normalized, tokens)
 
 
 def scan_script(script: object) -> bool:
