@@ -1,0 +1,662 @@
+{
+  "contractVersion": 1,
+  "instructions": "Call `begin_task` first. All work on the user's machine must use these tools.",
+  "errors": {
+    "declined": {
+      "isError": true,
+      "content": [
+        {
+          "type": "text",
+          "text": "Request declined."
+        }
+      ]
+    },
+    "no_active_session": {
+      "isError": true,
+      "content": [
+        {
+          "type": "text",
+          "text": "No active session. Ask the user to start a session in the app."
+        }
+      ]
+    }
+  },
+  "tools": [
+    {
+      "name": "begin_task",
+      "description": "Record a short summary of the user's task.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          }
+        },
+        "required": [
+          "summary"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "recorded": {
+            "const": true
+          }
+        },
+        "required": [
+          "recorded"
+        ]
+      }
+    },
+    {
+      "name": "session_info",
+      "description": "Get the active session's project name, image, policy name, and start time.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "project_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "image": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "policy_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "project_name",
+          "image",
+          "policy_name",
+          "started_at"
+        ]
+      }
+    },
+    {
+      "name": "run_command",
+      "description": "Run a shell command in the session container and return its output.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "x-maxUtf8Bytes": 65536,
+            "pattern": "^[^\\x00]+(?![\\s\\S])"
+          },
+          "cwd": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/workspace(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*)?(?![\\s\\S])",
+            "description": "Working directory under /workspace.",
+            "default": "/workspace"
+          },
+          "timeout_s": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600,
+            "default": 120
+          }
+        },
+        "required": [
+          "command"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "exit_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "stdout": {
+            "type": "string",
+            "maxLength": 30720
+          },
+          "stderr": {
+            "type": "string",
+            "maxLength": 30720
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "log_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/workspace/\\.sa/logs/[A-Za-z0-9_-]+\\.txt(?![\\s\\S])",
+            "description": "Path to the full output when truncated."
+          }
+        },
+        "required": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "truncated"
+        ],
+        "x-maxCombinedUtf8Bytes": {
+          "fields": [
+            "stdout",
+            "stderr"
+          ],
+          "maximum": 30720
+        },
+        "if": {
+          "properties": {
+            "truncated": {
+              "const": true
+            }
+          },
+          "required": [
+            "truncated"
+          ]
+        },
+        "then": {
+          "required": [
+            "log_path"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "log_path"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "read_file",
+      "description": "Read a chunk of a UTF-8 text file in the session container.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/(?:workspace|host)/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Absolute file path under /workspace or /host."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Zero-based UTF-8 byte offset."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144,
+            "default": 262144,
+            "description": "Maximum UTF-8 bytes to read."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string",
+            "maxLength": 262144,
+            "x-maxUtf8Bytes": 262144
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Next byte offset in the original file."
+          },
+          "eof": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "content",
+          "next_offset",
+          "eof"
+        ]
+      }
+    },
+    {
+      "name": "write_file",
+      "description": "Create or replace a UTF-8 text file inside the session workspace.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/workspace/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Absolute file path under /workspace."
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 1048576,
+            "x-maxUtf8Bytes": 1048576,
+            "description": "UTF-8 replacement text. An empty string creates an empty file."
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "required": [
+          "bytes_written"
+        ]
+      }
+    },
+    {
+      "name": "list_project",
+      "description": "List the files and folders directly inside a project folder.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^(?:\\.|(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*)(?![\\s\\S])",
+            "description": "Relative project folder. Use . for the project root."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255,
+                  "pattern": "^(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?![\\s\\S])"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "file",
+                    "directory"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "kind"
+              ]
+            },
+            "maxItems": 1000
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "truncated"
+        ]
+      }
+    },
+    {
+      "name": "open_project_file",
+      "description": "Open a project text file and return a container copy and file version.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Slash-separated path relative to the project root."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "container_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/host/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Path of the copied file in the container."
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 10485760,
+            "x-maxUtf8Bytes": 10485760
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "description": "Opaque file version returned by open_project_file. Copy it verbatim."
+          }
+        },
+        "required": [
+          "container_path",
+          "content",
+          "version"
+        ]
+      }
+    },
+    {
+      "name": "propose_project_change",
+      "description": "Submit replacement text or a workspace file for a change to a project file.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Slash-separated path relative to the project root."
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 1048576,
+            "x-maxUtf8Bytes": 1048576,
+            "description": "UTF-8 replacement text. An empty string creates an empty file."
+          },
+          "from_workspace": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096,
+            "pattern": "^/workspace/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+            "description": "Absolute file path under /workspace."
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "description": "Opaque file version returned by open_project_file. Copy it verbatim."
+          }
+        },
+        "required": [
+          "path",
+          "version"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "content"
+            ]
+          },
+          {
+            "required": [
+              "from_workspace"
+            ]
+          }
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "description": "Opaque file version returned by open_project_file. Copy it verbatim."
+          },
+          "lines_added": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lines_removed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "version",
+          "lines_added",
+          "lines_removed"
+        ]
+      }
+    },
+    {
+      "name": "get_report_data",
+      "description": "Get a stopped session's summary using a one-time code from the app.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 8,
+            "pattern": "^[A-Z0-9]{4}-[A-Z0-9]{3}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "task_summaries": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
+            },
+            "maxItems": 1000
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "tool": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "decision": {
+                  "type": "string",
+                  "enum": [
+                    "allowed",
+                    "declined"
+                  ]
+                },
+                "command": {
+                  "type": "string",
+                  "maxLength": 1000
+                }
+              },
+              "required": [
+                "at",
+                "tool",
+                "decision"
+              ]
+            },
+            "maxItems": 1000
+          },
+          "file_changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096,
+                  "x-maxUtf8Bytes": 4096,
+                  "pattern": "^(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\:\\x00-\\x1f\\x7f]+)*(?![\\s\\S])",
+                  "description": "Slash-separated path relative to the project root."
+                },
+                "lines_added": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lines_removed": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "path",
+                "lines_added",
+                "lines_removed"
+              ]
+            },
+            "maxItems": 1000
+          },
+          "network_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            },
+            "maxItems": 1000
+          },
+          "totals": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "actions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "allowed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "declined": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "files_changed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "network_hosts": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "actions",
+              "allowed",
+              "declined",
+              "files_changed",
+              "network_hosts"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "task_summaries",
+          "actions",
+          "file_changes",
+          "network_hosts",
+          "totals",
+          "truncated"
+        ]
+      }
+    }
+  ]
+}

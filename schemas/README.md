@@ -135,3 +135,52 @@ just py-lint                      # Python lint, formatting and typing
 Schema checks run in CI lint and contract tests run in CI tests on Linux and
 Windows. Invalid inputs must never trigger an action; runtime handling must
 deny the request or close the channel without exposing policy details.
+
+## Claude Desktop MCP contract (SA-56)
+
+[`mcp-tools.json`](mcp-tools.json) defines the nine tools in
+[ADR-0011](../docs/adr/ADR-0011-claude-desktop-mcp.md). Its
+`contractVersion` is the revision of this tool catalog. MCP protocol version
+negotiation happens separately at initialization.
+
+Use the `tools` array for discovery and return successful data as
+`structuredContent` matching the tool's `outputSchema`. Include the same
+data as serialized JSON in a text block for clients that use text results.
+Schema defaults are annotations. The caller or supervisor applies them
+before dispatch. `errors.declined` and `errors.no_active_session` are
+complete MCP tool results. A decline returns only its fixed text. The bridge
+keeps internal policy metadata on the host.
+
+- File paths use forward slashes. Project tools take a relative path, with
+  `.` available to list the project root. Container paths are absolute under
+  the roots listed for each tool. The supervisor still resolves paths safely,
+  checks containment and evaluates policy before it accesses any file.
+- `x-maxUtf8Bytes` limits UTF-8 bytes and `x-maxCombinedUtf8Bytes` limits the
+  sum across the specified fields. The supervisor enforces these limits
+  alongside JSON Schema validation. `maxLength` counts Unicode characters.
+- A command returns a shell exit status from 0 to 255 on completion.
+  Truncated command output keeps the head and tail inside the combined
+  limit and includes a container log path. A read returns complete UTF-8
+  characters from the requested byte offset. The result's `next_offset`
+  counts original bytes, including bytes affected by redaction. A leading
+  partial character or a limit too small for the next character is invalid.
+- `open_project_file` supplies the opaque version for
+  `propose_project_change`. The caller supplies exactly one replacement
+  source and uses the returned version for subsequent changes. The
+  supervisor applies the SA-29 conflict and content checks to both sources.
+- `get_report_data` addresses a stopped session using its single-use code,
+  independent of any active session. Codes expire after ten minutes. Wrong,
+  expired, and used codes yield `errors.declined`. The result exposes only a
+  redacted summary. If a bounded listing or report is shortened, its
+  `truncated` field is true.
+
+Generate the supervisor's Python `TypedDict` shapes from the catalog.
+These types describe fields, while the schemas define runtime validation.
+The conformance fixtures load the catalog directly and exercise the extra
+byte limits offline.
+
+```sh
+uv run python infra/scripts/generate_mcp_types.py
+uv run python infra/scripts/generate_mcp_types.py --check
+uv run pytest tests/schemas/test_mcp_contract.py
+```

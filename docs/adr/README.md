@@ -16,6 +16,7 @@ becomes accepted; merging a document alone does not supply that ratification.
 | [0008](ADR-0008-runtime-sentinel-language.md) | Runtime and sentinel language; SA-8 requested ADR-004 | Proposed |
 | [0009](ADR-0009-model-gateway-boundary.md) | Model format and gateway boundary; SA-8 requested ADR-005 | Proposed |
 | [0010](ADR-0010-session-egress.md) | Managed session isolation and egress proxy (SA-31 task ADR-006) | Proposed |
+| [0011](ADR-0011-claude-desktop-mcp.md) | Claude Desktop as the agent, our app as the MCP server (SA-56 task ADR-007) | Proposed |
 
 The SA-8 story's five ordinal labels map to 0005–0009 because 0001–0004
 already exist. See the [spike review and go/no-go record](../spikes/spike-review-sa8.md).
