@@ -52,7 +52,7 @@ def stage_data(stage: Path) -> list[str]:
     schemas = sorted(SCHEMA_DIR.rglob("*.schema.json"))
     if not schemas:
         raise RuntimeError(f"No shared JSON Schemas were found under {SCHEMA_DIR}")
-    for schema in schemas:
+    for schema in [*schemas, SCHEMA_DIR / "mcp-tools.json"]:
         relative = schema.relative_to(SCHEMA_DIR)
         destination = schemas_target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)

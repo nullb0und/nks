@@ -1,46 +1,16 @@
 """Offline conformance fixtures for the Claude Desktop MCP tool contract."""
 
 import json
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import FormatChecker
 from jsonschema.exceptions import ValidationError
-from jsonschema.validators import extend
+from supervisor.mcp_contract import MCP_VALIDATOR
 
 from infra.scripts.generate_mcp_types import CONTRACT, OUTPUT, generate
 from supervisor import mcp_types
 
-
-def check_utf8(
-    _validator: Any, maximum: int, instance: object, _schema: object
-) -> Iterator[ValidationError]:
-    if not isinstance(instance, str):
-        return
-    try:
-        length = len(instance.encode("utf-8"))
-    except UnicodeError:
-        yield ValidationError("Expected UTF-8 text")
-        return
-    if length > maximum:
-        yield ValidationError(f"UTF-8 text exceeds {maximum} bytes")
-
-
-def check_combined_utf8(
-    validator: Any, limit: dict[str, Any], instance: object, schema: object
-) -> Iterator[ValidationError]:
-    if isinstance(instance, dict) and all(
-        isinstance(instance.get(k), str) for k in limit["fields"]
-    ):
-        combined = "".join(instance[key] for key in limit["fields"])
-        yield from check_utf8(validator, limit["maximum"], combined, schema)
-
-
-VALIDATOR = extend(  # type: ignore[no-untyped-call]  # jsonschema's stub omits the signature.
-    Draft202012Validator,
-    {"x-maxUtf8Bytes": check_utf8, "x-maxCombinedUtf8Bytes": check_combined_utf8},
-)
 CATALOG = json.loads(CONTRACT.read_text(encoding="utf-8"))
 TOOLS = {tool["name"]: tool for tool in CATALOG["tools"]}
 START = "2026-11-27T12:00:00Z"
@@ -97,7 +67,7 @@ FIXTURES: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
 
 
 def check(name: str, schema: str, value: dict[str, Any]) -> None:
-    VALIDATOR(TOOLS[name][schema], format_checker=FormatChecker()).validate(value)
+    MCP_VALIDATOR(TOOLS[name][schema], format_checker=FormatChecker()).validate(value)
 
 
 def test_contract_metadata_and_generated_types() -> None:
