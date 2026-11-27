@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saw.example/schemas/v5/message.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "ts",
+    "session",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 5
+    },
+    "id": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "ts": {
+      "$ref": "../v1/common.schema.json#/$defs/timestamp"
+    },
+    "session": {
+      "$ref": "../v1/common.schema.json#/$defs/id"
+    },
+    "type": {
+      "enum": [
+        "exec.run",
+        "exec.cancel",
+        "process.started",
+        "exec.result",
+        "fs.read",
+        "fs.write",
+        "fs.read.result",
+        "fs.write.result",
+        "executor.error",
+        "heartbeat",
+        "session.stop"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "exec.run"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/exec.run"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "exec.cancel"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/exec.cancel"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "process.started"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/process.started"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "exec.result"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/exec.result"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fs.read"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/fs.read"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fs.write"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/fs.write"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fs.read.result"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/fs.read.result"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fs.write.result"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/fs.write.result"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "executor.error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/executor.error"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "heartbeat"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/heartbeat"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "session.stop"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/session.stop"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+    },
+    "exec.run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "command",
+        "cwd",
+        "timeout_s"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "timeout_s": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        }
+      }
+    },
+    "exec.cancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        }
+      }
+    },
+    "process.started": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "pid",
+        "pgid"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "pgid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        }
+      }
+    },
+    "exec.result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "exit_code",
+        "stdout",
+        "stderr",
+        "truncated",
+        "log_path",
+        "duration_ms"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "stdout": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30720
+        },
+        "stderr": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30720
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "log_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^/workspace/\\.sa/logs/[a-f0-9-]{36}\\.txt$"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "fs.read": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "path",
+        "offset",
+        "limit"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        }
+      }
+    },
+    "fs.write": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "path",
+        "content"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1048576
+        }
+      }
+    },
+    "fs.read.result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "content",
+        "next_offset",
+        "eof"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 262144
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "eof": {
+          "type": "boolean"
+        }
+      }
+    },
+    "fs.write.result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "bytes_written"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "bytes_written": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        }
+      }
+    },
+    "executor.error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "code"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "code": {
+          "enum": [
+            "invalid_path",
+            "invalid_text",
+            "invalid_request",
+            "busy",
+            "failed",
+            "cancelled"
+          ]
+        }
+      }
+    },
+    "heartbeat": {
+      "$ref": "../v1/heartbeat.schema.json"
+    },
+    "session.stop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+    }
+  }
+}

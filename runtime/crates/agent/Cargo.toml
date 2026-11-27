@@ -8,8 +8,15 @@ name = "sa-agent"
 path = "src/main.rs"
 
 [dependencies]
-sa-agent-core = { path = "../agent-core" }
+sa-agent-core = { path = "../agent-core", optional = true }
 sa-channel = { path = "../channel" }
-sa-tools = { path = "../tools" }
+sa-tools = { path = "../tools", optional = true }
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+uuid.workspace = true
+
+[features]
+gateway-agent = ["dep:sa-agent-core", "dep:sa-tools"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

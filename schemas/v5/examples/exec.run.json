@@ -1,0 +1,13 @@
+{
+  "schema_version": 5,
+  "id": "850a8929-bbfa-4a55-94bc-22acbed92162",
+  "ts": "2026-01-01T12:00:00Z",
+  "session": "585206ed-6cd0-49fb-bfce-0ae167830956",
+  "type": "exec.run",
+  "payload": {
+    "request_id": "be5021ff-31cf-4c9d-ada5-1f25933471f0",
+    "command": "printf 'hello\\n'",
+    "cwd": "/workspace",
+    "timeout_s": 10
+  }
+}

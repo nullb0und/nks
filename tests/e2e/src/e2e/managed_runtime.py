@@ -1,21 +1,25 @@
 """Real supervisor + production DockerManager integration rig (no harness launch)."""
 
+import asyncio
 import shutil
 import socket
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import docker
 import httpx2
 import uvicorn
 from supervisor.app import create_app
 from supervisor.docker_mgr import DockerFailure, DockerManager, RuntimeLaunch
+from supervisor.executor import Executor
 from supervisor.model_proxy import ModelProxy
 
 from e2e.runtime_fixture import AUTH, wait_stats
@@ -26,6 +30,8 @@ class ManagedRuntime:
     client: httpx2.Client
     manager: DockerManager
     docker: Any
+    executor: Executor
+    loop: asyncio.AbstractEventLoop
     ids: list[str] = field(default_factory=list)
     volume_names: list[str] = field(default_factory=list)
 
@@ -47,10 +53,21 @@ class ManagedRuntime:
         wait_stats(self.client, base, 1)
         return time.monotonic() - began
 
+    def approved(self, base: str, kind: str, **arguments: Any) -> Future[dict[str, Any]]:
+        session = UUID(base.rsplit("/", 1)[1])
+        return asyncio.run_coroutine_threadsafe(
+            self.executor.approved(session, kind, arguments), self.loop
+        )
+
 
 @contextmanager
 def managed_server(
-    binary: Path, directory: Path, docker_client: Any, *, model_proxy: ModelProxy | None = None
+    binary: Path,
+    directory: Path,
+    docker_client: Any,
+    *,
+    model_proxy: ModelProxy | None = None,
+    executor: bool = False,
 ) -> Iterator[ManagedRuntime]:
     runtime_dir = directory / "runtime"
     runtime_dir.mkdir()
@@ -77,6 +94,7 @@ def managed_server(
             f"ws://host.docker.internal:{port}",
             channel_socket=channel_socket,
             network="none" if channel_socket else "bridge",
+            executor=executor,
         )
         app = create_app(
             "native-integration",
@@ -87,14 +105,17 @@ def managed_server(
             audit_root=directory / "audit",
         )
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": listeners}, daemon=True)
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(
+            target=lambda: loop.run_until_complete(server.serve(sockets=listeners)), daemon=True
+        )
         thread.start()
         deadline = time.monotonic() + 5
         while not server.started and thread.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert server.started, "Managed supervisor did not start"
         with httpx2.Client(base_url=f"http://127.0.0.1:{port}", timeout=120) as client:
-            rig = ManagedRuntime(client, manager, docker_client)
+            rig = ManagedRuntime(client, manager, docker_client, app.state.executor, loop)
             try:
                 yield rig
             finally:
@@ -112,3 +133,4 @@ def managed_server(
                 server.should_exit = True
                 thread.join(timeout=15)
                 assert not thread.is_alive(), "Managed supervisor did not stop"
+                loop.close()

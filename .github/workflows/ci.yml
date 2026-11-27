@@ -234,6 +234,15 @@ jobs:
       - name: Verify static executable and size budget
         run: uv run python infra/scripts/check_runtime_artifact.py runtime/target/x86_64-unknown-linux-musl/release/sa-agent
 
+      - name: Build legacy gateway agent for compatibility tests
+        working-directory: runtime
+        run: |
+          binary=target/x86_64-unknown-linux-musl/release/sa-agent
+          cp "$binary" "$binary-executor"
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p sa-agent --features gateway-agent
+          mv "$binary" "$binary-gateway"
+          mv "$binary-executor" "$binary"
+
       - name: Build test images
         run: bash infra/dev/build-images.sh
 
@@ -242,7 +251,8 @@ jobs:
 
       - name: Docker-dependent tests (harness + e2e)
         env:
-          SA_AGENT_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+          SA_AGENT_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent-gateway
+          SA_EXECUTOR_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent
         run: |
           docker info
           uv run pytest tests/harness tests/e2e -m docker
