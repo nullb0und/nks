@@ -22,10 +22,12 @@ dependencies = [
     "ruamel.yaml>=0.18,<1",
     "watchfiles>=1.1,<2",
     "detect-secrets==1.5.0",
+    "mcp>=1.27,<2",
 ]
 
 [project.scripts]
 saw-supervisor = "supervisor.__main__:main"
+sa-supervisor = "supervisor.__main__:main"
 sa-audit = "supervisor.audit:main"
 sa-policy = "supervisor.policy.cli:main"
 

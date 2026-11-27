@@ -10,7 +10,7 @@ import re
 import secrets
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import lru_cache, partial
@@ -50,6 +50,7 @@ from supervisor.egress_spec import build_egress_spec
 from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
 from supervisor.file_changes import ChangeDenied, read_diff, restore_backup
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
+from supervisor.mcp_supervisor import McpService, McpToolHandler, mcp_router
 from supervisor.model_proxy import ModelProxy
 from supervisor.model_proxy.protocol import ProxyError, normalize
 from supervisor.policy import (
@@ -162,10 +163,17 @@ def create_app(
     audit_root: Path | None = None,
     model_proxy: ModelProxy | None = None,
     egress_config: EgressChannelConfig | None = None,
+    mcp_token: str | None = None,
+    mcp_handlers: Mapping[str, McpToolHandler] | None = None,
+    request_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     """One app/worker owns one session slot; tokens are never accepted in URLs."""
     if not control_token or not control_token.isascii():
         raise ValueError("A nonempty ASCII control token is required")
+    if mcp_token is not None and (
+        not mcp_token or not mcp_token.isascii() or secrets.compare_digest(mcp_token, control_token)
+    ):
+        raise ValueError("MCP requires a separate ASCII token")
     if (docker_manager is None) != (runtime_launch is None):
         raise ValueError("Docker manager and runtime launch settings must be supplied together")
     if runtime_mock and model_proxy is not None:
@@ -208,6 +216,11 @@ def create_app(
             if audit_root.is_relative_to(mount) or mount.is_relative_to(audit_root / "sessions"):
                 raise ValueError("Audit data must be outside the runtime bind mount")
     data_dir = audit_root if audit_root is not None else Path.home() / ".saw"
+    if mcp_token is not None and runtime_launch is not None:
+        discovery = (data_dir / "mcp").resolve()
+        runtime_mount = runtime_launch.runtime_dir.resolve()
+        if discovery.is_relative_to(runtime_mount) or runtime_mount.is_relative_to(discovery):
+            raise ValueError("MCP discovery must be outside the runtime bind mount")
     chat_root = audit_root / "sessions" if audit_root is not None else None
     archives: dict[UUID, Session] = {}
     chats: dict[UUID, Chat] = {}
@@ -260,6 +273,8 @@ def create_app(
             security_log.error("audit.write_failed session=%s", session_id)
             return False
         return True
+
+    mcp = McpService(manager, audit_event, mcp_handlers) if mcp_token is not None else None
 
     async def finish_audit(session_id: UUID, action: str) -> None:
         writer = audits.get(session_id)
@@ -370,6 +385,7 @@ def create_app(
                 started_at=created.created_at.isoformat(),
                 policy_hash=snapshot.policy_hash if snapshot is not None else None,
                 image_digest=image_digest,
+                mcp_client=mcp.client.model_dump() if mcp and mcp.client else None,
             )
 
     async def start_egress_role(
@@ -472,6 +488,8 @@ def create_app(
                 if memory is not None:
                     memory.close()
             async with gate:
+                if mcp is not None:
+                    mcp.close()
                 manager.shutdown()
                 pending = [channel for group in channels.values() for channel in group]
                 channels.clear()
@@ -551,6 +569,25 @@ def create_app(
             raise HTTPException(
                 status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"}
             )
+
+    if mcp is not None and mcp_token is not None:
+        app.include_router(mcp_router(mcp, mcp_token, bounded_object))
+
+        @app.get("/mcp-status", dependencies=[Depends(require_control)])
+        async def mcp_status() -> JSONResponse:
+            return JSONResponse(
+                {"client": mcp.client.model_dump() if mcp.client else None},
+                headers={"Cache-Control": "no-store"},
+            )
+
+    if request_shutdown is not None:
+
+        @app.post("/supervisor/shutdown", dependencies=[Depends(require_control)], status_code=204)
+        async def shutdown_supervisor() -> Response:
+            if mcp is not None:
+                mcp.close()
+            request_shutdown()
+            return Response(status_code=204)
 
     @app.post("/gateway/credentials", dependencies=[Depends(require_control)], status_code=204)
     async def gateway_credentials(request: Request) -> Response:
@@ -815,6 +852,7 @@ def create_app(
             listener: SessionListener | None = None
             reload_service: ReloadService | None = None
             image_digest = None
+            image_id = "unmanaged"
             explicit_policy = launch is not None and launch.policy_ref is not None
             try:
                 listener = SessionListener(used_ports)
@@ -958,6 +996,13 @@ def create_app(
                 raise
             listeners[created.id] = listener
             used_ports.add(listener.port)
+            if mcp is not None:
+                mcp.bind(
+                    created.id,
+                    (Path(project_root).name or "Project")[:255] if project_root else "Workspace",
+                    image_id,
+                    (selected_snapshot.source_name if selected_snapshot else "Default")[:128],
+                )
             if managed_proxy and docker_manager is not None:
                 stopping_egress = asyncio.Event()
                 restart_tasks[session_id] = (
@@ -997,6 +1042,8 @@ def create_app(
                 already_running = managed_proxy and manager.get(session_id).state == "running"
                 session = manager.transition(session_id, "stop" if stopping else action)
                 if stopping:
+                    if mcp is not None:
+                        mcp.close(session_id)
                     file_brokers.pop(session_id, None)
                 if action == "pause" and (chat := chats.get(session_id)) is not None and chat.turn:
                     await cancel_turn(session_id)
@@ -1021,6 +1068,8 @@ def create_app(
                         await asyncio.to_thread(docker_manager.start, container_id)
                     except DockerFailure:
                         manager.transition(session_id, "stop")
+                        if mcp is not None:
+                            mcp.close(session_id)
                         file_brokers.pop(session_id, None)
                         listener = listeners.pop(session_id, None)
                         relay_authorities.pop(session_id, None)
@@ -1036,6 +1085,8 @@ def create_app(
                             unsettled_containers.discard(session_id)
                         await finish_audit(session_id, "start_failed")
                         raise
+                if action == "start" and mcp is not None:
+                    mcp.start(session_id, session.updated_at)
                 pending = list(channels.pop(session_id, set())) if stopping else []
                 connection = runtime.active.get(session_id)
                 if stopping and connection is not None:

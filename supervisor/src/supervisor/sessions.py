@@ -89,6 +89,10 @@ class SessionManager:
         with self._lock:
             return [entry.session for entry in self._sessions.values()]
 
+    def active(self) -> Session | None:
+        with self._lock:
+            return self._entry(self._active).session if self._active is not None else None
+
     def transition(self, session_id: UUID, action: str) -> Session:
         with self._lock:
             entry = self._entry(session_id)

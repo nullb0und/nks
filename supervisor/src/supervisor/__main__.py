@@ -1,6 +1,7 @@
-"""Single-worker loopback entry point; stdout contains only the READY record."""
+"""Supervisor and MCP bridge entry points, with separate stdout protocols."""
 
 import argparse
+import asyncio
 import json
 import os
 import secrets
@@ -11,16 +12,37 @@ from pathlib import Path
 
 import uvicorn
 
+from supervisor import __version__
 from supervisor.app import create_app
 from supervisor.docker_mgr import DockerManager, RuntimeLaunch
 from supervisor.egress_preflight import PREFLIGHT_PORT_ENV, parse_preflight_port
 from supervisor.listeners import MAX_MESSAGE_BYTES, bind_loopback
+from supervisor.mcp_endpoint import McpEndpoint, publish_endpoint
 from supervisor.model_proxy import ModelProxy, ProxySettings
 from supervisor.private_files import private_directory
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the local supervisor skeleton")
+    if sys.argv[1:2] == ["mcp"]:
+        from supervisor.mcp_bridge import run_bridge
+
+        bridge_parser = argparse.ArgumentParser(prog="saw-supervisor mcp")
+        bridge_parser.add_argument(
+            "--state-dir", type=Path, default=os.getenv("SAW_STATE_DIR") or Path.home() / ".saw"
+        )
+        bridge_parser.add_argument(
+            "--launch-app", type=Path, help="Absolute app executable to launch on demand"
+        )
+        bridge = bridge_parser.parse_args(sys.argv[2:])
+        if bridge.launch_app is not None and (
+            not bridge.launch_app.is_absolute() or not bridge.launch_app.is_file()
+        ):
+            bridge_parser.error("--launch-app must be an existing absolute executable path")
+        asyncio.run(run_bridge(bridge.state_dir.resolve(), bridge.launch_app))
+        return
+    parser = argparse.ArgumentParser(
+        description="Run the local supervisor", epilog="Use 'mcp --help' for the stdio bridge."
+    )
     parser.add_argument("--port", type=int, default=0, help="Loopback port (default: OS-assigned)")
     parser.add_argument(
         "--runtime-mock", action="store_true", help="Enable the SA-12 echo-only model fixture"
@@ -60,6 +82,7 @@ def main() -> None:
         except ValueError as error:
             parser.error(str(error))
     token = secrets.token_urlsafe(32)
+    mcp_token = secrets.token_urlsafe(32)
     if args.runtime_dir is not None and args.state_dir is None:
         parser.error("--runtime-dir requires --state-dir")
     if args.channel_socket is not None and (args.runtime_dir is None or os.name != "posix"):
@@ -67,6 +90,7 @@ def main() -> None:
 
     with ExitStack() as stack:
         listener = stack.enter_context(bind_loopback(args.port))
+        data_dir = (args.state_dir or Path.home() / ".saw").resolve()
         listeners = [listener]
         docker_manager = None
         runtime_launch = None
@@ -92,12 +116,18 @@ def main() -> None:
                 expected_image_id=args.egress_image_id,
                 desktop_proxy=sys.platform == "win32" and args.egress_mode == "proxy",
             )
+
+        def request_shutdown() -> None:
+            server.should_exit = True
+
         app = create_app(
             token,
-            audit_root=args.state_dir or Path.home() / ".saw",
+            audit_root=data_dir,
             runtime_mock=args.runtime_mock,
             docker_manager=docker_manager,
             runtime_launch=runtime_launch,
+            mcp_token=mcp_token,
+            request_shutdown=request_shutdown,
             model_proxy=(
                 ModelProxy(
                     ProxySettings(
@@ -115,6 +145,17 @@ def main() -> None:
             async def startup(self, sockets: list[socket.socket] | None = None) -> None:
                 await super().startup(sockets=sockets)
                 if self.started:
+                    stack.enter_context(
+                        publish_endpoint(
+                            data_dir,
+                            McpEndpoint(
+                                port=listener.getsockname()[1],
+                                token=mcp_token,
+                                pid=os.getpid(),
+                                version=__version__,
+                            ),
+                        )
+                    )
                     print(
                         "READY " + json.dumps({"port": listener.getsockname()[1], "token": token}),
                         flush=True,

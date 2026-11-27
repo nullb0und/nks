@@ -7,7 +7,7 @@ use tauri_plugin_shell::{
     ShellExt,
     process::{CommandChild, CommandEvent},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -43,6 +43,7 @@ pub(crate) struct SupervisorInfo {
 pub(crate) struct SupervisorProcess {
     child: CommandChild,
     info: SupervisorInfo,
+    exited: oneshot::Receiver<()>,
 }
 
 pub(crate) type Supervisor = Arc<Mutex<Option<SupervisorProcess>>>;
@@ -93,9 +94,11 @@ pub(crate) async fn start_supervisor(
     };
     let pid = child.pid();
     let info = SupervisorInfo { pid, ready };
+    let (finished, exited) = oneshot::channel();
     *running = Some(SupervisorProcess {
         child,
         info: info.clone(),
+        exited,
     });
     drop(running);
     tauri::async_runtime::spawn(async move {
@@ -104,6 +107,7 @@ pub(crate) async fn start_supervisor(
                 break;
             }
         }
+        let _ = finished.send(());
         let mut running = state.lock().await;
         if running.as_ref().is_some_and(|item| item.info.pid == pid) {
             *running = None;
@@ -114,8 +118,31 @@ pub(crate) async fn start_supervisor(
 }
 
 pub(crate) async fn stop(supervisor: &Supervisor) {
-    if let Some(process) = supervisor.lock().await.take() {
-        let _ = process.child.kill();
+    // Keep the slot occupied until the old process releases discovery.
+    let mut running = supervisor.lock().await;
+    if let Some(process) = running.take() {
+        let acknowledged = match reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+        {
+            Ok(client) => client
+                .post(process.info.ready.url("/supervisor/shutdown"))
+                .bearer_auth(process.info.ready.token.as_str())
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success()),
+            Err(_) => false,
+        };
+        if !acknowledged
+            || !matches!(
+                tokio::time::timeout(Duration::from_secs(6), process.exited).await,
+                Ok(Ok(()))
+            )
+        {
+            let _ = process.child.kill();
+        }
     }
 }
 

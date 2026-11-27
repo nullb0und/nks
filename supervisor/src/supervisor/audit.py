@@ -7,7 +7,6 @@ import json
 import os
 import re
 import sqlite3
-import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -19,7 +18,8 @@ from uuid import UUID
 import rfc8785
 
 from supervisor import __version__
-from supervisor.private_files import private_directory
+from supervisor.private_files import lock_private_file, private_directory
+from supervisor.private_files import open_private_append as _private_open
 
 _GENESIS = "0" * 64
 _LIMIT = 64 * 1024
@@ -95,32 +95,6 @@ def _decode(line: bytes) -> dict[str, Any]:
 
 def _hash(record: dict[str, Any], previous: str) -> str:
     return hashlib.sha256(bytes.fromhex(previous) + rfc8785.dumps(record)).hexdigest()
-
-
-def _private_open(path: Path) -> BinaryIO:
-    if path.is_symlink():
-        raise OSError("Audit files cannot be symlinks")
-    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        if sys.platform != "win32":
-            os.fchmod(descriptor, 0o600)
-        return os.fdopen(descriptor, "a+b")
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
-def _lock(stream: BinaryIO) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        stream.seek(0)
-        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _sync(stream: BinaryIO) -> None:
@@ -354,6 +328,7 @@ class AuditWriter:
         started_at: str,
         policy_hash: str | None = None,
         image_digest: str | None = None,
+        mcp_client: dict[str, Any] | None = None,
     ) -> "AuditWriter":
         # Initialization is synchronous so cancellation cannot orphan an acquired lock.
         directory = root / "sessions" / str(session_id)
@@ -362,7 +337,7 @@ class AuditWriter:
         lock = _private_open(directory / "audit.lock")
         stream = None
         try:
-            _lock(lock)
+            lock_private_file(lock)
             stream = _private_open(directory / "audit.jsonl")
             session = str(session_id)
             with closing(_index(root)) as db, db:
@@ -386,6 +361,7 @@ class AuditWriter:
                         "supervisor_version": __version__,
                         "policy_hash": policy_hash,
                         "image_digest": image_digest,
+                        **({"mcp_client": mcp_client} if mcp_client is not None else {}),
                     }
                 )
             if recovered:
