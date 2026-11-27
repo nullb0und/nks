@@ -110,6 +110,24 @@ tests/development only. `--config FILE` selects the mounted config, and its
 sibling `token` is always used. Neither option accepts a token directly.
 SIGINT/SIGTERM and `session.stop` cancel pending work.
 
+## Executor v5 command results
+
+The executor always includes `preview_cuts` in `exec.result`. For `stdout`
+and `stderr`, `preview_cut` reports omitted captured bytes and
+`head_tail_join_utf8_byte_offset` locates the retained tail in the final
+returned UTF-8 string. The executor measures the offset after lossy decoding
+and trimming. A `null` offset means there is no head/tail join.
+`capture_end_clipped` reports bytes discarded from that stream by the shared
+10 MiB capture cap. The aggregate `truncated` is true when either stream has
+either flag set. The combined preview limit is 30,720 bytes.
+
+Absent metadata on the wire indicates an older executor. If metadata passes
+schema validation but its join offset or aggregate flag is inconsistent, the
+supervisor logs a warning and forwards the result without the metadata. Cut
+positions are then unknown. The supervisor and runtime ship from the same app
+build, so the updated supervisor accepts the field when the executor emits it.
+[Executor contract](../schemas/README.md)
+
 ## Channel and loop behavior
 
 The client upgrades `/sessions/{id}/ws` with `Authorization: Bearer <token>`
