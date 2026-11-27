@@ -579,7 +579,7 @@ def create_app(
         @app.get("/mcp-status", dependencies=[Depends(require_control)])
         async def mcp_status() -> JSONResponse:
             return JSONResponse(
-                {"client": mcp.client.model_dump() if mcp.client else None},
+                mcp.status(),
                 headers={"Cache-Control": "no-store"},
             )
 
@@ -1089,7 +1089,7 @@ def create_app(
                             unsettled_containers.discard(session_id)
                         await finish_audit(session_id, "start_failed")
                         raise
-                if action == "start" and mcp is not None:
+                if action in {"start", "resume"} and mcp is not None:
                     mcp.start(session_id, session.updated_at)
                 pending = list(channels.pop(session_id, set())) if stopping else []
                 if stopping:

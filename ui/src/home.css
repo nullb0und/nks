@@ -1,0 +1,102 @@
+.home-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.home-layout > * {
+  min-width: 0;
+}
+
+.home-layout > .desktop-settings {
+  margin: 0;
+}
+
+.home-layout > .feed,
+.home-empty-feed,
+.home-notice {
+  grid-column: 1 / -1;
+}
+
+.home-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.home-notice button,
+.home-session button[type='submit'] {
+  color: #0d201c;
+  background: #81dac1;
+  border: 1px solid #a1ead6;
+  border-radius: 7px;
+  min-height: 34px;
+  padding: 6px 12px;
+  font-weight: 600;
+}
+
+.home-notice button:disabled {
+  opacity: 0.55;
+}
+
+.home-steps {
+  color: #bacbd6;
+  padding-left: 1.4em;
+  line-height: 1.7;
+  font-size: 13px;
+}
+
+.home-connection {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.home-connection .dot {
+  flex: 0 0 8px;
+  height: 8px;
+}
+
+.home-connection.connected,
+.home-claude a {
+  color: #a4e7d2;
+}
+
+.home-project,
+.home-task-summary {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.home-session-state {
+  color: #a4e7d2;
+  text-transform: capitalize;
+}
+
+.home-feed-heading,
+.home-empty-feed h2 {
+  margin-bottom: 12px;
+}
+
+.home-task-summary {
+  margin: 6px 0 0;
+  color: #b7cbd7;
+}
+
+.claude-entry {
+  padding: 12px;
+  overflow: auto;
+  background: #0e161e;
+  border-radius: 6px;
+}
+
+@media (max-width: 820px) {
+  .home-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

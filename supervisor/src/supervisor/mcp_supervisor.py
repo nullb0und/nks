@@ -5,7 +5,7 @@ import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -16,6 +16,7 @@ from jsonschema import ValidationError
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as ModelError
 
+from supervisor.audit import redact_text
 from supervisor.mcp_contract import (
     CALL_CANCELLED,
     INVALID_ARGUMENTS,
@@ -71,6 +72,7 @@ class _Binding:
     image: str
     policy_name: str
     started_at: datetime | None = None
+    task_summary: str | None = None
     closed: bool = False
     permits: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_PARALLEL))
     calls: dict[UUID, asyncio.Task[ToolResult]] = field(default_factory=dict)
@@ -91,6 +93,26 @@ class McpService:
         self._schemas = McpSchemas()
         self._binding: _Binding | None = None
         self.client: McpClient | None = None
+        self._last_call: tuple[datetime, McpClient] | None = None
+        self._no_session_call_at: datetime | None = None
+
+    def status(self) -> dict[str, Any]:
+        session = self._manager.active()
+        binding = self._binding
+        last_call = self._last_call
+        return {
+            "client": self.client.model_dump() if self.client else None,
+            "last_call": {"at": last_call[0].isoformat(), "client": last_call[1].model_dump()}
+            if last_call
+            else None,
+            "no_session_call_at": self._no_session_call_at.isoformat()
+            if self._no_session_call_at
+            else None,
+            "session": session.model_dump(mode="json") if session else None,
+            "task_summary": binding.task_summary
+            if session and binding and session.id == binding.session_id
+            else None,
+        }
 
     def announce(self, client: McpClient) -> None:
         if client == self.client:
@@ -103,12 +125,10 @@ class McpService:
         self._binding = _Binding(session_id, project_name, image, policy_name)
 
     def start(self, session_id: UUID, when: datetime) -> None:
-        if (
-            (binding := self._binding) is not None
-            and binding.session_id == session_id
-            and binding.started_at is None
-        ):
-            binding.started_at = when
+        if (binding := self._binding) is not None and binding.session_id == session_id:
+            if binding.started_at is None:
+                binding.started_at = when
+            self._no_session_call_at = None
 
     def close(self, session_id: UUID | None = None) -> None:
         binding = self._binding
@@ -141,8 +161,10 @@ class McpService:
 
     async def call(self, name: str, request: ToolCall) -> ToolResult:
         self.announce(request.client)
+        self._last_call = (datetime.now(UTC), request.client)
         binding = self._binding
         if binding is None or not self._is_running(binding):
+            self._no_session_call_at = self._last_call[0]
             return fixed_error("no_active_session")
         validator = self._schemas.inputs.get(name)
         if validator is None:
@@ -182,6 +204,20 @@ class McpService:
         async with binding.permits:
             if not self._is_running(binding):
                 return fixed_error("no_active_session")
+            event = {
+                "type": "mcp.call",
+                "tool": name,
+                "client": request.client.model_dump(),
+                "request_id": str(request.call_id),
+            }
+            if name == "begin_task":
+                summary = redact_text(request.arguments["summary"])
+                if not self._audit(binding.session_id, {**event, "task_summary": summary}):
+                    return tool_error(TOOL_FAILED)
+                binding.task_summary = summary
+                return self._schemas.success(name, {"recorded": True})
+            if not self._audit(binding.session_id, event):
+                return tool_error(TOOL_FAILED)
             if name == "session_info":
                 assert binding.started_at is not None
                 result: SessionInfoResult = {

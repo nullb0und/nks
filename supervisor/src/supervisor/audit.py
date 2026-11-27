@@ -77,6 +77,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def redact_text(value: str) -> str:
+    return _SECRET.sub("[REDACTED]", value)
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -254,7 +258,7 @@ def _sanitize(event: Mapping[str, Any]) -> dict[str, Any]:
         if depth > 32:
             raise ValueError("event nesting limit")
         if isinstance(value, str):
-            result = _SECRET.sub("[REDACTED]", value)
+            result = redact_text(value)
             changed |= result != value
             return result
         if isinstance(value, dict):

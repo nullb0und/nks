@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { effectiveDefaults, type Defaults, type SessionOptions } from './desktop'
 import './settings.css'
@@ -6,7 +6,7 @@ import './settings.css'
 export interface SessionLaunch {
   image_id: string
   policy_ref?: string
-  model_alias: string
+  model_alias?: string
   fresh: boolean
   project_root: string
   save_chat: boolean
@@ -16,24 +16,28 @@ function ContainerFields({
   value,
   options,
   change,
+  modelGateway,
 }: {
   value: Defaults
   options: SessionOptions
   change: (value: Defaults) => void
+  modelGateway: boolean
 }) {
   return (
     <>
-      <label>
-        Model
-        <select
-          value={value.model_alias}
-          onChange={(event) => change({ ...value, model_alias: event.target.value })}
-        >
-          {options.model_aliases.map((alias) => (
-            <option key={alias}>{alias}</option>
-          ))}
-        </select>
-      </label>
+      {modelGateway && (
+        <label>
+          Model
+          <select
+            value={value.model_alias}
+            onChange={(event) => change({ ...value, model_alias: event.target.value })}
+          >
+            {options.model_aliases.map((alias) => (
+              <option key={alias}>{alias}</option>
+            ))}
+          </select>
+        </label>
+      )}
       <label>
         Image
         <select
@@ -75,10 +79,12 @@ export function SessionSettings({
   defaults,
   options,
   save,
+  modelGateway = true,
 }: {
   defaults: Defaults
   options: SessionOptions
   save: (value: Defaults) => Promise<void>
+  modelGateway?: boolean
 }) {
   const [value, setValue] = useState(() => effectiveDefaults(defaults, options))
   const [pending, setPending] = useState(false)
@@ -103,6 +109,7 @@ export function SessionSettings({
         <ContainerFields
           value={value}
           options={options}
+          modelGateway={modelGateway}
           change={(next) => {
             setValue(next)
             setResult(undefined)
@@ -128,32 +135,28 @@ export function SessionSettings({
   )
 }
 
-export function StartSessionDialog({
+export function SessionLaunchForm({
   defaults,
   options,
   close,
   start,
   pending,
+  modelGateway,
+  folderButton,
 }: {
   defaults: Defaults
   options: SessionOptions
-  close: () => void
+  close?: () => void
   start: (launch: SessionLaunch) => Promise<void>
   pending: boolean
+  modelGateway: boolean
+  folderButton?: Ref<HTMLButtonElement>
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
   const [value, setValue] = useState(() => effectiveDefaults(defaults, options))
   const [folder, setFolder] = useState('')
   const [saveChat, setSaveChat] = useState(true)
   const [picking, setPicking] = useState(false)
   const [error, setError] = useState('')
-  useEffect(() => {
-    const element = dialog.current
-    element?.showModal()
-    return () => {
-      element?.close()
-    }
-  }, [])
   async function pick() {
     setPicking(true)
     setError('')
@@ -174,35 +177,36 @@ export function StartSessionDialog({
       await start({
         project_root: folder,
         image_id: value.image_id,
-        model_alias: value.model_alias,
+        model_alias: modelGateway ? value.model_alias : undefined,
         policy_ref: value.policy_ref || undefined,
         fresh: value.fresh,
-        save_chat: saveChat,
+        save_chat: modelGateway && saveChat,
       })
     } catch {
       setError('Could not start a session. Check the project folder and runtime configuration.')
     }
   }
   return (
-    <dialog
-      ref={dialog}
-      className="desktop-settings start-session"
-      aria-labelledby="start-session-title"
-      onCancel={(event) => {
-        event.preventDefault()
-        if (!pending && !picking) close()
-      }}
-    >
-      <h2 id="start-session-title">Start a session</h2>
+    <>
       {error && <p role="alert">{error}</p>}
       <form className="settings-fields" onSubmit={(event) => void submit(event)}>
-        <ContainerFields value={value} options={options} change={setValue} />
+        <ContainerFields
+          value={value}
+          options={options}
+          change={setValue}
+          modelGateway={modelGateway}
+        />
         <div className="settings-folder">
           <span>Project folder</span>
           <output aria-label="Selected project folder">
             {folder || 'Select a project folder to start.'}
           </output>
-          <button type="button" disabled={picking || pending} onClick={() => void pick()}>
+          <button
+            type="button"
+            ref={folderButton}
+            disabled={picking || pending}
+            onClick={() => void pick()}
+          >
             Choose folder…
           </button>
         </div>
@@ -220,23 +224,71 @@ export function StartSessionDialog({
             </select>
           </label>
         )}
-        <label className="settings-check">
-          <input
-            type="checkbox"
-            checked={saveChat}
-            onChange={(event) => setSaveChat(event.target.checked)}
-          />
-          Save chat locally
-        </label>
+        {modelGateway && (
+          <label className="settings-check">
+            <input
+              type="checkbox"
+              checked={saveChat}
+              onChange={(event) => setSaveChat(event.target.checked)}
+            />
+            Save chat locally
+          </label>
+        )}
         <div className="settings-actions">
           <button type="submit" disabled={!folder || !value.image_id || pending || picking}>
             Start session
           </button>
-          <button type="button" disabled={pending || picking} onClick={close}>
-            Cancel
-          </button>
+          {close && (
+            <button type="button" disabled={pending || picking} onClick={close}>
+              Cancel
+            </button>
+          )}
         </div>
       </form>
+    </>
+  )
+}
+
+export function StartSessionDialog({
+  defaults,
+  options,
+  close,
+  start,
+  pending,
+}: {
+  defaults: Defaults
+  options: SessionOptions
+  close: () => void
+  start: (launch: SessionLaunch) => Promise<void>
+  pending: boolean
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current
+    element?.showModal()
+    return () => {
+      element?.close()
+    }
+  }, [])
+  return (
+    <dialog
+      ref={dialog}
+      className="desktop-settings start-session"
+      aria-labelledby="start-session-title"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (!pending) close()
+      }}
+    >
+      <h2 id="start-session-title">Start a session</h2>
+      <SessionLaunchForm
+        defaults={defaults}
+        options={options}
+        close={close}
+        start={start}
+        pending={pending}
+        modelGateway
+      />
     </dialog>
   )
 }

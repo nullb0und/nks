@@ -10,6 +10,8 @@ use tauri_plugin_shell::{
 use tokio::sync::{Mutex, oneshot};
 use zeroize::Zeroizing;
 
+use crate::DesktopFeatures;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Ready {
     pub port: u16,
@@ -61,16 +63,26 @@ pub(crate) async fn endpoint(supervisor: &Supervisor) -> Option<SupervisorInfo> 
 pub(crate) async fn start_supervisor(
     app: AppHandle,
     supervisor: State<'_, Supervisor>,
+    features: State<'_, DesktopFeatures>,
 ) -> Result<SupervisorInfo, &'static str> {
     let state = supervisor.inner().clone();
     let mut running = state.lock().await;
     if let Some(process) = running.as_ref() {
         return Ok(process.info.clone());
     }
-    let command = app
+    let mut command = app
         .shell()
         .sidecar("supervisor")
-        .map_err(|_| "Supervisor binary is missing")?;
+        .map_err(|_| "Supervisor binary is missing")?
+        .env(
+            "SAW_MODEL_GATEWAY",
+            if features.model_gateway { "1" } else { "0" },
+        );
+    if !features.model_gateway {
+        command = command.env("SAW_RUNTIME_MODE", "executor");
+    } else if std::env::var_os("SAW_RUNTIME_MODE").is_none() {
+        command = command.env("SAW_RUNTIME_MODE", "gateway-agent");
+    }
     let (mut events, child) = command
         .set_process_group(true)
         .spawn()

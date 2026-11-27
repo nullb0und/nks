@@ -1,4 +1,5 @@
 import { eventTypes, type AuditRecord, type EventPage } from './types'
+import { clientLabel } from '../uiState'
 
 export const MAX_RECENT = 50_000
 export const STORAGE_KEY = 'saw.live-feed.filters'
@@ -31,7 +32,7 @@ export function object(value: unknown): Record<string, unknown> {
 }
 
 function targetFor(event: Record<string, unknown>): string {
-  const { command, path, destination, host, port, syscall, model_alias } = {
+  const { command, path, destination, host, port, syscall, model_alias, tool } = {
     ...event,
     ...object(event.payload),
   }
@@ -40,7 +41,7 @@ function targetFor(event: Record<string, unknown>): string {
     return `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`
   }
   return (
-    [command, path, destination, syscall, model_alias].map(string).find(Boolean) ||
+    [command, path, destination, syscall, model_alias, tool].map(string).find(Boolean) ||
     string(event.type)
   )
 }
@@ -56,6 +57,8 @@ export function describeRow(record: AuditRecord) {
   const source = string(event.source)
   const verdict = decision === true ? 'allowed' : decision === false ? 'denied' : ''
   const type = eventTypes[record.category] ?? eventTypes.other
+  const identity = object(event.client ?? object(event.payload).client ?? event.mcp_client)
+  const client = clientLabel(identity.name, identity.version)
   return {
     ...record,
     time: Date.parse(record.ts),
@@ -64,8 +67,9 @@ export function describeRow(record: AuditRecord) {
     verdict,
     rule,
     source,
+    client,
     latency: typeof event.latency_ms === 'number' ? event.latency_ms : undefined,
-    search: [type, target, verdict, rule, source, event.type, event.request_id]
+    search: [type, target, verdict, rule, source, client, event.type, event.request_id]
       .map(string)
       .join('\n')
       .toLocaleLowerCase(),

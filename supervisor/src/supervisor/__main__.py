@@ -144,7 +144,9 @@ def main() -> None:
                     ),
                     dev_token=os.environ.pop("SAW_MODEL_DEV_TOKEN", None),
                 )
-                if os.environ.get("SAW_MODEL_GATEWAY_URL") and not args.runtime_mock
+                if os.environ.get("SAW_MODEL_GATEWAY", "1") in {"1", "true"}
+                and os.environ.get("SAW_MODEL_GATEWAY_URL")
+                and not args.runtime_mock
                 else None
             ),
         )

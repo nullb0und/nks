@@ -15,7 +15,21 @@ export interface Session {
   state: SessionState
   created_at: string
   updated_at: string
-  runtime_port: number | null
+  runtime_port?: number | null
+  project_root?: string | null
+}
+
+export interface ClaudeClient {
+  name: 'claude-desktop' | 'claude-code' | 'other'
+  version: string
+}
+
+export interface McpStatus {
+  client: ClaudeClient | null
+  last_call: { client: ClaudeClient; at: string } | null
+  no_session_call_at: string | null
+  session: Session | null
+  task_summary: string | null
 }
 
 export type ChatRow = { id: string; text: string; seq?: number } & (
@@ -92,6 +106,10 @@ export class SupervisorApiClient {
 
   listSessions(): Promise<Session[]> {
     return this.request<Session[]>('/sessions')
+  }
+
+  mcpStatus(signal?: AbortSignal): Promise<McpStatus> {
+    return this.request('/mcp-status', { signal })
   }
 
   eventSessions(signal?: AbortSignal): Promise<Session[]> {

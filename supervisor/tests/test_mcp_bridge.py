@@ -136,10 +136,19 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 ).status_code == 401
                 result = await mcp.call_tool("session_info")
                 assert result.model_dump(exclude_none=True) == fixed_error("no_active_session")
-                assert (await http.get("/mcp-status", headers=CONTROL)).json() == {
-                    "client": TEST_CLIENT.model_dump()
-                }
+                status = (await http.get("/mcp-status", headers=CONTROL)).json()
+                assert status["client"] == status["last_call"]["client"] == TEST_CLIENT.model_dump()
+                assert status["session"] is None and status["task_summary"] is None
+                assert status["no_session_call_at"] == status["last_call"]["at"]
                 sid = await start(http)
+                status = (await http.get("/mcp-status", headers=CONTROL)).json()
+                assert status["session"]["id"] == sid and status["no_session_call_at"] is None
+                summary = "Update README; password=fixture-private"
+                result = await mcp.call_tool("begin_task", {"summary": summary})
+                assert result.structuredContent == {"recorded": True}
+                status = (await http.get("/mcp-status", headers=CONTROL)).json()
+                assert status["task_summary"] == "Update README; [REDACTED]"
+                assert status["last_call"]["client"] == TEST_CLIENT.model_dump()
                 version_mismatch = await http.post(
                     "/mcp/tools/session_info",
                     headers={**scope, BRIDGE_VERSION_HEADER: "99.0.0"},
@@ -164,6 +173,14 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 audit = tmp_path / "sessions" / sid / "audit.jsonl"
                 header = json.loads(audit.read_bytes().splitlines()[0])["event"]
                 assert header["mcp_client"] == TEST_CLIENT.model_dump()
+                feed = (await http.get(f"/session/{sid}/events", headers=CONTROL)).json()
+                calls = [row for row in feed["events"] if row["category"] == "mcp"]
+                assert [row["event"]["tool"] for row in calls] == ["begin_task", "session_info"]
+                assert all(row["event"]["client"] == TEST_CLIENT.model_dump() for row in calls)
+                assert calls[0]["event"]["task_summary"] == "Update README; [REDACTED]"
+                assert "fixture-private" not in audit.read_text(encoding="utf-8")
+                stopped = (await http.get("/mcp-status", headers=CONTROL)).json()
+                assert stopped["session"] is None and stopped["task_summary"] is None
             assert not endpoint_path(tmp_path).exists()
             async with running(tmp_path) as (http, second):
                 assert second.token != first.token

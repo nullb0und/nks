@@ -69,6 +69,30 @@ function setup(load: (query: EventQuery) => EventPage | Promise<EventPage>) {
   return { api, ...render(<LiveFeed api={api} />) }
 }
 
+it('shows the active task and the client of an MCP call', async () => {
+  const audit = event(0, {
+    category: 'mcp',
+    event: {
+      type: 'mcp.call',
+      tool: 'begin_task',
+      client: { name: 'claude-desktop', version: '1.2.3' },
+      task_summary: 'Review the README',
+    },
+  })
+  const api = {
+    events: vi.fn(async () => page([audit])),
+    eventSessions: vi.fn(),
+    eventDetails: vi.fn(),
+  }
+  render(<LiveFeed api={api} activeSessionId={session.id} taskSummary="Review the README" />)
+  expect(screen.getByText('Review the README')).toBeTruthy()
+  expect(screen.getByRole('columnheader', { name: 'Client' })).toBeTruthy()
+  const row = await screen.findByRole('row', { name: /begin_task/ })
+  expect(within(row).getByText('Claude Desktop 1.2.3')).toBeTruthy()
+  expect(api.events).toHaveBeenCalledWith(session.id, {}, expect.any(AbortSignal))
+  expect(api.eventSessions).not.toHaveBeenCalled()
+})
+
 beforeEach(() => {
   localStorage.clear()
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(420)

@@ -148,7 +148,7 @@
 
 .feed-table {
   width: 100%;
-  min-width: 605px;
+  min-width: 727px;
   table-layout: fixed;
   display: grid;
   font-size: 11px;
@@ -168,7 +168,7 @@
 
 .feed-table tr {
   display: grid;
-  grid-template-columns: 72px 81px minmax(108px, 1fr) 66px 59px minmax(85px, 0.42fr) 66px;
+  grid-template-columns: 65px 74px minmax(108px, 1fr) 118px 66px 56px minmax(81px, 0.42fr) 66px;
   align-items: center;
   gap: 6px;
   padding: 0 10px;
