@@ -78,7 +78,12 @@ class Executor:
             await peer.websocket.send_json(message)
 
     async def approved(
-        self, session_id: UUID, kind: str, arguments: dict[str, Any]
+        self,
+        session_id: UUID,
+        kind: str,
+        arguments: dict[str, Any],
+        *,
+        on_request_id: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Dispatch after the caller has approved this exact operation and session."""
         if kind not in KINDS or "request_id" in arguments:
@@ -98,6 +103,8 @@ class Executor:
         call = _Call(kind, asyncio.get_running_loop().create_future())
         peer.calls[request_id] = call
         try:
+            if on_request_id is not None:
+                on_request_id(request_id)
             await self._send(peer, session_id, kind, {**arguments, "request_id": request_id})
             timeout = arguments["timeout_s"] + 2 if kind == "exec.run" else 10
             async with asyncio.timeout(timeout):

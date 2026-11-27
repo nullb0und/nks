@@ -45,3 +45,12 @@ def normalize_path(value: str, platform: Platform, cwd: str | None = None) -> st
 
 def within_roots(path: str, roots: tuple[str, ...]) -> bool:
     return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def is_protected_workspace_write(path: str) -> bool:
+    if not path.startswith("/"):
+        return False
+    try:
+        return within_roots(normalize_path(path, "posix"), ("/workspace/.sa",))
+    except ValueError:
+        return False

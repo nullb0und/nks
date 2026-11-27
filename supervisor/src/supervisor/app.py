@@ -52,6 +52,7 @@ from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
 from supervisor.file_changes import ChangeDenied, read_diff, restore_backup
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
 from supervisor.mcp_supervisor import McpService, McpToolHandler, mcp_router
+from supervisor.mcp_tools import DECLINED_TOOLS, build_mcp_handlers
 from supervisor.model_proxy import ModelProxy
 from supervisor.model_proxy.protocol import ProxyError, normalize
 from supervisor.policy import (
@@ -81,6 +82,7 @@ from supervisor.sessions import (
     SessionConflict,
     SessionManager,
     SessionNotFound,
+    SessionState,
 )
 
 security_log = logging.getLogger("supervisor.security")
@@ -275,8 +277,59 @@ def create_app(
             return False
         return True
 
-    mcp = McpService(manager, audit_event, mcp_handlers) if mcp_token is not None else None
     executor = Executor(manager, audit_event)
+    unbound_mcp_audit: AuditWriter | None = None
+
+    async def audit_mcp_attempt(session_id: UUID | None, event: dict[str, Any]) -> bool:
+        nonlocal unbound_mcp_audit
+        writer = audits.get(session_id) if session_id is not None else None
+        if writer is not None:
+            try:
+                await writer.record_durable(event, request_handler.timeout)
+                return True
+            except Exception as error:
+                security_log.error("mcp.audit_failed error_type=%s", type(error).__name__)
+        if audit_root is not None:
+            # Calls made without a live writer cannot append to a sealed session log.
+            try:
+                if unbound_mcp_audit is None:
+                    unbound_mcp_audit = await AuditWriter.open(
+                        audit_root / "mcp", uuid4(), started_at=datetime.now(UTC).isoformat()
+                    )
+                await unbound_mcp_audit.record_durable(
+                    {**event, "session_id": str(session_id) if session_id is not None else None},
+                    request_handler.timeout,
+                )
+                return writer is None and session_id is None
+            except Exception as error:
+                security_log.error("mcp.audit_failed error_type=%s", type(error).__name__)
+        return False
+
+    def mcp_snapshot(session_id: UUID) -> PolicySnapshot | None:
+        holder = policy_holders.get(session_id)
+        return holder.get() if holder is not None else None
+
+    mcp = None
+    if mcp_token is not None:
+        handlers = build_mcp_handlers(
+            request_handler,
+            executor,
+            mcp_snapshot,
+            audits.get,
+            audit_mcp_attempt,
+            lambda session_id: manager.get(session_id).state == SessionState.RUNNING,
+        )
+        mcp = McpService(
+            manager,
+            audit_event,
+            {**(mcp_handlers or {}), **handlers},
+            audit_attempt=audit_mcp_attempt,
+            declined_tools=DECLINED_TOOLS,
+        )
+
+    async def close_mcp(session_id: UUID | None = None) -> None:
+        if mcp is not None:
+            await asyncio.gather(*mcp.close(session_id), return_exceptions=True)
 
     async def finish_audit(session_id: UUID, action: str) -> None:
         writer = audits.get(session_id)
@@ -490,8 +543,7 @@ def create_app(
                 if memory is not None:
                     memory.close()
             async with gate:
-                if mcp is not None:
-                    mcp.close()
+                await close_mcp()
                 manager.shutdown()
                 pending = [channel for group in channels.values() for channel in group]
                 channels.clear()
@@ -525,6 +577,8 @@ def create_app(
             for result in results:
                 if isinstance(result, BaseException):
                     security_log.error("audit.close_failed")
+            if unbound_mcp_audit is not None:
+                await unbound_mcp_audit.close()
 
     app = FastAPI(
         title="Sandboxed Agent Workbench supervisor", version=__version__, lifespan=lifespan
@@ -587,8 +641,7 @@ def create_app(
 
         @app.post("/supervisor/shutdown", dependencies=[Depends(require_control)], status_code=204)
         async def shutdown_supervisor() -> Response:
-            if mcp is not None:
-                mcp.close()
+            await close_mcp()
             request_shutdown()
             return Response(status_code=204)
 
@@ -1046,8 +1099,7 @@ def create_app(
                 already_running = managed_proxy and manager.get(session_id).state == "running"
                 session = manager.transition(session_id, "stop" if stopping else action)
                 if stopping:
-                    if mcp is not None:
-                        mcp.close(session_id)
+                    await close_mcp(session_id)
                     file_brokers.pop(session_id, None)
                 if action == "pause" and (chat := chats.get(session_id)) is not None and chat.turn:
                     await cancel_turn(session_id)
@@ -1072,8 +1124,7 @@ def create_app(
                         await asyncio.to_thread(docker_manager.start, container_id)
                     except DockerFailure:
                         manager.transition(session_id, "stop")
-                        if mcp is not None:
-                            mcp.close(session_id)
+                        await close_mcp(session_id)
                         file_brokers.pop(session_id, None)
                         listener = listeners.pop(session_id, None)
                         relay_authorities.pop(session_id, None)

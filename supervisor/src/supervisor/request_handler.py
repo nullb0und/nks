@@ -3,15 +3,21 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
+from functools import lru_cache
 from time import monotonic
 from typing import Any, Protocol, runtime_checkable
+from uuid import UUID
 
 from supervisor.file_broker import FILE_REQUESTS, FileAccess, FileBroker
+from supervisor.mcp_types import WriteFileArguments, WriteFileResult
 from supervisor.metrics import RequestMetrics
-from supervisor.policy import Decision, PolicySnapshot
+from supervisor.policy import Decision, PolicyEvent, PolicySet, PolicySnapshot, Rule
 from supervisor.policy.adapter import events_from_message
+from supervisor.policy.models import PathMatch
+from supervisor.policy.paths import is_protected_workspace_write, normalize_path
 from supervisor.project_paths import ProjectConflict, ProjectLocked
 from supervisor.script_scanner import scan_script
 
@@ -27,6 +33,62 @@ class AuditSink(Protocol):
 @runtime_checkable
 class DurableAuditSink(AuditSink, Protocol):
     async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None: ...
+
+
+@dataclass(frozen=True)
+class McpAudit:
+    tool: str
+    request_id: UUID | None
+    client: str
+    started: float
+
+    def event(self, kind: str, outcome: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "type": kind,
+            "tool": self.tool,
+            "request_id": str(self.request_id) if self.request_id is not None else None,
+            "client": self.client,
+            "arguments": {},
+            "decision": "declined",
+            "outcome": outcome,
+            "latency_ms": (monotonic() - self.started) * 1000,
+            **fields,
+        }
+
+
+def mcp_audit_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Project validated write and stub arguments without content or report codes."""
+    metadata: dict[str, Any] = {}
+    for key in ("path", "from_workspace", "version"):
+        if isinstance(value := arguments.get(key), str):
+            metadata[key] = normalize_path(value, "posix") if value.startswith("/") else value
+    if isinstance(content := arguments.get("content"), str):
+        encoded = content.encode("utf-8")
+        metadata.update(
+            content_sha256=hashlib.sha256(encoded).hexdigest(), content_bytes=len(encoded)
+        )
+    return metadata
+
+
+def _matched_rule_ids(decision: Decision) -> list[str]:
+    return list(
+        dict.fromkeys(
+            ([decision.rule_id] if decision.rule_id else [])
+            + [hit.removeprefix("matched:") for hit in decision.trace if hit.startswith("matched:")]
+        )
+    )
+
+
+@lru_cache(maxsize=16)
+def _workspace_write_policy(rules: tuple[Rule, ...]) -> PolicySet:
+    guest_rules = []
+    for rule in rules:
+        match = rule.match
+        if isinstance(match, PathMatch) and match.kind in {"path", "file_write"}:
+            # Preserve case for the Linux guest even when the policy was loaded on Windows.
+            guest_match = match.model_copy(update={"glob": match.glob.replace("\\", "/")})
+            guest_rules.append(rule.model_copy(update={"match": guest_match}))
+    return PolicySet(rules=tuple(guest_rules), permitted_roots=("/workspace",))
 
 
 class RequestHandler:
@@ -46,6 +108,20 @@ class RequestHandler:
         self._seen: dict[str, set[str]] = {}
         self._locked_sessions: set[str] = set()
         self._lock = asyncio.Lock()
+
+    async def _claim(self, session_id: str, request_id: str) -> bool:
+        async with self._lock:
+            seen = self._seen.setdefault(session_id, set())
+            if request_id in seen:
+                with suppress(Exception):
+                    self._metrics.record_duplicate()
+                return False
+            if session_id in self._locked_sessions or len(seen) >= self.capacity:
+                # Keep the session locked until teardown, without evicting IDs.
+                self._locked_sessions.add(session_id)
+                return False
+            seen.add(request_id)
+            return True
 
     async def handle(
         self,
@@ -68,18 +144,8 @@ class RequestHandler:
         if not isinstance(request_id, str) or not request_id:
             log.warning("request_ignored reason=invalid_id session=%s", session_id)
             return None
-        async with self._lock:
-            seen = self._seen.setdefault(session_id, set())
-            if request_id in seen:
-                with suppress(Exception):
-                    self._metrics.record_duplicate()
-                return None
-            if session_id in self._locked_sessions or len(seen) >= self.capacity:
-                self._locked_sessions.add(session_id)
-                # Do not emit an unaudited verdict or evict IDs to make room.
-                # Silence is a runtime deny; this session stays locked until teardown.
-                return None
-            seen.add(request_id)
+        if not await self._claim(session_id, request_id):
+            return None
 
         started = monotonic()
         decision = Decision(allow=False, source="default")
@@ -190,16 +256,7 @@ class RequestHandler:
             "event_type": kind if isinstance(kind, str) else "unknown",
             "allow": allow,
             "source": decision.source,
-            "rule_ids": list(
-                dict.fromkeys(
-                    ([decision.rule_id] if decision.rule_id else [])
-                    + [
-                        item.removeprefix("matched:")
-                        for item in decision.trace
-                        if item.startswith("matched:")
-                    ]
-                )
-            ),
+            "rule_ids": _matched_rule_ids(decision),
             "latency_ms": latency_ms,
             "policy_hash": snapshot.policy_hash if snapshot is not None else None,
             "payload": record_payload,
@@ -229,6 +286,13 @@ class RequestHandler:
         # UI data to the final result; an AuditWriter exception means no record
         # was accepted, so there is no persisted allow/deny mismatch.
         record["allow"] = allow
+        await self._publish_decision(record, allow, started)
+        reply = {"id": request_id, "allow": allow}
+        if allow and file_access is not None and file_access.result is not None:
+            return {**reply, "result": file_access.result}
+        return reply
+
+    async def _publish_decision(self, record: dict[str, Any], allow: bool, started: float) -> None:
         try:
             remaining = self.timeout - (monotonic() - started)
             if remaining > 0:
@@ -237,10 +301,108 @@ class RequestHandler:
             log.warning("request_event_publish_failed")
         with suppress(Exception):
             self._metrics.record_decision(allow, (monotonic() - started) * 1000)
-        reply = {"id": request_id, "allow": allow}
-        if allow and file_access is not None and file_access.result is not None:
-            return {**reply, "result": file_access.result}
-        return reply
+
+    async def handle_mcp_write(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: WriteFileArguments,
+        snapshot: PolicySnapshot | None,
+        *,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        dispatch: Callable[[WriteFileArguments, Callable[[str], None]], Awaitable[dict[str, Any]]],
+    ) -> WriteFileResult | None:
+        """Authorize a validated container write and record its execution outcome."""
+        started = monotonic()
+        path = normalize_path(arguments["path"], "posix")
+        content = arguments["content"]
+        metadata = mcp_audit_arguments(arguments)
+        outcome = "policy_denied"
+        result: WriteFileResult | None = None
+        operation_id: str | None = None
+        rule_id: str | None = None
+        authorized = False
+
+        def correlate(value: str) -> None:
+            nonlocal operation_id
+            operation_id = value
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                if not await self._claim(session_id, str(call.request_id)):
+                    outcome = "request_ignored"
+                elif is_protected_workspace_write(path):
+                    outcome = "protected_path"
+                elif not still_running():
+                    outcome = "inactive_session"
+                elif snapshot is None:
+                    outcome = "policy_unavailable"
+                else:
+                    event = PolicyEvent(kind="file_write", path=path)
+
+                    def evaluate() -> Decision:
+                        return _workspace_write_policy(snapshot.policy_set.rules).evaluate_all(
+                            (event,)
+                        )
+
+                    decision = await asyncio.to_thread(evaluate)
+                    rule_id = next(iter(_matched_rule_ids(decision)), None)
+                    if decision.allow:
+                        outcome = "inactive_session"
+                        if still_running():
+                            outcome = "authorization_audit_failed"
+                        if outcome == "authorization_audit_failed" and audit_writer is not None:
+                            authorization = call.event(
+                                "mcp.authorized",
+                                "authorized",
+                                arguments=metadata,
+                                decision="allowed",
+                                rule_id=rule_id,
+                            )
+                            await audit_writer.record_durable(
+                                authorization, self.timeout - (monotonic() - started)
+                            )
+                            authorized = True
+                            outcome = "inactive_session"
+            if authorized and still_running():
+                outcome = "executor_failure"
+                reply = await dispatch({"path": path, "content": content}, correlate)
+                count = reply.get("bytes_written")
+                if (
+                    reply.get("type") == "fs.write.result"
+                    and type(count) is int
+                    and count == metadata["content_bytes"]
+                ):
+                    outcome = "inactive_session"
+                    if still_running():
+                        outcome = "completed"
+                        result = {"bytes_written": count}
+        except TimeoutError:
+            if outcome != "authorization_audit_failed":
+                outcome = "timeout"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as error:
+            log.warning("mcp_write_failed error_type=%s", type(error).__name__)
+        finally:
+            record = call.event(
+                "mcp.completed",
+                outcome,
+                arguments=metadata,
+                decision="allowed" if result is not None else "declined",
+                allow=result is not None,
+                rule_id=rule_id,
+                executor_request_id=operation_id,
+            )
+            recorded = await audit_completion(record)
+            if not recorded:
+                result = None
+                record["allow"] = False
+            await self._publish_decision(record, result is not None, started)
+        return result if still_running() else None
 
     @staticmethod
     async def _file_result(
