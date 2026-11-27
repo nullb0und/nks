@@ -45,14 +45,24 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
     let out = env::var("OUT_DIR").unwrap();
     let mut bundled = Vec::new();
-    for directory in [&root, &root.join("v2"), &root.join("v3"), &root.join("v4")] {
+    for directory in [
+        &root,
+        &root.join("v2"),
+        &root.join("v3"),
+        &root.join("v4"),
+        &root.join("v5"),
+    ] {
         let mut paths: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
         paths.sort();
         for path in paths {
-            if path.extension().and_then(|v| v.to_str()) == Some("json") {
+            if path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|name| name.ends_with(".schema.json"))
+            {
                 println!("cargo:rerun-if-changed={}", path.display());
                 let value: Value =
                     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();

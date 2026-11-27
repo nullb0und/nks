@@ -26,7 +26,8 @@ environment. Keep secrets out of CLI arguments, URLs and mounted directories.
 | `SAW_MODEL_ALIAS` | Gateway-configured alias, default `claude-default` |
 | `SAW_MODEL_DEV_TOKEN` | Optional SA-18 user access token, consumed from the host environment at startup |
 
-Start `uv run saw-supervisor --runtime-dir <runtime-directory> --state-dir <private-state-directory>`.
+Build `sa-agent` with `--features gateway-agent` for this runtime path.
+Start `uv run saw-supervisor --runtime-mode gateway-agent --runtime-dir <runtime-directory> --state-dir <private-state-directory>`.
 The READY record provides the UI control credential and port. Configure gateway
 auth and provider secrets separately following [gateway-auth.md](gateway-auth.md)
 and [gateway-claude.md](gateway-claude.md). The supervisor has no provider SDK or

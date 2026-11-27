@@ -218,6 +218,7 @@ class ContainerConfig:
     workspace: str | None = None
     capabilities: tuple[str, ...] = ()
     project_read: bool = False
+    executor: bool = False
 
     def validate(self) -> None:
         invalid = DockerFailure(DockerCode.INVALID_CONFIG, "create")
@@ -337,6 +338,7 @@ class RuntimeLaunch:
     egress_image: str | None = None
     expected_image_id: str | None = None
     desktop_proxy: bool = False
+    executor: bool = False
 
 
 class DockerManager:
@@ -1143,23 +1145,34 @@ class DockerManager:
                         "bind": "/run/sa/channel.sock",
                         "mode": "ro",
                     }
+                runtime_uid = 0 if cfg.executor else 10001
+                capabilities = cfg.capabilities
+                if cfg.executor:
+                    capabilities = (*capabilities, "SETUID", "SETGID", "KILL")
+                tmpfs = {
+                    "/tmp": "size=64m,mode=1777,nosuid,nodev",
+                    "/run/sa": (
+                        f"size=1m,mode=0700,uid={runtime_uid},gid={runtime_uid},nosuid,nodev,noexec"
+                    ),
+                }
+                if cfg.executor:
+                    # The nested mount prevents workload UID 10001 from moving
+                    # the protected directory even though it owns /workspace.
+                    tmpfs["/workspace/.sa"] = "size=200m,mode=0755,uid=0,gid=0,nosuid,nodev,noexec"
                 create_args = dict(
                     command=[],
                     entrypoint=["/opt/sa/runtime/agent", "--config", "/run/sa/config.json"],
                     name=f"sa-{cfg.session_id.hex[:16]}",
                     labels=labels,
-                    user="10001:10001",
-                    **capability_args(cfg.capabilities),
+                    user=f"{runtime_uid}:{runtime_uid}",
+                    **capability_args(capabilities),
                     security_opt=["no-new-privileges:true"],
                     pids_limit=256,
                     mem_limit=cfg.mem_limit,
                     memswap_limit=cfg.mem_limit,
                     nano_cpus=cfg.nano_cpus,
                     ulimits=[Ulimit(name="nofile", soft=cfg.open_files, hard=cfg.open_files)],
-                    tmpfs={
-                        "/tmp": "size=64m,mode=1777,nosuid,nodev",
-                        "/run/sa": "size=1m,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec",
-                    },
+                    tmpfs=tmpfs,
                     privileged=False,
                     read_only=False if created or cfg.project_read else cfg.read_only,
                     network_mode=cfg.network,
@@ -1190,7 +1203,10 @@ class DockerManager:
                     staging_args["read_only"] = False
                     staging_args.pop("mounts", None)
                     container = self._new_agent(cfg.image, staging_args, session, staging=True)
-                    self._credential_ownership(container, directory)
+                    if cfg.executor:
+                        self._credential_ownership(container, directory, uid=runtime_uid)
+                    else:
+                        self._credential_ownership(container, directory)
                     container.remove(force=True)
                     container = None
                     if session is not None:
@@ -1293,13 +1309,13 @@ class DockerManager:
         session.agent_network_id = None if staging else session.network_id
         return self.client.containers.get(session.agent_id)
 
-    def _credential_ownership(self, container: Any, directory: Path) -> None:
+    def _credential_ownership(self, container: Any, directory: Path, *, uid: int = 10001) -> None:
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tar:
             for name in ("token", "config.json"):
                 data = (directory / name).read_bytes()
                 entry = tarfile.TarInfo(name)
-                entry.uid, entry.gid, entry.mode, entry.size = 10001, 10001, 0o600, len(data)
+                entry.uid, entry.gid, entry.mode, entry.size = uid, uid, 0o600, len(data)
                 tar.addfile(entry, io.BytesIO(data))
         if not container.put_archive("/sa-secrets", archive.getvalue()):
             raise DockerFailure(DockerCode.OPERATION_FAILED, "credentials")

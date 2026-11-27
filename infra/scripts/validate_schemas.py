@@ -42,7 +42,7 @@ def load_validators(schema_dir: Path = SCHEMA_DIR) -> dict[str, Draft202012Valid
         relative = path.relative_to(schema_dir).as_posix()
         expected_id = (
             BASE_URI.removesuffix("v1/") + relative
-            if relative.startswith(("v2/", "v3/", "v4/"))
+            if relative.startswith(("v2/", "v3/", "v4/", "v5/"))
             else BASE_URI + relative
         )
         if schema.get("$id") != expected_id:
@@ -83,7 +83,7 @@ def main() -> int:
                 prefix = path.relative_to(SCHEMA_DIR).parts[0]
                 key = (
                     f"{prefix}/message.schema.json"
-                    if prefix in {"v2", "v3", "v4"}
+                    if prefix in {"v2", "v3", "v4", "v5"}
                     else "message.schema.json"
                 )
                 validators[key].validate(instance)

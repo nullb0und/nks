@@ -179,7 +179,8 @@ Run the real probes only against the labelled test containers:
 ```sh
 bash infra/dev/build-images.sh
 bash infra/dev/build-catalog.sh
-SA_AGENT_BINARY="$PWD/runtime/target/x86_64-unknown-linux-musl/release/sa-agent" \
+SA_EXECUTOR_BINARY="/absolute/path/to/default/static/sa-agent" \
+SA_AGENT_BINARY="/absolute/path/to/static/sa-agent-built-with-gateway-agent" \
   uv run pytest tests/harness tests/e2e -m docker
 ```
 

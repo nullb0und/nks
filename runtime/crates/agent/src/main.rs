@@ -1,12 +1,17 @@
+#[cfg(feature = "gateway-agent")]
 use sa_agent_core::Outcome;
-use sa_channel::{Client, Config};
+use sa_channel::{Config, Credentials};
 use serde_json::json;
 use std::{path::Path, process::ExitCode};
+
+#[cfg(all(target_os = "linux", not(feature = "gateway-agent")))]
+mod executor;
 
 fn log(event: &str) {
     println!("{}", json!({"component":"agent-runtime","event":event}));
 }
 
+#[cfg(any(target_os = "linux", feature = "gateway-agent"))]
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -48,7 +53,12 @@ async fn main() -> ExitCode {
         }
     };
     log("runtime_start");
-    let (channel, actor) = Client::start(config, credentials);
+    run(config, credentials).await
+}
+
+#[cfg(feature = "gateway-agent")]
+async fn run(config: Config, credentials: Credentials) -> ExitCode {
+    let (channel, actor) = sa_channel::Client::start(config, credentials);
     let registry = sa_tools::Registry::with_channel(std::sync::Arc::new(channel.clone()));
     let result = tokio::select! {
         result = sa_agent_core::run_session(&channel, &registry) => result,
@@ -74,4 +84,25 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "gateway-agent")))]
+async fn run(config: Config, credentials: Credentials) -> ExitCode {
+    let result = tokio::select! {
+        result = executor::run(config, credentials) => result,
+        _ = shutdown_signal() => Ok(()),
+    };
+    if result.is_ok() {
+        log("session_stopped");
+        ExitCode::SUCCESS
+    } else {
+        log("runtime_fail_closed");
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(not(any(target_os = "linux", feature = "gateway-agent")))]
+async fn run(_: Config, _: Credentials) -> ExitCode {
+    log("runtime_fail_closed");
+    ExitCode::FAILURE
 }

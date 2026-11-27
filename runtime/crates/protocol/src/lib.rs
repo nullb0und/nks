@@ -28,8 +28,11 @@ pub mod task {
 
 pub const SUBPROTOCOL: &str = "sa.runtime.v4";
 pub const CHAT_SUBPROTOCOL: &str = "sa.runtime.v4.chat";
+pub const EXECUTOR_SUBPROTOCOL: &str = "sa.runtime.v5.executor";
 pub const VERSION: u8 = 4;
+pub const EXECUTOR_VERSION: u8 = 5;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024 + 4096;
+pub const EXECUTOR_MAX_BYTES: usize = 7 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,9 +46,21 @@ pub struct Message {
     pub payload: Value,
 }
 
-fn validator() -> &'static jsonschema::Validator {
+fn validator(version: u8) -> &'static jsonschema::Validator {
     static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
-    VALIDATOR.get_or_init(|| {
+    static EXECUTOR_VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
+    let (validator, id) = if version == EXECUTOR_VERSION {
+        (
+            &EXECUTOR_VALIDATOR,
+            "https://saw.example/schemas/v5/message.schema.json",
+        )
+    } else {
+        (
+            &VALIDATOR,
+            "https://saw.example/schemas/v4/message.schema.json",
+        )
+    };
+    validator.get_or_init(|| {
         let schemas: Vec<Value> =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schemas.json"))).unwrap();
         let mut options = jsonschema::options().should_validate_formats(true);
@@ -55,10 +70,7 @@ fn validator() -> &'static jsonschema::Validator {
                 jsonschema::Resource::from_contents(schema.clone()).unwrap(),
             );
         }
-        let root = schemas
-            .iter()
-            .find(|v| v["$id"] == "https://saw.example/schemas/v4/message.schema.json")
-            .unwrap();
+        let root = schemas.iter().find(|v| v["$id"] == id).unwrap();
         options
             .build(root)
             .expect("shared runtime schema must compile offline")
@@ -78,12 +90,31 @@ impl Message {
     }
 
     pub fn parse(text: &str, session: &str) -> Result<Self, &'static str> {
-        if text.len() > MAX_BYTES {
+        Self::parse_version(text, session, VERSION, MAX_BYTES)
+    }
+
+    pub fn executor(session: &str, kind: &str, payload: Value) -> Self {
+        let mut message = Self::new(session, kind, payload);
+        message.schema_version = EXECUTOR_VERSION;
+        message
+    }
+
+    pub fn parse_executor(text: &str, session: &str) -> Result<Self, &'static str> {
+        Self::parse_version(text, session, EXECUTOR_VERSION, EXECUTOR_MAX_BYTES)
+    }
+
+    fn parse_version(
+        text: &str,
+        session: &str,
+        version: u8,
+        limit: usize,
+    ) -> Result<Self, &'static str> {
+        if text.len() > limit {
             return Err("message_too_large");
         }
         let strict_json::Strict(value) =
             serde_json::from_str(text).map_err(|_| "invalid_message")?;
-        if !validator().is_valid(&value) {
+        if !validator(version).is_valid(&value) {
             return Err("invalid_message");
         }
         let message: Self = serde_json::from_value(value).map_err(|_| "invalid_message")?;
@@ -95,7 +126,11 @@ impl Message {
 
     pub fn encode(&self) -> Result<String, &'static str> {
         let text = serde_json::to_string(self).map_err(|_| "invalid_message")?;
-        Self::parse(&text, &self.session)?;
+        if self.schema_version == EXECUTOR_VERSION {
+            Self::parse_executor(&text, &self.session)?;
+        } else {
+            Self::parse(&text, &self.session)?;
+        }
         Ok(text)
     }
 }

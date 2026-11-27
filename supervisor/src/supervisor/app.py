@@ -47,6 +47,7 @@ from supervisor.egress_channel import EgressChannel, EgressChannelConfig, cleanu
 from supervisor.egress_contract import DESKTOP_HOST
 from supervisor.egress_restart import RestartBudget
 from supervisor.egress_spec import build_egress_spec
+from supervisor.executor import EXECUTOR_SUBPROTOCOL, EXECUTOR_VERSION, Executor
 from supervisor.file_broker import FILE_REQUESTS, FileBroker, FileLimits
 from supervisor.file_changes import ChangeDenied, read_diff, restore_backup
 from supervisor.listeners import MAX_MESSAGE_BYTES, SessionListener, expected_host
@@ -275,6 +276,7 @@ def create_app(
         return True
 
     mcp = McpService(manager, audit_event, mcp_handlers) if mcp_token is not None else None
+    executor = Executor(manager, audit_event)
 
     async def finish_audit(session_id: UUID, action: str) -> None:
         writer = audits.get(session_id)
@@ -529,6 +531,7 @@ def create_app(
     )
     app.state.policy_holders = policy_holders
     app.state.policy_reload_services = reload_services
+    app.state.executor = executor
     if egress_config is not None:
         app.state.egress_channels = egress_channels
     bearer = HTTPBearer(auto_error=False)
@@ -888,6 +891,7 @@ def create_app(
                         channel_socket=channel_socket,
                         network=runtime_launch.network,
                         project_read=project is not None and audit_root is not None,
+                        executor=runtime_launch.executor,
                     )
                     if managed_proxy:
                         image_digest = await asyncio.to_thread(
@@ -1088,6 +1092,8 @@ def create_app(
                 if action == "start" and mcp is not None:
                     mcp.start(session_id, session.updated_at)
                 pending = list(channels.pop(session_id, set())) if stopping else []
+                if stopping:
+                    await executor.stop(session_id)
                 connection = runtime.active.get(session_id)
                 if stopping and connection is not None:
                     with suppress(RuntimeError, OSError, WebSocketDisconnect, TimeoutError):
@@ -1171,7 +1177,7 @@ def create_app(
     @api.get("/{session_id}/runtime")
     async def runtime_stats(session_id: UUID) -> dict[str, Any]:
         manager.get(session_id)
-        return runtime.stats(session_id)
+        return executor.stats(session_id) or runtime.stats(session_id)
 
     @api.get("/{session_id}/chat")
     async def read_chat(
@@ -1371,9 +1377,12 @@ def create_app(
         scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
         offered = websocket.headers.get("sec-websocket-protocol", "")
         offered_protocols = [item.strip() for item in offered.split(",")]
+        executor_protocol = EXECUTOR_SUBPROTOCOL in offered_protocols
         chat_protocol = CHAT_SUBPROTOCOL in offered_protocols
         version = (
-            4
+            EXECUTOR_VERSION
+            if executor_protocol
+            else 4
             if chat_protocol or MODEL_SUBPROTOCOL in offered_protocols
             else 3
             if TOOLS_SUBPROTOCOL in offered_protocols
@@ -1395,6 +1404,10 @@ def create_app(
             or websocket.scope.get("query_string")
             or len(websocket.headers.getlist("authorization")) != 1
             or scheme.lower() != "bearer"
+            or executor_protocol
+            and offered_protocols != [EXECUTOR_SUBPROTOCOL]
+            or runtime_launch is not None
+            and executor_protocol != runtime_launch.executor
         ):
             reject(session_id, "invalid_handshake")
             await websocket.close(code=1008)
@@ -1409,7 +1422,9 @@ def create_app(
                 await websocket.close(code=1008)
                 return
             await websocket.accept(
-                subprotocol=CHAT_SUBPROTOCOL
+                subprotocol=EXECUTOR_SUBPROTOCOL
+                if executor_protocol
+                else CHAT_SUBPROTOCOL
                 if chat_protocol
                 else MODEL_SUBPROTOCOL
                 if version == 4
@@ -1418,7 +1433,9 @@ def create_app(
                 else (SUBPROTOCOL if managed_runtime else None)
             )
             channels.setdefault(session_id, set()).add(websocket)
-            if managed_runtime:
+            if executor_protocol:
+                executor.attach(session_id, websocket)
+            elif managed_runtime:
                 runtime.active[session_id] = RuntimeConnection(
                     websocket, version=version, chat=chat_protocol
                 )
@@ -1429,6 +1446,27 @@ def create_app(
             if name.lower() != b"authorization"
         ]
         del token
+
+        if executor_protocol:
+
+            def decode_executor(raw: str) -> dict[str, Any]:
+                result: dict[str, Any] = json.loads(
+                    raw,
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                    parse_float=_finite_float,
+                )
+                return result
+
+            try:
+                await executor.receive(session_id, websocket, credential_hash, decode_executor)
+            finally:
+                async with gate:
+                    if group := channels.get(session_id):
+                        group.discard(websocket)
+                        if not group:
+                            channels.pop(session_id, None)
+            return
 
         async def dispatch_runtime_tool(
             message: dict[str, Any], *, turn: Turn | None = None

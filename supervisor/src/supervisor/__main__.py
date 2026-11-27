@@ -61,6 +61,11 @@ def main() -> None:
     )
     parser.add_argument("--image-id", default="ubuntu-python")
     parser.add_argument(
+        "--runtime-mode",
+        choices=("executor", "gateway-agent"),
+        default=os.getenv("SAW_RUNTIME_MODE", "executor"),
+    )
+    parser.add_argument(
         "--egress-mode", choices=("off", "proxy"), default=os.getenv("SAW_EGRESS_MODE", "off")
     )
     parser.add_argument("--egress-image", default=os.getenv("SAW_EGRESS_IMAGE"))
@@ -69,6 +74,8 @@ def main() -> None:
         "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"
     )
     args = parser.parse_args()
+    if args.runtime_mode not in {"executor", "gateway-agent"}:
+        parser.error("SAW_RUNTIME_MODE must be executor or gateway-agent")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     if args.egress_mode not in {"off", "proxy"}:
@@ -115,6 +122,7 @@ def main() -> None:
                 egress_image=args.egress_image,
                 expected_image_id=args.egress_image_id,
                 desktop_proxy=sys.platform == "win32" and args.egress_mode == "proxy",
+                executor=args.runtime_mode == "executor",
             )
 
         def request_shutdown() -> None:

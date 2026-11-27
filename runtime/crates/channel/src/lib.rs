@@ -20,7 +20,9 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+mod executor;
 mod model_stream;
+pub use executor::ExecutorChannel;
 
 #[cfg(test)]
 mod tests;
@@ -285,6 +287,26 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Socket = WebSocketStream<Box<dyn Stream>>;
 
 async fn connect(config: &Config, credentials: &Credentials) -> Result<(Socket, bool), Error> {
+    let (socket, selected) = connect_protocol(
+        config,
+        credentials,
+        "sa.runtime.v4.chat, sa.runtime.v4",
+        MAX_BYTES,
+    )
+    .await?;
+    match selected.as_str() {
+        CHAT_SUBPROTOCOL => Ok((socket, true)),
+        SUBPROTOCOL => Ok((socket, false)),
+        _ => Err(Error::Protocol),
+    }
+}
+
+async fn connect_protocol(
+    config: &Config,
+    credentials: &Credentials,
+    offered: &'static str,
+    max_bytes: usize,
+) -> Result<(Socket, String), Error> {
     let mut request = config
         .channel_url
         .as_str()
@@ -295,7 +317,7 @@ async fn connect(config: &Config, credentials: &Credentials) -> Result<(Socket, 
     request.headers_mut().insert(header::AUTHORIZATION, auth);
     request.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static("sa.runtime.v4.chat, sa.runtime.v4"),
+        HeaderValue::from_static(offered),
     );
     let stream: Box<dyn Stream> = if let Some(path) = &config.socket_path {
         #[cfg(unix)]
@@ -323,8 +345,8 @@ async fn connect(config: &Config, credentials: &Credentials) -> Result<(Socket, 
         )
     };
     let ws_config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_BYTES))
-        .max_frame_size(Some(MAX_BYTES));
+        .max_message_size(Some(max_bytes))
+        .max_frame_size(Some(max_bytes));
     let (socket, response) = client_async_with_config(request, stream, Some(ws_config))
         .await
         .map_err(|error| match error {
@@ -338,12 +360,9 @@ async fn connect(config: &Config, credentials: &Credentials) -> Result<(Socket, 
     let selected = response
         .headers()
         .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok());
-    match selected {
-        Some(CHAT_SUBPROTOCOL) => Ok((socket, true)),
-        Some(SUBPROTOCOL) => Ok((socket, false)),
-        _ => Err(Error::Protocol),
-    }
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Error::Protocol)?;
+    Ok((socket, selected.to_owned()))
 }
 
 async fn send(socket: &mut Socket, message: &Message, deadline: Instant) -> Result<(), Error> {
