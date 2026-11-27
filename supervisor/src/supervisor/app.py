@@ -322,7 +322,15 @@ def create_app(
         mcp = McpService(
             manager,
             audit_event,
-            {**(mcp_handlers or {}), **handlers},
+            {
+                **(mcp_handlers or {}),
+                **handlers,
+                **{
+                    name: handler
+                    for name, handler in (mcp_handlers or {}).items()
+                    if name == "run_command"
+                },
+            },
             audit_attempt=audit_mcp_attempt,
             declined_tools=DECLINED_TOOLS,
         )

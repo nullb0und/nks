@@ -87,11 +87,23 @@ async def read_file(
     dispatch: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
     still_running: Callable[[], bool],
 ) -> tuple[ReadFileResult, dict[str, Any]]:
+    data = await collect_file(path, dispatch, still_running, cap=READ_SCAN_CAP)
+    return await asyncio.to_thread(_page, data, offset, limit)
+
+
+async def collect_file(
+    path: str,
+    dispatch: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    still_running: Callable[[], bool],
+    *,
+    cap: int,
+) -> bytes:
+    """Collect original bytes once under the existing file collection deadline."""
     buffer = bytearray()
     async with asyncio.timeout(READ_TIMEOUT):
         while still_running():
             position = len(buffer)
-            chunk_limit = min(READ_CHUNK_BYTES, READ_SCAN_CAP - position)
+            chunk_limit = min(READ_CHUNK_BYTES, cap - position)
             reply = await dispatch({"path": path, "offset": position, "limit": chunk_limit})
             content = reply.get("content")
             next_offset = reply.get("next_offset")
@@ -113,7 +125,7 @@ async def read_file(
                 raise ReadDeclined("incomplete_file")
             buffer.extend(chunk)
             if eof:
-                return await asyncio.to_thread(_page, bytes(buffer), offset, limit)
-            if len(buffer) >= READ_SCAN_CAP:
+                return bytes(buffer)
+            if len(buffer) >= cap:
                 raise ReadDeclined("scan_limit")
     raise ReadDeclined("inactive_session")

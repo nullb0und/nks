@@ -36,6 +36,8 @@ READ_RULE_ID = "distinct-container-read-rule"
 HOST_READ_RULE_ID = "distinct-broker-copy-read-rule"
 PROTECTED_READ_RULE_ID = "broad-protected-read-fixture"
 BLOCKED_LOG_RULE_ID = "distinct-command-log-deny-rule"
+EXEC_RULE_ID = "distinct-guest-exec-allow"
+EXEC_DENY_ID = "distinct-guest-exec-deny"
 BLOCKED_LOG = "/workspace/.sa/logs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.txt"
 FORBIDDEN_OUTPUT = (
     POLICY_NAME,
@@ -47,6 +49,8 @@ FORBIDDEN_OUTPUT = (
     HOST_READ_RULE_ID,
     PROTECTED_READ_RULE_ID,
     BLOCKED_LOG_RULE_ID,
+    EXEC_RULE_ID,
+    EXEC_DENY_ID,
     "distinct executor diagnostics",
     CONTENT,
 )
@@ -119,11 +123,16 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
 preset: strict
 default: deny
 hard_deny:
+  - id: {EXEC_DENY_ID}
+    match: {{kind: exec, binary: rm}}
   - id: {BLOCKED_RULE_ID}
     match: {{kind: path, glob: /workspace/Allowed/blocked}}
   - id: {BLOCKED_LOG_RULE_ID}
     match: {{kind: path, glob: {BLOCKED_LOG}}}
 allow:
+  - id: {EXEC_RULE_ID}
+    note: {RULE_TEXT}
+    match: {{kind: exec, binary: "**"}}
   - id: {RULE_ID}
     note: {RULE_TEXT}
     match: {{kind: file_write, glob: /workspace/Allowed/**}}

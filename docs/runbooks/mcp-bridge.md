@@ -54,10 +54,73 @@ stdio bridge in the client, then call `session_info`. The result contains
 the project name, image, policy name, and original start time. Restart SAW,
 start a new session, and call `session_info` again from the same MCP client.
 
-SA-57 advertises the SA-56 catalog and implements `session_info`. The
-other tools report that they are unavailable until the supervisor handlers
-land in SA-58 and reporting lands in SA-64. This connection test needs no
+The bridge advertises the SA-56 catalog. `run_command`, `read_file`, and
+`write_file` use the supervisor's policy and durable audit pipeline.
+`session_info` returns session metadata. Project tools and reporting return a
+fixed decline pending their handlers. This connection test needs no
 gateway, provider key, or model call.
+
+## Command inspection and output
+
+MCP command inspection authorizes every static branch before execution,
+including branches the shell could skip. Redirects, pipelines, substitutions,
+background jobs and unsupported shell effects decline. The MCP adapter also
+declines `setsid`, `disown`, `at`, `batch`, `systemd-run`, `daemonize`,
+`start-stop-daemon`, `screen`, `tmux`, and `coproc`, including wrapped forms.
+The existing runtime adapter retains its behavior.
+
+The MCP command snapshot uses POSIX paths and the session's existing ordered
+rules. The Ubuntu/Debian catalog tools use `/bin`, `/usr/bin`, `/sbin`, and
+`/usr/sbin`; the official Node image also supplies `/usr/local/bin`.
+These executable roots and `/workspace` confine binary paths, while the caller's
+cwd is confined separately to `/workspace`. Rules still decide whether an
+executable and its arguments are allowed. Explicit state-writing commands
+`mkdir`, `touch`, `tee`, `cp`, `mv`, `rm`, `truncate`, and `install` decline
+when a literal path argument normalizes beneath `/workspace/.sa`.
+
+The MCP path inspects literal `python`, `python3`, `bash`, `sh`, and `node`
+invocations followed directly by a script path and optional script arguments.
+Interpreter flags before the path decline. A command word naming a script
+through a relative or absolute workspace path also triggers inspection.
+Scripts must normalize under `/workspace` and outside `/workspace/.sa`.
+Each script gets a policy-authorized, audited executor read, complete collection
+within 30 seconds and 256 KiB, and an SA-23 content scan before the command
+is dispatched. Scripts called by that script, imports, and modules are not
+scanned.
+
+A scanned script can still change between its scan and execution through
+something that escaped the process group, such as a double fork. Current
+mitigations are the narrow sequential window, the decline list above, and
+process-group kill at the end of each command. ADR-0011 defers the sentinel
+and syscall layer. A follow-up ticket should bind execution to the scanned
+bytes, for example with a verified immutable script artifact.
+
+The executor keeps raw output in `/workspace/.sa/logs/<executor-operation-id>.txt`.
+Log ownership and permissions are unchanged. Capture is capped at 10 MiB, and
+old completed logs can be evicted. Every tool response passes through the
+supervisor's SA-22 filter. `read_file` collects and scans the full file before
+projecting a page, and refuses files above 10 MiB. Its buffer is the source
+of the returned text, although the current wire cannot prove stable file
+identity across chunk reads.
+
+Command previews preserve complete output when available. For truncated
+executor previews with known cut positions, the supervisor removes partial
+tokens at cut edges before filtering the retained segments. Truncated replies
+without usable cut metadata suppress both preview streams. All truncated
+results include `log_path`. Output, redaction replacements, and optional
+omission markers fit within the smaller of 30,720 bytes and the incoming
+preview byte count. Logs are redacted again when read through `read_file`.
+
+Follow-up tickets should bound MCP queue waiting and review end-to-end
+timeouts. Up to 30 calls can queue without a deadline against the bridge's
+5,405-second read timeout. The rough single-call base estimate is 648 seconds
+at the maximum command timeout, including a 30-second script collection,
+command authorization, the executor wait, and completion audit fallback.
+An internal script read also needs policy authorization and its own completion
+audit, adding up to about 20 seconds to that estimate. Scanning and result
+processing add bounded-input work. Multiple script inspections add collection
+and audit time, so 648 seconds is a planning estimate rather than a total
+deadline enforced by the service.
 
 ```sh
 uv run --locked pytest supervisor/tests/test_mcp_bridge.py tests/schemas/test_mcp_contract.py

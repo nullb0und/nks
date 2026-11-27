@@ -159,7 +159,7 @@ class McpService:
 
     def _audited(self, name: str) -> bool:
         return self._audit_attempt is not None and (
-            name in {"write_file", "read_file"} or name in self._declined_tools
+            name in {"write_file", "read_file", "run_command"} or name in self._declined_tools
         )
 
     async def _attempt(
@@ -173,7 +173,10 @@ class McpService:
         if self._audit_attempt is not None and self._audited(call.tool):
             metadata = mcp_audit_arguments(arguments) if arguments is not None else {}
             kind = "mcp.attempt"
-            if call.tool == "read_file" and outcome in {"inactive_session", "cancelled"}:
+            if call.tool in {"read_file", "run_command"} and outcome in {
+                "inactive_session",
+                "cancelled",
+            }:
                 kind = "mcp.completed"
             await self._audit_attempt(session_id, call.event(kind, outcome, arguments=metadata))
         return response
@@ -197,13 +200,17 @@ class McpService:
     def _inactive(self, name: str) -> ToolResult:
         return fixed_error(
             "declined"
-            if name == "read_file" or name in self._declined_tools
+            if (name in {"read_file", "run_command"} and self._audited(name))
+            or name in self._declined_tools
             else "no_active_session"
         )
 
-    @staticmethod
-    def _cancelled(name: str) -> ToolResult:
-        return fixed_error("declined") if name == "read_file" else tool_error(CALL_CANCELLED)
+    def _cancelled(self, name: str) -> ToolResult:
+        return (
+            fixed_error("declined")
+            if name in {"read_file", "run_command"} and self._audited(name)
+            else tool_error(CALL_CANCELLED)
+        )
 
     def _validate_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         validator = self._schemas.inputs[name]
@@ -225,12 +232,13 @@ class McpService:
             # Give aliases of the protected path the same hard-floor verdict.
             # All other fields must still pass the catalog, and the alias is never dispatched.
             validator.validate({**arguments, "path": normalize_path(path, "posix")})
-        if name == "read_file" and self._audited(name):
+        if name in {"read_file", "run_command"} and self._audited(name):
+            defaults = ("offset", "limit") if name == "read_file" else ("cwd", "timeout_s")
             return {
                 **arguments,
                 **{
-                    key: int(arguments.get(key, validator.schema["properties"][key]["default"]))
-                    for key in ("offset", "limit")
+                    key: arguments.get(key, validator.schema["properties"][key]["default"])
+                    for key in defaults
                 },
             }
         return arguments

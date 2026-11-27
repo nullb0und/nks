@@ -21,6 +21,7 @@ from supervisor.app import create_app
 from supervisor.docker_mgr import DockerFailure, DockerManager, RuntimeLaunch
 from supervisor.executor import Executor
 from supervisor.model_proxy import ModelProxy
+from supervisor.policy import PolicySet
 
 from e2e.runtime_fixture import AUTH, wait_stats
 
@@ -68,6 +69,8 @@ def managed_server(
     *,
     model_proxy: ModelProxy | None = None,
     executor: bool = False,
+    policy: PolicySet | None = None,
+    mcp_token: str | None = None,
 ) -> Iterator[ManagedRuntime]:
     runtime_dir = directory / "runtime"
     runtime_dir.mkdir()
@@ -103,6 +106,8 @@ def managed_server(
             docker_manager=manager,
             runtime_launch=launch,
             audit_root=directory / "audit",
+            policy=policy,
+            mcp_token=mcp_token,
         )
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
         loop = asyncio.new_event_loop()
