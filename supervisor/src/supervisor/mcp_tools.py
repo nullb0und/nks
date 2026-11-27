@@ -7,7 +7,7 @@ from uuid import UUID
 
 from supervisor.executor import Executor
 from supervisor.mcp_supervisor import AttemptAudit, CallContext, McpToolHandler
-from supervisor.mcp_types import WriteFileArguments
+from supervisor.mcp_types import ReadFileArguments, WriteFileArguments
 from supervisor.policy import PolicySnapshot
 from supervisor.request_handler import DurableAuditSink, RequestHandler, mcp_audit_arguments
 
@@ -24,6 +24,26 @@ def build_mcp_handlers(
     audit_attempt: AttemptAudit,
     running: Callable[[UUID], bool],
 ) -> dict[str, McpToolHandler]:
+    async def read_file(context: CallContext, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        session_id = context.session_id
+
+        async def dispatch(
+            payload: dict[str, Any], correlate: Callable[[str], None]
+        ) -> dict[str, Any]:
+            return await executor.approved(session_id, "fs.read", payload, on_request_id=correlate)
+
+        result = await handler.handle_mcp_read(
+            str(session_id),
+            context.audit("read_file"),
+            cast(ReadFileArguments, arguments),
+            snapshot_for(session_id),
+            audit_writer=audit_writer_for(session_id),
+            audit_completion=partial(audit_attempt, session_id),
+            still_running=partial(running, session_id),
+            dispatch=dispatch,
+        )
+        return dict(result) if result is not None else None
+
     async def write_file(context: CallContext, arguments: dict[str, Any]) -> dict[str, Any] | None:
         session_id = context.session_id
 
@@ -54,4 +74,8 @@ def build_mcp_handlers(
             ),
         )
 
-    return {"write_file": write_file, **{name: partial(decline, name) for name in DECLINED_TOOLS}}
+    return {
+        "read_file": read_file,
+        "write_file": write_file,
+        **{name: partial(decline, name) for name in DECLINED_TOOLS},
+    }

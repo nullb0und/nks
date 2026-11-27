@@ -2,9 +2,12 @@
 
 import ntpath
 import posixpath
+import re
 from typing import Literal
 
 Platform = Literal["posix", "windows"]
+_WORKSPACE_STATE = "/workspace/.sa"
+_COMMAND_LOG = re.compile(r"/workspace/\.sa/logs/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt")
 
 
 def normalize_path(value: str, platform: Platform, cwd: str | None = None) -> str:
@@ -51,6 +54,12 @@ def is_protected_workspace_write(path: str) -> bool:
     if not path.startswith("/"):
         return False
     try:
-        return within_roots(normalize_path(path, "posix"), ("/workspace/.sa",))
+        return within_roots(normalize_path(path, "posix"), (_WORKSPACE_STATE,))
     except ValueError:
         return False
+
+
+def is_protected_workspace_read(path: str) -> bool:
+    return is_protected_workspace_write(path) and not _COMMAND_LOG.fullmatch(
+        normalize_path(path, "posix")
+    )

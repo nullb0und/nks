@@ -32,12 +32,21 @@ RULE_ID = "distinct-write-rule"
 RULE_TEXT = "distinct private policy prose"
 BLOCKED_RULE_ID = "blocked"
 PROTECTED_RULE_ID = "broad-protected-fixture"
+READ_RULE_ID = "distinct-container-read-rule"
+HOST_READ_RULE_ID = "distinct-broker-copy-read-rule"
+PROTECTED_READ_RULE_ID = "broad-protected-read-fixture"
+BLOCKED_LOG_RULE_ID = "distinct-command-log-deny-rule"
+BLOCKED_LOG = "/workspace/.sa/logs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.txt"
 FORBIDDEN_OUTPUT = (
     POLICY_NAME,
     RULE_ID,
     RULE_TEXT,
     BLOCKED_RULE_ID,
     PROTECTED_RULE_ID,
+    READ_RULE_ID,
+    HOST_READ_RULE_ID,
+    PROTECTED_READ_RULE_ID,
+    BLOCKED_LOG_RULE_ID,
     "distinct executor diagnostics",
     CONTENT,
 )
@@ -74,6 +83,7 @@ class Rig:
         *,
         call_id: str | None = None,
         client: str = "other",
+        check_leaks: bool = True,
     ) -> tuple[ToolResult, str]:
         call_id = call_id or str(uuid4())
         response = self.http.post(
@@ -87,7 +97,8 @@ class Rig:
         )
         assert response.status_code == 200
         data: ToolResult = response.json()
-        assert_no_mcp_leaks(data)
+        if check_leaks:
+            assert_no_mcp_leaks(data)
         return data, call_id
 
     def write(
@@ -110,12 +121,20 @@ default: deny
 hard_deny:
   - id: {BLOCKED_RULE_ID}
     match: {{kind: path, glob: /workspace/Allowed/blocked}}
+  - id: {BLOCKED_LOG_RULE_ID}
+    match: {{kind: path, glob: {BLOCKED_LOG}}}
 allow:
   - id: {RULE_ID}
     note: {RULE_TEXT}
     match: {{kind: file_write, glob: /workspace/Allowed/**}}
   - id: {PROTECTED_RULE_ID}
     match: {{kind: file_write, glob: /workspace/.sa/**}}
+  - id: {PROTECTED_READ_RULE_ID}
+    match: {{kind: path, glob: /workspace/.sa/**}}
+  - id: {READ_RULE_ID}
+    match: {{kind: path, glob: /workspace/Allowed/**}}
+  - id: {HOST_READ_RULE_ID}
+    match: {{kind: path, glob: /host/Allowed/**}}
 host_tools: {{default: deny, allow: []}}
 """,
         encoding="utf-8",

@@ -30,7 +30,11 @@ from supervisor.mcp_contract import (
 )
 from supervisor.mcp_endpoint import BRIDGE_VERSION_HEADER, VERSION_PATTERN, compatible_version
 from supervisor.mcp_types import SessionInfoResult
-from supervisor.policy.paths import is_protected_workspace_write, normalize_path
+from supervisor.policy.paths import (
+    is_protected_workspace_read,
+    is_protected_workspace_write,
+    normalize_path,
+)
 from supervisor.request_handler import McpAudit, mcp_audit_arguments
 from supervisor.sessions import SessionManager, SessionState
 
@@ -155,7 +159,7 @@ class McpService:
 
     def _audited(self, name: str) -> bool:
         return self._audit_attempt is not None and (
-            name == "write_file" or name in self._declined_tools
+            name in {"write_file", "read_file"} or name in self._declined_tools
         )
 
     async def _attempt(
@@ -168,9 +172,10 @@ class McpService:
     ) -> ToolResult:
         if self._audit_attempt is not None and self._audited(call.tool):
             metadata = mcp_audit_arguments(arguments) if arguments is not None else {}
-            await self._audit_attempt(
-                session_id, call.event("mcp.attempt", outcome, arguments=metadata)
-            )
+            kind = "mcp.attempt"
+            if call.tool == "read_file" and outcome in {"inactive_session", "cancelled"}:
+                kind = "mcp.completed"
+            await self._audit_attempt(session_id, call.event(kind, outcome, arguments=metadata))
         return response
 
     async def invalid_request(self, name: str, body: dict[str, Any], started: float) -> ToolResult:
@@ -190,25 +195,45 @@ class McpService:
         )
 
     def _inactive(self, name: str) -> ToolResult:
-        return fixed_error("declined" if name in self._declined_tools else "no_active_session")
+        return fixed_error(
+            "declined"
+            if name == "read_file" or name in self._declined_tools
+            else "no_active_session"
+        )
 
-    def _validate_arguments(self, name: str, arguments: dict[str, Any]) -> None:
+    @staticmethod
+    def _cancelled(name: str) -> ToolResult:
+        return fixed_error("declined") if name == "read_file" else tool_error(CALL_CANCELLED)
+
+    def _validate_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         validator = self._schemas.inputs[name]
         try:
             validator.validate(arguments)
         except ValidationError:
             path = arguments.get("path")
+            protected = (
+                is_protected_workspace_read if name == "read_file" else is_protected_workspace_write
+            )
             if not (
-                name == "write_file"
+                name in {"read_file", "write_file"}
                 and self._audited(name)
                 and isinstance(path, str)
                 and len(path.encode("utf-8")) <= 4096
-                and is_protected_workspace_write(path)
+                and protected(path)
             ):
                 raise
             # Give aliases of the protected path the same hard-floor verdict.
             # All other fields must still pass the catalog, and the alias is never dispatched.
             validator.validate({**arguments, "path": normalize_path(path, "posix")})
+        if name == "read_file" and self._audited(name):
+            return {
+                **arguments,
+                **{
+                    key: int(arguments.get(key, validator.schema["properties"][key]["default"]))
+                    for key in ("offset", "limit")
+                },
+            }
+        return arguments
 
     async def call(
         self, name: str, request: ToolCall, *, started: float | None = None
@@ -223,8 +248,7 @@ class McpService:
             arguments = None
             if self._audited(name) and outcome != "invalid_arguments":
                 with suppress(ValidationError, ValueError, RecursionError):
-                    self._validate_arguments(name, request.arguments)
-                    arguments = request.arguments
+                    arguments = self._validate_arguments(name, request.arguments)
             return await self._attempt(
                 binding.session_id if binding is not None else None,
                 audit,
@@ -257,9 +281,10 @@ class McpService:
             return await reject("duplicate", response)
         cancelled = binding.early_cancellations.pop(request.call_id, None)
         if cancelled is not None and cancelled > now - 60:
-            return await reject("cancelled", tool_error(CALL_CANCELLED))
+            return await reject("cancelled", self._cancelled(name))
         try:
-            self._validate_arguments(name, request.arguments)
+            arguments = self._validate_arguments(name, request.arguments)
+            request = request.model_copy(update={"arguments": arguments})
         except (ValidationError, ValueError, RecursionError):
             return await reject("invalid_arguments", tool_error(INVALID_ARGUMENTS))
         entered = False
@@ -274,13 +299,13 @@ class McpService:
             return await task
         except asyncio.CancelledError:
             if not entered:
-                await reject("cancelled", tool_error(CALL_CANCELLED))
+                await reject("cancelled", self._cancelled(name))
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 raise
             if binding.closed:
                 return self._inactive(name)
-            return tool_error(CALL_CANCELLED)
+            return self._cancelled(name)
         finally:
             binding.calls.pop(request.call_id, None)
 
