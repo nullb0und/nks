@@ -94,7 +94,23 @@ it('shows the active task and the client of an MCP call', async () => {
 })
 
 beforeEach(() => {
-  localStorage.clear()
+  // Keep browser persistence tests independent of Node's global Web Storage API.
+  const values = new Map<string, string>()
+  const storage: Storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => {
+      values.set(key, String(value))
+    },
+    removeItem: (key) => {
+      values.delete(key)
+    },
+    clear: () => values.clear(),
+    key: (index) => [...values.keys()][index] ?? null,
+    get length() {
+      return values.size
+    },
+  }
+  vi.stubGlobal('localStorage', storage)
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(420)
   vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(680)
   vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
@@ -154,6 +170,7 @@ it('renders the latest task summary as plain text while retaining task history',
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 it('backfills from the last accepted sequence after disconnect and a discontinuous response', async () => {
