@@ -16,10 +16,11 @@ reviewed images public.
 
 The Ubuntu build uses 22.04 to support that glibc baseline. Its smoke test
 installs the Debian package in a clean Ubuntu 22.04 container, runs
-`sa-supervisor --version` and `sa-supervisor mcp --selftest`, launches under
-Xvfb, and uninstalls. It also extracts and launches the AppImage. The Windows
-job checks the NSIS installer in a temporary location, exercises the installed
-supervisor and desktop launch, and runs the uninstaller.
+`sa-supervisor --version` and `sa-supervisor mcp --selftest`, checks for a
+visible window under Xvfb, and uninstalls. It also opens the AppImage without
+FUSE. The Windows job checks the NSIS installer in a temporary location,
+exercises the installed supervisor and desktop launch, and runs the
+uninstaller.
 
 Both builds must pass before the workflow creates an unsigned pre-release
 with the installers, standalone MCPBs, `SHA256SUMS`, and

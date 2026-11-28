@@ -124,7 +124,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+          sudo apt-get install -y file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
       - name: Build supervisor and stage both extensions
         run: |
           uv run --locked --python 3.12 --with pyinstaller==6.22.3 python infra/dev/build_supervisor_sidecar.py --catalog beta-inputs/linux/catalog.yaml
@@ -135,7 +135,7 @@ jobs:
         working-directory: ui
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: ./node_modules/.bin/tauri build --config src-tauri/target/beta/tauri.conf.json --bundles deb,appimage -- --locked
+        run: ./node_modules/.bin/tauri build --verbose --config src-tauri/target/beta/tauri.conf.json --bundles deb,appimage -- --locked
       - name: Build Windows NSIS installer
         if: runner.os == 'Windows'
         working-directory: ui

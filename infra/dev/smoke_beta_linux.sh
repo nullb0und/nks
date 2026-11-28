@@ -6,7 +6,7 @@ deb="/packages/saw-$BETA_VERSION-linux-x86_64.deb"
 appimage="/packages/saw-$BETA_VERSION-linux-x86_64.AppImage"
 package=$(dpkg-deb --field "$deb" Package)
 apt-get update -qq
-apt-get install -y "$deb" xvfb xauth dbus-x11
+apt-get install -y "$deb" xvfb xauth dbus-x11 xdotool
 
 test "$(sa-supervisor --version)" = "$BETA_VERSION"
 sa-supervisor mcp --selftest
@@ -17,10 +17,18 @@ done
 
 useradd --create-home saw-smoke
 launch() {
-  local status=0
   runuser -u saw-smoke -- env HOME=/home/saw-smoke WEBKIT_DISABLE_DMABUF_RENDERER=1 \
-    timeout --kill-after=5 12 dbus-run-session -- xvfb-run -a "$@" || status=$?
-  test "$status" -eq 124
+    timeout --kill-after=5 35 dbus-run-session -- xvfb-run -a bash -euc '
+      "$@" &
+      app=$!
+      stop_app() {
+        kill "$app" 2>/dev/null || true
+        wait "$app" 2>/dev/null || true
+      }
+      trap stop_app EXIT
+      timeout 25 xdotool search --sync --onlyvisible --name "^Sandboxed Agent Workbench$"
+      kill -0 "$app"
+    ' bash "$@"
 }
 launch /usr/bin/saw
 dpkg --purge "$package"
@@ -32,6 +40,4 @@ work=$(mktemp -d)
 chmod 0755 "$work"
 cp "$appimage" "$work/saw.AppImage"
 chmod 0755 "$work/saw.AppImage"
-cd "$work"
-./saw.AppImage --appimage-extract > /dev/null
-launch "$work/squashfs-root/AppRun"
+launch "$work/saw.AppImage" --appimage-extract-and-run
