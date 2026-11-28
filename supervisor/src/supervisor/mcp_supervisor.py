@@ -108,11 +108,13 @@ class McpService:
         self.client: McpClient | None = None
         self._last_call: tuple[datetime, McpClient] | None = None
         self._no_session_call_at: datetime | None = None
+        self._last_session_info: tuple[UUID, McpClient] | None = None
 
     def status(self) -> dict[str, Any]:
         session = self._manager.active()
         tasks = self._manager.task_history(session.id) if session is not None else ()
         last_call = self._last_call
+        last_session_info = self._last_session_info
         return {
             "client": self.client.model_dump() if self.client else None,
             "last_call": {"at": last_call[0].isoformat(), "client": last_call[1].model_dump()}
@@ -120,6 +122,12 @@ class McpService:
             else None,
             "no_session_call_at": self._no_session_call_at.isoformat()
             if self._no_session_call_at
+            else None,
+            "last_session_info": {
+                "request_id": str(last_session_info[0]),
+                "client": last_session_info[1].model_dump(),
+            }
+            if last_session_info
             else None,
             "session": session.model_dump(mode="json") if session else None,
             "task_summary": tasks[-1].summary if tasks else None,
@@ -282,6 +290,8 @@ class McpService:
         started = now if started is None else started
         self.announce(request.client)
         self._last_call = (datetime.now(UTC), request.client)
+        if name == "session_info" and not request.arguments:
+            self._last_session_info = (request.call_id, request.client)
         binding = self._binding
         audit = McpAudit(
             name,

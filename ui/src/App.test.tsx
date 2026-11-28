@@ -73,7 +73,13 @@ beforeEach(() => {
     if (command === 'desktop_features') return { model_gateway: false }
     if (command === 'load_settings') return defaults
     if (command === 'choose_project_folder') return '/project'
-    if (command === 'claude_bridge_entry') return { command: '/app/supervisor', args: ['mcp'] }
+    if (command === 'claude_setup')
+      return {
+        bridge: { command: '/opt/SAW App/supervisor', args: ['mcp'] },
+        config_path: '/home/demo/.config/Claude/claude_desktop_config.json',
+        extension: 'saw-claude-linux-x86_64.mcpb',
+        windows: false,
+      }
   })
 })
 afterEach(cleanup)
@@ -88,11 +94,52 @@ it('opens a Gateway-free home and settings with the flag off', async () => {
   expect(screen.queryByRole('button', { name: 'Chat' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull()
   fireEvent.click(screen.getByRole('link', { name: 'Open Claude setup' }))
-  await screen.findByLabelText('Claude MCP server entry')
+  await screen.findByRole('button', { name: 'Show extension file' })
   expect(screen.queryByRole('region', { name: 'Gateway account' })).toBeNull()
   expect(mocks.invoke.mock.calls.map(([command]) => command)).not.toContain('current_user')
   fireEvent.click(screen.getByRole('button', { name: 'Home' }))
   expect(screen.getByText('Waiting for Claude')).toBeTruthy()
+})
+
+it('tests a fresh session_info call and ignores an earlier successful call', async () => {
+  const oldCheck = { request_id: 'earlier', client }
+  mocks.api.mcpStatus.mockResolvedValue({ ...initial, session, last_session_info: oldCheck })
+  render(<App />)
+  fireEvent.click(screen.getByRole('link', { name: 'Open Claude setup' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }))
+  await screen.findByText('Waiting for Claude to call session_info…')
+  expect(screen.queryByText('Connected to Claude Desktop 1.2.3')).toBeNull()
+  mocks.api.mcpStatus.mockResolvedValue({
+    ...initial,
+    last_call: { client, at: session.created_at },
+    session,
+    last_session_info: { request_id: 'fresh', client },
+  })
+  const connected = await screen.findByText(
+    'Connected to Claude Desktop 1.2.3',
+    {},
+    { timeout: 2000 },
+  )
+  expect(connected.classList.contains('connected')).toBe(true)
+})
+
+it('shows the config backup on failure and invokes the native disconnect action', async () => {
+  const fixture = mocks.invoke.getMockImplementation()!
+  mocks.invoke.mockImplementation(async (command: string, options?: { connect: boolean }) => {
+    if (command !== 'update_claude_config') return fixture(command)
+    if (options?.connect) {
+      throw { message: 'Claude config is invalid.', backup: '/test/config-backup.json' }
+    }
+    return { changed: true, backup: '/test/config-backup.json' }
+  })
+  render(<App />)
+  fireEvent.click(screen.getByRole('link', { name: 'Open Claude setup' }))
+  fireEvent.click(await screen.findByText('Use Claude Desktop’s config file'))
+  fireEvent.click(screen.getByRole('button', { name: 'Connect automatically' }))
+  expect((await screen.findByRole('alert')).textContent).toContain('/test/config-backup.json')
+  fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }))
+  await screen.findByText('SAW was removed from the config. Quit and reopen Claude Desktop.')
+  expect(mocks.invoke).toHaveBeenCalledWith('update_claude_config', { connect: false })
 })
 
 it('shows chat and restores the account when the flag is on', async () => {

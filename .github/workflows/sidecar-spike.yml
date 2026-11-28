@@ -10,6 +10,8 @@ on:
       - "schemas/**"
       - "infra/docker/catalog.yaml"
       - "infra/dev/build_supervisor_sidecar.py"
+      - "infra/dev/build_claude_extension.py"
+      - "infra/claude-extension/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/sidecar-spike.yml"
@@ -69,6 +71,13 @@ jobs:
       # with the production HTTP supervisor before building either installer.
       - name: Build production supervisor
         run: uv run --project . --locked --python 3.12 --with pyinstaller==6.22.3 python infra/dev/build_supervisor_sidecar.py
+      - name: Pack Claude Desktop extension (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: uv run --locked python infra/dev/build_claude_extension.py --verify
+      - name: Pack Claude Desktop extension (Linux)
+        if: runner.os == 'Linux'
+        run: uv run --locked python infra/dev/build_claude_extension.py --verify
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ui
@@ -86,10 +95,13 @@ jobs:
           cargo test --locked
       - name: Build Windows installer
         if: runner.os == 'Windows'
-        run: pnpm --dir ui tauri build --bundles nsis -- --locked
+        shell: pwsh
+        working-directory: ui
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/target/mcpb/tauri.conf.json --bundles nsis '--' '--locked'
       - name: Build Linux installer
         if: runner.os == 'Linux'
-        run: pnpm --dir ui tauri build --bundles deb -- --locked
+        working-directory: ui
+        run: ./node_modules/.bin/tauri build --config src-tauri/target/mcpb/tauri.conf.json --bundles deb -- --locked
       - name: Install native test driver
         if: runner.os == 'Linux'
         run: cargo install tauri-driver --version 2.1.0 --locked
@@ -124,4 +136,5 @@ jobs:
           name: desktop-${{ runner.os }}
           path: |
             artifacts/
+            ui/src-tauri/target/mcpb/*.mcpb
             ui/src-tauri/target/release/bundle/

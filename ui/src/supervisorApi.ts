@@ -27,6 +27,7 @@ export interface ClaudeClient {
 export interface McpStatus {
   client: ClaudeClient | null
   last_call: { client: ClaudeClient; at: string } | null
+  last_session_info?: { request_id: string; client: ClaudeClient } | null
   no_session_call_at: string | null
   session: Session | null
   task_summary: string | null

@@ -6,7 +6,8 @@ import { connectionLabel } from './uiState'
 import { AccountPanel } from './AccountPanel'
 import { SessionSettings } from './SessionSettings'
 import { useAccount, useDefaults, type Account } from './desktop'
-import { ClaudeSetup, Home } from './Home'
+import { ClaudeSetup } from './ClaudeSetup'
+import { Home } from './Home'
 
 const pages = ['Home', 'Chat', 'Live feed', 'Settings'] as const
 type Page = (typeof pages)[number]
@@ -210,7 +211,7 @@ function App() {
 
         {page === 'Settings' && native && (
           <>
-            <ClaudeSetup />
+            <ClaudeSetup api={api} />
             {modelGateway &&
               (account ? (
                 <AccountPanel account={account} update={setAccount} signOut={signOut} />
