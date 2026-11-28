@@ -19,6 +19,7 @@ EventKind = Literal[
     "network",
     "syscall",
     "host_tool",
+    "capability",
 ]
 
 
@@ -57,8 +58,13 @@ class HostToolMatch(FrozenModel):
     argv: tuple[ArgPattern, ...] | None = Field(default=None, max_length=128)
 
 
+class CapabilityMatch(FrozenModel):
+    kind: Literal["capability"] = "capability"
+    name: Literal["begin_task", "session_info"]
+
+
 Match = Annotated[
-    ExecMatch | PathMatch | NetworkMatch | SyscallMatch | HostToolMatch,
+    ExecMatch | PathMatch | NetworkMatch | SyscallMatch | HostToolMatch | CapabilityMatch,
     Field(discriminator="kind"),
 ]
 
@@ -80,6 +86,7 @@ class PolicyEvent(FrozenModel):
     port: Port | None = None
     protocol: Literal["tcp", "udp"] | None = None
     syscall: Text | None = None
+    capability: Literal["begin_task", "session_info"] | None = None
 
     @model_validator(mode="after")
     def shape(self) -> Self:
@@ -93,6 +100,7 @@ class PolicyEvent(FrozenModel):
             "file_delete": ("path",),
             "network": ("host", "port", "protocol"),
             "syscall": ("syscall",),
+            "capability": ("capability",),
         }[self.kind]
         if any(getattr(self, name) is None for name in required):
             raise ValueError("Missing event fields")

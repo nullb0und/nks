@@ -7,7 +7,10 @@ sidecar uses the same `mcp` subcommand.
 
 Set the MCP server command to the absolute path of the bundled supervisor
 binary. If SAW uses a custom `SAW_STATE_DIR`, pass the same directory to the
-bridge. Here is the server entry for a manual local connection test.
+bridge. Complete platform-specific configuration is in the
+[manual acceptance checklist](mcp-policy-tuning.md#manual-acceptance-in-claude-desktop).
+The bare server entry below goes under `mcpServers.sandbox`; it is not a complete
+Claude Desktop configuration file.
 
 ```json
 {
@@ -37,8 +40,10 @@ The executable path comes from local launch configuration.
   replaces it.
 - Only a running session accepts calls. The supervisor limits that session
   to four concurrent calls, 30 queued calls, and 120 calls per rolling
-  minute. Queued calls retain their original session identity and receive
-  the no-session result if it stops.
+  minute. Calls arriving without a running session get the catalog no-session
+  result before argument validation. Queued calls retain their original session
+  identity and return exactly `Request declined.` if that session stops after
+  admission.
 - The PID and bearer token stay off the MCP wire. `GET /mcp-status` is a
   UI control endpoint with the last reported client name and version.
   A known client is included in a new audit header. A client identified
@@ -54,11 +59,117 @@ stdio bridge in the client, then call `session_info`. The result contains
 the project name, image, policy name, and original start time. Restart SAW,
 start a new session, and call `session_info` again from the same MCP client.
 
-SA-57 advertises the SA-56 catalog and implements `session_info`. The
-other tools report that they are unavailable until the supervisor handlers
-land in SA-58 and reporting lands in SA-64. This connection test needs no
+The bridge advertises the SA-56 catalog. `run_command`, `read_file`, and
+`write_file` use the supervisor's policy and durable audit pipeline.
+`session_info` returns session metadata. Project tools and reporting return a
+fixed decline pending their handlers. This connection test needs no
 gateway, provider key, or model call.
+
+## Command inspection and output
+
+MCP command inspection authorizes every static branch before execution,
+including branches the shell could skip. Redirects, pipelines, substitutions,
+background jobs and unsupported shell effects decline. The MCP adapter also
+declines `setsid`, `disown`, `at`, `batch`, `systemd-run`, `daemonize`,
+`start-stop-daemon`, `screen`, `tmux`, and `coproc`, including wrapped forms.
+The existing runtime adapter retains its behavior.
+
+The MCP command snapshot uses POSIX paths and the session's existing ordered
+rules. The Ubuntu/Debian catalog tools use `/bin`, `/usr/bin`, `/sbin`, and
+`/usr/sbin`; the official Node image also supplies `/usr/local/bin`.
+These executable roots and `/workspace` confine binary paths, while the caller's
+cwd is confined separately to `/workspace`. Rules still decide whether an
+executable and its arguments are allowed. Explicit state-writing commands
+`mkdir`, `touch`, `tee`, `cp`, `mv`, `rm`, `truncate`, and `install` decline
+when a literal path argument normalizes beneath `/workspace/.sa`.
+
+The MCP path inspects literal `python`, `python3`, `bash`, `sh`, and `node`
+invocations followed directly by a script path and optional script arguments.
+Interpreter flags before the path decline. A command word naming a script
+through a relative or absolute workspace path also triggers inspection.
+Scripts must normalize under `/workspace` and outside `/workspace/.sa`.
+Each script gets a policy-authorized, audited executor read, complete collection
+within 30 seconds and 256 KiB, and an SA-23 content scan before the command
+is dispatched. Scripts called by that script, imports, and modules are not
+scanned.
+
+A scanned script can still change between its scan and execution through
+something that escaped the process group, such as a double fork. Current
+mitigations are the narrow sequential window, the decline list above, and
+process-group kill at the end of each command. ADR-0011 defers the sentinel
+and syscall layer. A follow-up ticket should bind execution to the scanned
+bytes, for example with a verified immutable script artifact.
+
+The executor keeps raw output in `/workspace/.sa/logs/<executor-operation-id>.txt`.
+Log ownership and permissions are unchanged. Capture is capped at 10 MiB, and
+old completed logs can be evicted. Every tool response passes through the
+supervisor's SA-22 filter. `read_file` collects and scans the full file before
+projecting a page, and refuses files above 10 MiB. Its buffer is the source
+of the returned text, although the current wire cannot prove stable file
+identity across chunk reads.
+
+Command previews preserve complete output when available. For truncated
+executor previews with known cut positions, the supervisor removes partial
+tokens at cut edges before filtering the retained segments. Truncated replies
+without usable cut metadata suppress both preview streams. All truncated
+results include `log_path`. Output, redaction replacements, and optional
+omission markers fit within the smaller of 30,720 bytes and the incoming
+preview byte count. Logs are redacted again when read through `read_file`.
+
+Follow-up tickets should bound MCP queue waiting and review end-to-end
+timeouts. Up to 30 calls can queue without a deadline against the bridge's
+5,405-second read timeout. The rough single-call base estimate is 648 seconds
+at the maximum command timeout, including a 30-second script collection,
+command authorization, the executor wait, and completion audit fallback.
+An internal script read also needs policy authorization and its own completion
+audit, adding up to about 20 seconds to that estimate. Scanning and result
+processing add bounded-input work. Multiple script inspections add collection
+and audit time, so 648 seconds is a planning estimate rather than a total
+deadline enforced by the service.
 
 ```sh
 uv run --locked pytest supervisor/tests/test_mcp_bridge.py tests/schemas/test_mcp_contract.py
 ```
+
+`begin_task` and `session_info` require explicit session capability rules. For
+example, an allow rule can use `match: {kind: capability, name: begin_task}` or
+`match: {kind: capability, name: session_info}`. MCP-executor sessions without an explicit policy receive `claude-desktop-default`.
+Other sessions retain their existing selection behavior. See the
+[MCP policy tuning runbook](mcp-policy-tuning.md) for the proposed SA-66 checklist.
+
+`begin_task` filters the summary before storing it or sending it to the host
+feed. Each success appends a timestamped entry correlated with the bridge call
+ID. The session store retains the latest 100 entries; the hash-chained audit
+log retains every completed entry. Feed replay includes that full audit history,
+and its header displays the latest summary as plain text.
+
+Authorization must be durable before the task entry is appended. If completion
+audit fails after the append, the call declines and the entry stays in memory;
+it is not rolled back. The existing host audit fallback is attempted. Reusing
+the call ID cannot append the entry again. This follows the same no-replay rule
+as executor operations whose side effects have already happened.
+
+`session_info` reads bound session metadata through policy and writes one durable
+completion record before returning. It returns only `project_name`, `image`,
+`policy_name`, and `started_at`, with secret filtering on every string. It is the
+only tool permitted to return the trusted policy display name. It returns no
+rule data, task history, internal identifiers, hashes, or host paths.
+
+
+## Tool design and acceptance
+
+See [SA-58 MCP tools](../design/mcp-tools.md) for the per-tool pipeline, decisions,
+known limits, origin/main failure proof, PR #112 merge notes and automated versus
+manual evidence. The [draft PR description](../design/sa58-pr-description.md) is
+local documentation only. No PR has been created.
+
+The proposed real-stdio scenario can be run without a Claude account:
+
+```sh
+SA_EXECUTOR_BINARY=/absolute/path/to/static/executor \
+SA_MCP_TRANSCRIPT_DIR=/tmp/sa58-transcripts \
+uv run pytest -m docker tests/e2e/test_mcp_acceptance.py -v
+```
+
+It runs once as claude-desktop and once as claude-code. The full transcript
+contains requests and responses; no token from endpoint.json is included.

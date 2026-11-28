@@ -9,6 +9,22 @@ and broker results, reusing the unchanged v1/v2 payload resources.
 SA-59 adds the separately negotiated [executor protocol v5](v5/README.md)
 for operations the supervisor has approved.
 
+An `exec.result` from the current executor includes `preview_cuts` for both
+`stdout` and `stderr`. For each stream, `preview_cut` is true when the preview
+omits captured bytes. `head_tail_join_utf8_byte_offset` is the byte position
+where the retained tail starts in the returned UTF-8 string (`null` if there
+is no join). `capture_end_clipped` is true when the shared 10 MiB saved capture
+cap discarded bytes from that stream. The aggregate `truncated` flag is true
+when either stream has either flag set. Both previews share a 30,720-byte limit.
+
+Absent metadata on the wire indicates an older executor. The supervisor also
+logs a warning and discards schema-valid metadata when a join is outside the
+returned string, falls inside a UTF-8 character, or the aggregate flag is
+inconsistent. It passes the rest of the result through so downstream code can
+treat the cut positions as unknown. Schema-invalid replies still fail protocol
+validation. The supervisor and runtime ship from the same app build because
+an older supervisor's closed schema rejects the new field.
+
 These JSON Schemas are the single source of truth for the UI, supervisor,
 Rust runtime/sentinel and model gateway. Payload definitions are reused by
 the message envelope and audit records through `$ref`; do not maintain separate
@@ -25,7 +41,7 @@ the placeholder URLs. Enable `date-time`, `ipv4` and `ipv6` format assertions.
 Messages and persisted events require `schema_version: 1`. Bare verdict payloads
 keep exactly `{id, allow}` and inherit their version from the envelope. Policy
 files retain their existing `version` field and are outside SA-7's wire changes.
-Reject unknown versions, message types and fields. Since objects are closed,
+Reject unknown versions, message types and fields. Since v1 objects are closed,
 adding a field or type requires a new contract version and an atomic consumer
 update. These v1 schemas replace the initial draft skeletons; no production
 consumer or persisted sessions exist to migrate. See

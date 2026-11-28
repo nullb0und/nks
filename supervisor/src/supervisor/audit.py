@@ -20,16 +20,12 @@ import rfc8785
 from supervisor import __version__
 from supervisor.private_files import lock_private_file, private_directory
 from supervisor.private_files import open_private_append as _private_open
+from supervisor.secret_filter import filter_secrets
 
 _GENESIS = "0" * 64
 _LIMIT = 64 * 1024
 _LINE_LIMIT = _LIMIT + 1024
 _FLUSH_INTERVAL = 0.025
-_SECRET = re.compile(
-    r"(?i)\b(?:bearer\s+[^\s,;]+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)"
-    r"[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|(?:api[_-]?key|password|secret|token)"
-    r"""\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+))"""
-)
 _SECRET_KEYS = {
     "apikey",
     "authorization",
@@ -254,9 +250,9 @@ def _sanitize(event: Mapping[str, Any]) -> dict[str, Any]:
         if depth > 32:
             raise ValueError("event nesting limit")
         if isinstance(value, str):
-            result = _SECRET.sub("[REDACTED]", value)
-            changed |= result != value
-            return result
+            filtered = filter_secrets(value)
+            changed |= filtered.changed
+            return filtered.text
         if isinstance(value, dict):
             output = {}
             for key, item in value.items():

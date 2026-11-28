@@ -3,17 +3,43 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
+from functools import lru_cache
 from time import monotonic
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
+from uuid import UUID
 
 from supervisor.file_broker import FILE_REQUESTS, FileAccess, FileBroker
+from supervisor.mcp_contract import McpSchemas
+from supervisor.mcp_output import command_result
+from supervisor.mcp_read import READ_CHUNK_BYTES, ReadDeclined, collect_file, read_file
+from supervisor.mcp_types import (
+    BeginTaskArguments,
+    BeginTaskResult,
+    ReadFileArguments,
+    ReadFileResult,
+    RunCommandArguments,
+    RunCommandResult,
+    SessionInfoResult,
+    WriteFileArguments,
+    WriteFileResult,
+)
 from supervisor.metrics import RequestMetrics
-from supervisor.policy import Decision, PolicySnapshot
+from supervisor.policy import Decision, PolicyEvent, PolicySet, PolicySnapshot, Rule
 from supervisor.policy.adapter import events_from_message
+from supervisor.policy.mcp import guest_exec_policy, inspect_command
+from supervisor.policy.models import PathMatch
+from supervisor.policy.paths import (
+    is_protected_workspace_read,
+    is_protected_workspace_write,
+    normalize_path,
+)
 from supervisor.project_paths import ProjectConflict, ProjectLocked
 from supervisor.script_scanner import scan_script
+from supervisor.secret_filter import filter_secrets
+from supervisor.sessions import SessionManager
 
 log = logging.getLogger(__name__)
 __all__ = ["RequestHandler", "events_from_message"]
@@ -27,6 +53,75 @@ class AuditSink(Protocol):
 @runtime_checkable
 class DurableAuditSink(AuditSink, Protocol):
     async def record_durable(self, event: Mapping[str, Any], timeout: float) -> None: ...
+
+
+@dataclass(frozen=True)
+class McpAudit:
+    tool: str
+    request_id: UUID | None
+    client: str
+    started: float
+    action: str = ""
+
+    def event(self, kind: str, outcome: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "type": kind,
+            "tool": self.tool,
+            "request_id": str(self.request_id) if self.request_id is not None else None,
+            "client": self.client,
+            "arguments": {},
+            "decision": "declined",
+            "outcome": outcome,
+            "latency_ms": (monotonic() - self.started) * 1000,
+            **({"action": self.action} if self.action else {}),
+            **fields,
+        }
+
+
+def mcp_audit_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Project validated MCP arguments without content or report codes."""
+    metadata: dict[str, Any] = {}
+    for key in ("path", "from_workspace", "version"):
+        if isinstance(value := arguments.get(key), str):
+            metadata[key] = normalize_path(value, "posix") if value.startswith("/") else value
+    if isinstance(content := arguments.get("content"), str):
+        encoded = content.encode("utf-8")
+        metadata.update(
+            content_sha256=hashlib.sha256(encoded).hexdigest(), content_bytes=len(encoded)
+        )
+    for key in ("offset", "limit", "command", "cwd", "timeout_s"):
+        if key in arguments:
+            metadata[key] = arguments[key]
+    if isinstance(summary := arguments.get("summary"), str):
+        encoded = filter_secrets(summary).text.encode("utf-8")
+        metadata.update(
+            summary_sha256=hashlib.sha256(encoded).hexdigest(), summary_bytes=len(encoded)
+        )
+    return metadata
+
+
+def _matched_rule_ids(decision: Decision) -> list[str]:
+    return list(
+        dict.fromkeys(
+            ([decision.rule_id] if decision.rule_id else [])
+            + [hit.removeprefix("matched:") for hit in decision.trace if hit.startswith("matched:")]
+        )
+    )
+
+
+@lru_cache(maxsize=16)
+def _container_file_policy(
+    rules: tuple[Rule, ...], kind: Literal["file_read", "file_write"]
+) -> PolicySet:
+    guest_rules = []
+    for rule in rules:
+        match = rule.match
+        if isinstance(match, PathMatch) and match.kind in {"path", "file_write"}:
+            # Preserve case for the Linux guest even when the policy was loaded on Windows.
+            guest_match = match.model_copy(update={"glob": match.glob.replace("\\", "/")})
+            guest_rules.append(rule.model_copy(update={"match": guest_match}))
+    roots = ("/workspace", "/host") if kind == "file_read" else ("/workspace",)
+    return PolicySet(rules=tuple(guest_rules), permitted_roots=roots)
 
 
 class RequestHandler:
@@ -46,6 +141,20 @@ class RequestHandler:
         self._seen: dict[str, set[str]] = {}
         self._locked_sessions: set[str] = set()
         self._lock = asyncio.Lock()
+
+    async def _claim(self, session_id: str, request_id: str) -> bool:
+        async with self._lock:
+            seen = self._seen.setdefault(session_id, set())
+            if request_id in seen:
+                with suppress(Exception):
+                    self._metrics.record_duplicate()
+                return False
+            if session_id in self._locked_sessions or len(seen) >= self.capacity:
+                # Keep the session locked until teardown, without evicting IDs.
+                self._locked_sessions.add(session_id)
+                return False
+            seen.add(request_id)
+            return True
 
     async def handle(
         self,
@@ -68,18 +177,8 @@ class RequestHandler:
         if not isinstance(request_id, str) or not request_id:
             log.warning("request_ignored reason=invalid_id session=%s", session_id)
             return None
-        async with self._lock:
-            seen = self._seen.setdefault(session_id, set())
-            if request_id in seen:
-                with suppress(Exception):
-                    self._metrics.record_duplicate()
-                return None
-            if session_id in self._locked_sessions or len(seen) >= self.capacity:
-                self._locked_sessions.add(session_id)
-                # Do not emit an unaudited verdict or evict IDs to make room.
-                # Silence is a runtime deny; this session stays locked until teardown.
-                return None
-            seen.add(request_id)
+        if not await self._claim(session_id, request_id):
+            return None
 
         started = monotonic()
         decision = Decision(allow=False, source="default")
@@ -190,16 +289,7 @@ class RequestHandler:
             "event_type": kind if isinstance(kind, str) else "unknown",
             "allow": allow,
             "source": decision.source,
-            "rule_ids": list(
-                dict.fromkeys(
-                    ([decision.rule_id] if decision.rule_id else [])
-                    + [
-                        item.removeprefix("matched:")
-                        for item in decision.trace
-                        if item.startswith("matched:")
-                    ]
-                )
-            ),
+            "rule_ids": _matched_rule_ids(decision),
             "latency_ms": latency_ms,
             "policy_hash": snapshot.policy_hash if snapshot is not None else None,
             "payload": record_payload,
@@ -229,6 +319,13 @@ class RequestHandler:
         # UI data to the final result; an AuditWriter exception means no record
         # was accepted, so there is no persisted allow/deny mismatch.
         record["allow"] = allow
+        await self._publish_decision(record, allow, started)
+        reply = {"id": request_id, "allow": allow}
+        if allow and file_access is not None and file_access.result is not None:
+            return {**reply, "result": file_access.result}
+        return reply
+
+    async def _publish_decision(self, record: dict[str, Any], allow: bool, started: float) -> None:
         try:
             remaining = self.timeout - (monotonic() - started)
             if remaining > 0:
@@ -237,10 +334,385 @@ class RequestHandler:
             log.warning("request_event_publish_failed")
         with suppress(Exception):
             self._metrics.record_decision(allow, (monotonic() - started) * 1000)
-        reply = {"id": request_id, "allow": allow}
-        if allow and file_access is not None and file_access.result is not None:
-            return {**reply, "result": file_access.result}
-        return reply
+
+    async def handle_mcp_write(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: WriteFileArguments,
+        snapshot: PolicySnapshot | None,
+        *,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        dispatch: Callable[[WriteFileArguments, Callable[[str], None]], Awaitable[dict[str, Any]]],
+    ) -> WriteFileResult | None:
+        """Authorize a validated container write and record its execution outcome."""
+        content = arguments["content"]
+        metadata = mcp_audit_arguments(arguments)
+
+        async def write(
+            path: str, correlate: Callable[[str], None]
+        ) -> tuple[WriteFileResult | None, dict[str, Any]]:
+            reply = await dispatch({"path": path, "content": content}, correlate)
+            count = reply.get("bytes_written")
+            if (
+                reply.get("type") == "fs.write.result"
+                and type(count) is int
+                and count == metadata["content_bytes"]
+            ):
+                return {"bytes_written": count}, {}
+            return None, {}
+
+        return await self._handle_mcp_file(
+            session_id,
+            call,
+            "file_write",
+            metadata,
+            snapshot,
+            audit_writer=audit_writer,
+            audit_completion=audit_completion,
+            still_running=still_running,
+            operation=write,
+        )
+
+    async def handle_mcp_read(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: ReadFileArguments,
+        snapshot: PolicySnapshot | None,
+        *,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        dispatch: Callable[[dict[str, Any], Callable[[str], None]], Awaitable[dict[str, Any]]],
+    ) -> ReadFileResult | None:
+        """Authorize a complete bounded scan and record the outcome of the projected page."""
+        offset = arguments.get("offset", 0)
+        limit = arguments.get("limit", READ_CHUNK_BYTES)
+        metadata = {**mcp_audit_arguments(arguments), "offset": offset, "limit": limit}
+
+        async def read(
+            path: str, correlate: Callable[[str], None]
+        ) -> tuple[ReadFileResult | None, dict[str, Any]]:
+            async def fetch(chunk: dict[str, Any]) -> dict[str, Any]:
+                return await dispatch(chunk, correlate)
+
+            return await read_file(path, offset, limit, fetch, still_running)
+
+        return await self._handle_mcp_file(
+            session_id,
+            call,
+            "file_read",
+            metadata,
+            snapshot,
+            audit_writer=audit_writer,
+            audit_completion=audit_completion,
+            still_running=still_running,
+            operation=read,
+        )
+
+    async def handle_mcp_session(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: BeginTaskArguments | dict[str, Any],
+        snapshot: PolicySnapshot | None,
+        *,
+        sessions: SessionManager,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+    ) -> BeginTaskResult | SessionInfoResult | None:
+        name: Literal["begin_task", "session_info"] = (
+            "begin_task" if call.tool == "begin_task" else "session_info"
+        )
+        summary = filter_secrets(arguments["summary"]) if name == "begin_task" else None
+        metadata = mcp_audit_arguments(arguments)
+        audit_fields = {"redacted": True} if summary is not None and summary.changed else {}
+
+        def evaluate() -> Decision:
+            assert snapshot is not None
+            return snapshot.policy_set.evaluate(PolicyEvent(kind="capability", capability=name))
+
+        async def operation(
+            _correlate: Callable[[str], None],
+        ) -> tuple[BeginTaskResult | SessionInfoResult, dict[str, Any]]:
+            if summary is not None:
+                assert call.request_id is not None
+                task = sessions.append_task(UUID(session_id), summary.text, call.request_id)
+                return {"recorded": True}, {"task_context": task.model_dump(mode="json")}
+            info = sessions.mcp_info(UUID(session_id))
+            filtered_fields = {key: filter_secrets(str(value)) for key, value in info.items()}
+            info = SessionInfoResult(
+                project_name=filtered_fields["project_name"].text,
+                image=filtered_fields["image"].text,
+                policy_name=filtered_fields["policy_name"].text,
+                started_at=filtered_fields["started_at"].text,
+            )
+            changed = any(field.changed for field in filtered_fields.values())
+            McpSchemas().outputs["session_info"].validate(info)
+            return info, ({"redacted": True} if changed else {})
+
+        return await self._handle_mcp_action(
+            session_id,
+            call,
+            metadata,
+            snapshot,
+            protected=lambda: False,
+            evaluate=evaluate,
+            audit_writer=audit_writer,
+            audit_completion=audit_completion,
+            still_running=still_running,
+            operation=operation,
+            read_only=name == "session_info",
+            audit_fields=audit_fields,
+        )
+
+    async def handle_mcp_command(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: RunCommandArguments,
+        snapshot: PolicySnapshot | None,
+        *,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        dispatch: Callable[[str, dict[str, Any], Callable[[str], None]], Awaitable[dict[str, Any]]],
+    ) -> RunCommandResult | None:
+        metadata = mcp_audit_arguments(arguments)
+        command, cwd = arguments["command"], arguments.get("cwd", "/workspace")
+        timeout_s = arguments.get("timeout_s", 120)
+        metadata.update(cwd=cwd, timeout_s=timeout_s)
+        scripts: tuple[str, ...] = ()
+
+        def evaluate() -> Decision:
+            nonlocal scripts
+            plan = inspect_command(command, cwd)
+            scripts = plan.scripts
+            assert snapshot is not None
+            return guest_exec_policy(snapshot.policy_set.rules).evaluate_all(plan.events)
+
+        async def prepare() -> bool:
+            for path in scripts:
+
+                async def read(
+                    file_path: str, correlate: Callable[[str], None]
+                ) -> tuple[bool | None, dict[str, Any]]:
+                    async def fetch(payload: dict[str, Any]) -> dict[str, Any]:
+                        return await dispatch("fs.read", payload, correlate)
+
+                    data = await collect_file(file_path, fetch, still_running, cap=256 * 1024)
+                    passed = await asyncio.to_thread(scan_script, data.decode("utf-8"))
+                    return (True if passed else None), {
+                        "content_bytes": len(data),
+                        "content_sha256": hashlib.sha256(data).hexdigest(),
+                    }
+
+                internal = McpAudit(
+                    call.tool, call.request_id, call.client, call.started, f"script.read:{path}"
+                )
+                passed = await self._handle_mcp_file(
+                    session_id,
+                    internal,
+                    "file_read",
+                    {"path": path},
+                    snapshot,
+                    audit_writer=audit_writer,
+                    audit_completion=audit_completion,
+                    still_running=still_running,
+                    operation=read,
+                )
+                if not passed:
+                    return False
+            return True
+
+        async def execute(
+            correlate: Callable[[str], None],
+        ) -> tuple[RunCommandResult | None, dict[str, Any]]:
+            operation_id = ""
+
+            def remember(value: str) -> None:
+                nonlocal operation_id
+                operation_id = value
+                correlate(value)
+
+            reply = await dispatch(
+                "exec.run", {"command": command, "cwd": cwd, "timeout_s": timeout_s}, remember
+            )
+            if (
+                reply.get("type") != "exec.result"
+                or reply.get("request_id") != operation_id
+                or reply.get("log_path") != f"/workspace/.sa/logs/{operation_id}.txt"
+            ):
+                raise ValueError("Invalid executor result")
+            return await asyncio.to_thread(command_result, reply)
+
+        return await self._handle_mcp_action(
+            session_id,
+            call,
+            metadata,
+            snapshot,
+            protected=lambda: False,
+            evaluate=evaluate,
+            audit_writer=audit_writer,
+            audit_completion=audit_completion,
+            still_running=still_running,
+            operation=execute,
+            list_operation_ids=True,
+            prepare=prepare,
+        )
+
+    async def _handle_mcp_file[T](
+        self,
+        session_id: str,
+        call: McpAudit,
+        kind: Literal["file_read", "file_write"],
+        metadata: dict[str, Any],
+        snapshot: PolicySnapshot | None,
+        *,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        operation: Callable[
+            [str, Callable[[str], None]], Awaitable[tuple[T | None, dict[str, Any]]]
+        ],
+    ) -> T | None:
+        path: str = metadata["path"]
+        protected = (
+            is_protected_workspace_read if kind == "file_read" else is_protected_workspace_write
+        )
+
+        def evaluate() -> Decision:
+            return (
+                _container_file_policy(snapshot.policy_set.rules, kind).evaluate_all(
+                    (PolicyEvent(kind=kind, path=path),)
+                )
+                if snapshot is not None
+                else Decision(allow=False, source="default")
+            )
+
+        return await self._handle_mcp_action(
+            session_id,
+            call,
+            metadata,
+            snapshot,
+            protected=lambda: protected(path),
+            evaluate=evaluate,
+            audit_writer=audit_writer,
+            audit_completion=audit_completion,
+            still_running=still_running,
+            operation=lambda correlate: operation(path, correlate),
+            list_operation_ids=kind == "file_read",
+        )
+
+    async def _handle_mcp_action[T](
+        self,
+        session_id: str,
+        call: McpAudit,
+        metadata: dict[str, Any],
+        snapshot: PolicySnapshot | None,
+        *,
+        protected: Callable[[], bool],
+        evaluate: Callable[[], Decision],
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        operation: Callable[[Callable[[str], None]], Awaitable[tuple[T | None, dict[str, Any]]]],
+        list_operation_ids: bool = False,
+        prepare: Callable[[], Awaitable[bool]] | None = None,
+        read_only: bool = False,
+        audit_fields: dict[str, Any] | None = None,
+    ) -> T | None:
+        started = monotonic()
+        outcome = "policy_denied"
+        result: T | None = None
+        operation_ids: list[str] = []
+        rule_id: str | None = None
+        evidence: dict[str, Any] = dict(audit_fields or {})
+        authorized = False
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                if not await self._claim(session_id, str(call.request_id) + call.action):
+                    outcome = "request_ignored"
+                elif protected():
+                    outcome = "protected_path"
+                elif not still_running():
+                    outcome = "inactive_session"
+                elif snapshot is None:
+                    outcome = "policy_unavailable"
+                else:
+                    decision = await asyncio.to_thread(evaluate)
+                    rule_id = next(iter(_matched_rule_ids(decision)), None)
+                    authorized = decision.allow
+            if authorized and prepare is not None:
+                outcome = "script_declined"
+                authorized = await prepare()
+            if authorized:
+                authorized = False
+                outcome = "inactive_session"
+                if still_running():
+                    outcome = "authorization_audit_failed"
+                    if audit_writer is not None:
+                        remaining = (
+                            self.timeout
+                            if prepare is not None
+                            else self.timeout - (monotonic() - started)
+                        )
+                        if not read_only:
+                            async with asyncio.timeout(remaining):
+                                await audit_writer.record_durable(
+                                    call.event(
+                                        "mcp.authorized",
+                                        "authorized",
+                                        arguments=metadata,
+                                        decision="allowed",
+                                        rule_id=rule_id,
+                                        **(audit_fields or {}),
+                                    ),
+                                    remaining,
+                                )
+                        authorized = True
+            if authorized and still_running():
+                outcome = "executor_failure"
+                result, operation_evidence = await operation(operation_ids.append)
+                evidence.update(operation_evidence)
+                if result is not None:
+                    outcome = "completed" if still_running() else "inactive_session"
+                    if outcome == "inactive_session":
+                        result = None
+        except TimeoutError:
+            if outcome != "authorization_audit_failed":
+                outcome = "timeout"
+        except ReadDeclined as error:
+            outcome = str(error)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as error:
+            log.warning("mcp_file_failed error_type=%s", type(error).__name__)
+        finally:
+            if list_operation_ids:
+                evidence["executor_request_ids"] = operation_ids
+            record = call.event(
+                "mcp.completed",
+                outcome,
+                arguments=metadata,
+                decision="allowed" if result is not None else "declined",
+                allow=result is not None,
+                rule_id=rule_id,
+                executor_request_id=operation_ids[-1] if operation_ids else None,
+                **evidence,
+            )
+            recorded = await audit_completion(record)
+            if not recorded:
+                result = None
+                record["allow"] = False
+            await self._publish_decision(record, result is not None, started)
+        return result if still_running() else None
 
     @staticmethod
     async def _file_result(

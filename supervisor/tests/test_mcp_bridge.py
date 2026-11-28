@@ -42,6 +42,7 @@ from supervisor.mcp_supervisor import (
     ToolCall,
 )
 from supervisor.mcp_types import SERVER_INSTRUCTIONS
+from supervisor.policy import CapabilityMatch, PolicySet, Rule
 from supervisor.private_files import _user_sid
 from supervisor.sessions import SessionManager
 
@@ -66,6 +67,9 @@ async def running(
     app = create_app(
         "test-control-only",
         audit_root=state,
+        policy=PolicySet(
+            (Rule(id="info", kind="allow", match=CapabilityMatch(name="session_info")),)
+        ),
         mcp_token=token,
         mcp_handlers=handlers,
         request_shutdown=lambda: None,
@@ -265,7 +269,12 @@ def test_queue_session_replacement_and_rate_limit() -> None:
             await asyncio.Future()
             return {}
 
-        service = McpService(manager, lambda _sid, _event: True, {"run_command": handler})
+        async def info(context: CallContext, _arguments: dict[str, Any]) -> dict[str, Any]:
+            return dict(manager.mcp_info(context.session_id))
+
+        service = McpService(
+            manager, lambda _sid, _event: True, {"run_command": handler, "session_info": info}
+        )
 
         def replace() -> None:
             active = manager.create()

@@ -27,6 +27,7 @@ export interface AuditCounters {
 }
 
 export interface EventPage {
+  task_context?: { summary: string; timestamp: string; request_id: string } | null
   events: AuditRecord[]
   latest_seq: number
   has_older: boolean

@@ -8,6 +8,7 @@ from .holder import PolicyHolder, PolicySnapshot
 from .loader import Diagnostic, LoadResult, PolicyFileError, load_policy_file
 from .locations import PolicyInfo, PolicyLocationError, PolicyLocations
 from .models import (
+    CapabilityMatch,
     Decision,
     ExecMatch,
     HostToolMatch,
@@ -21,6 +22,7 @@ from .models import (
 from .reload import ReloadService
 
 __all__ = [
+    "CapabilityMatch",
     "Decision",
     "ExecMatch",
     "HostToolMatch",
