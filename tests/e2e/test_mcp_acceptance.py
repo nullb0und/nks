@@ -146,7 +146,14 @@ def test_proposed_mcp_stdio_acceptance(
                         "recorded": True
                     }
                 info = call("session_info", {})["structuredContent"]
-                assert set(info) == {"project_name", "image", "policy_name", "started_at"}
+                assert set(info) == {
+                    "project_name",
+                    "image",
+                    "policy_name",
+                    "started_at",
+                    "version",
+                }
+                assert info["version"] == __version__
                 assert info["policy_name"] == "claude-desktop-default"
                 assert call("run_command", {"command": "echo SA58_UNIQUE_ECHO_7"})[
                     "structuredContent"

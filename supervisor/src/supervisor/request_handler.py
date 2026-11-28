@@ -452,6 +452,7 @@ class RequestHandler:
                 image=filtered_fields["image"].text,
                 policy_name=filtered_fields["policy_name"].text,
                 started_at=filtered_fields["started_at"].text,
+                version=info["version"],
             )
             changed = any(field.changed for field in filtered_fields.values())
             McpSchemas().outputs["session_info"].validate(info)

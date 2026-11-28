@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import shutil
@@ -33,11 +34,12 @@ def host_triple() -> str:
     raise RuntimeError(f"Unsupported native sidecar target: {triple}")
 
 
-def stage_data(stage: Path) -> list[str]:
+def stage_data(stage: Path, catalog: Path = CATALOG) -> list[str]:
     package_data = stage / "supervisor"
     schemas_target = package_data / "_schemas"
     schemas_target.mkdir(parents=True)
-    shutil.copy2(CATALOG, package_data / "_catalog.yaml")
+    shutil.copy2(catalog, package_data / "_catalog.yaml")
+    shutil.copy2(TAURI_DIR / "tauri.conf.json", package_data / "_desktop_version.json")
     presets_target = package_data / "presets"
     presets_target.mkdir()
 
@@ -47,6 +49,8 @@ def stage_data(stage: Path) -> list[str]:
         [
             "--add-data",
             f"{package_data / '_catalog.yaml'}{separator}supervisor",
+            "--add-data",
+            f"{package_data / '_desktop_version.json'}{separator}supervisor",
         ]
     )
     schemas = sorted(SCHEMA_DIR.rglob("*.schema.json"))
@@ -67,6 +71,9 @@ def stage_data(stage: Path) -> list[str]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", type=Path, default=CATALOG)
+    options = parser.parse_args()
     if sys.version_info[:2] != (3, 12):
         raise RuntimeError("Build the frozen supervisor with Python 3.12")
     with SUPERVISOR_PROJECT.open("rb") as file:
@@ -91,7 +98,7 @@ def main() -> None:
     )
 
     with tempfile.TemporaryDirectory(prefix="saw-supervisor-data-") as temporary:
-        data_args = stage_data(Path(temporary))
+        data_args = stage_data(Path(temporary), options.catalog)
         command = [
             sys.executable,
             "-m",

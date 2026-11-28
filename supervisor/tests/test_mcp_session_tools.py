@@ -24,6 +24,8 @@ from test_mcp_write import (
 )
 from test_mcp_write import rig as rig
 
+from supervisor import __version__
+
 KEY = "AKIAIOSFODNN7EXAMPLE"  # Documented AWS example access key; test fixture only.
 
 
@@ -167,7 +169,8 @@ def test_audit_failure_is_bare_decline_without_replay(
 def test_session_info_exact_fields_filtered_and_single_durable_record(rig: Rig) -> None:
     result, call_id = rig.call("session_info", {})
     info = result["structuredContent"]
-    assert set(info) == {"project_name", "image", "policy_name", "started_at"}
+    assert set(info) == {"project_name", "image", "policy_name", "started_at", "version"}
+    assert info["version"] == __version__
     assert info["policy_name"] == POLICY_NAME
     assert json.loads(result["content"][0]["text"]) == info
     assert len(log_events(rig.log, call_id)) == 1

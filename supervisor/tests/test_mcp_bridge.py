@@ -174,7 +174,9 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                     "image",
                     "policy_name",
                     "started_at",
+                    "version",
                 }
+                assert result.structuredContent["version"] == __version__
                 assert result.content == [
                     types.TextContent(type="text", text=json.dumps(result.structuredContent))
                 ]

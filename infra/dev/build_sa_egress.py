@@ -49,14 +49,17 @@ def stage_context(directory: Path, supplied_wheel: Path | None) -> None:
     shutil.copy2(DOCKERFILE, directory / "Dockerfile")
 
 
-def build(tag: str, wheel: Path | None) -> str:
+def build(tag: str, wheel: Path | None, *, labels: tuple[str, ...] = ()) -> str:
     with tempfile.TemporaryDirectory(prefix="sa-egress-build-") as temporary:
         root = Path(temporary)
         context = root / "context"
         context.mkdir()
         stage_context(context, wheel)
+        command = ["docker", "build", "--tag", tag]
+        for label in labels:
+            command.extend(("--label", label))
         subprocess.run(
-            ["docker", "build", "--tag", tag, str(context)],
+            [*command, str(context)],
             stdout=sys.stderr,
             check=True,
         )

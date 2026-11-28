@@ -1,0 +1,194 @@
+name: Beta installers
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-inputs:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - id: version
+        shell: bash
+        run: |
+          version=$(uv run --locked --python 3.12 python infra/dev/beta_assets.py version)
+          test "$GITHUB_REF" = "refs/tags/v$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish pinned sandbox images and verify anonymous access
+        run: uv run --locked --python 3.12 python infra/dev/beta_assets.py images "$GITHUB_REPOSITORY" beta-inputs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build executor for Linux containers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools binutils
+          cargo build --locked --manifest-path runtime/Cargo.toml --release --target x86_64-unknown-linux-musl -p sa-agent
+          python3 infra/scripts/check_runtime_artifact.py runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+          cp runtime/target/x86_64-unknown-linux-musl/release/sa-agent beta-inputs/agent
+      - name: Pack Linux extension
+        run: uv run --locked --python 3.12 python infra/dev/build_claude_extension.py --output-dir beta-inputs/extensions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-inputs-linux
+          path: beta-inputs/
+          if-no-files-found: error
+          overwrite: true
+
+  windows-inputs:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pack Windows extension
+        shell: pwsh
+        run: uv run --locked --python 3.12 python infra/dev/build_claude_extension.py --output-dir beta-inputs/extensions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-inputs-windows
+          path: beta-inputs/
+          if-no-files-found: error
+          overwrite: true
+
+  installer:
+    needs: [linux-inputs, windows-inputs]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      BETA_VERSION: ${{ needs.linux-inputs.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: beta-inputs-linux
+          path: beta-inputs/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: beta-inputs-windows
+          path: beta-inputs/windows
+      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.8.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Linux bundler dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+      - name: Build supervisor and stage both extensions
+        run: |
+          uv run --locked --python 3.12 --with pyinstaller==6.22.3 python infra/dev/build_supervisor_sidecar.py --catalog beta-inputs/linux/catalog.yaml
+          uv run --locked --python 3.12 python infra/dev/beta_assets.py stage beta-inputs
+      - run: pnpm --dir ui install --frozen-lockfile
+      - name: Build Linux Debian package and AppImage
+        if: runner.os == 'Linux'
+        working-directory: ui
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: ./node_modules/.bin/tauri build --verbose --config src-tauri/target/beta/tauri.conf.json --bundles deb,appimage -- --locked
+      - name: Build Windows NSIS installer
+        if: runner.os == 'Windows'
+        working-directory: ui
+        shell: pwsh
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/target/beta/tauri.conf.json --bundles nsis '--' '--locked'
+      - name: Test Linux installation and portable launch in clean Ubuntu 22.04
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p beta-dist
+          cp ui/src-tauri/target/release/bundle/deb/*.deb "beta-dist/saw-$BETA_VERSION-linux-x86_64.deb"
+          cp ui/src-tauri/target/release/bundle/appimage/*.AppImage "beta-dist/saw-$BETA_VERSION-linux-x86_64.AppImage"
+          docker run --rm \
+            -e "BETA_VERSION=$BETA_VERSION" \
+            -v "$PWD/beta-dist:/packages:ro" \
+            -v "$PWD/infra/dev/smoke_beta_linux.sh:/smoke.sh:ro" \
+            ubuntu:22.04 bash /smoke.sh
+      - name: Test Windows install, launch, and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item beta-dist -ItemType Directory | Out-Null
+          $installer = "beta-dist/saw-$env:BETA_VERSION-windows-x86_64-setup.exe"
+          Copy-Item 'ui/src-tauri/target/release/bundle/nsis/*-setup.exe' $installer
+          ./infra/dev/smoke_beta_windows.ps1 -Installer (Resolve-Path $installer).Path -Version $env:BETA_VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-installers-${{ matrix.platform }}
+          path: beta-dist/
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [linux-inputs, installer]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BETA_VERSION: ${{ needs.linux-inputs.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: beta-installers-*
+          merge-multiple: true
+          path: beta-dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: beta-inputs-*
+          path: beta-inputs
+      - name: Publish unsigned pre-release and checksums
+        run: |
+          cp beta-inputs/beta-inputs-{linux,windows}/extensions/*.mcpb beta-dist/
+          (cd beta-dist && sha256sum -- *.deb *.AppImage *.exe *.mcpb > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+            --title "SAW Beta $BETA_VERSION" --notes-file docs/runbooks/beta-install.md beta-dist/*

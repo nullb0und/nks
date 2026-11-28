@@ -23,6 +23,7 @@ FIXTURES: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             "image": "ubuntu-python",
             "policy_name": "Default",
             "started_at": START,
+            "version": "1.2.3",
         },
     ),
     "run_command": (

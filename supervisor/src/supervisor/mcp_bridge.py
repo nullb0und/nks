@@ -17,6 +17,7 @@ import httpx2
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.shared.message import SessionMessage
 from pydantic import ValidationError
 
@@ -170,6 +171,38 @@ class McpBridge:
             return error(TOOL_FAILED)
 
 
+def bridge_server(bridge: McpBridge) -> Server[Any, Any]:
+    server: Server[Any, Any] = Server(
+        "saw-supervisor", version=__version__, instructions=load_catalog()["instructions"]
+    )
+
+    @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
+    async def list_tools() -> list[types.Tool]:
+        return bridge.tools
+
+    @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
+    async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        return await bridge.call(name, arguments)
+
+    return server
+
+
+def selftest() -> None:
+    async def probe() -> None:
+        from supervisor.mcp_contract import McpSchemas
+
+        McpSchemas()
+        async with asyncio.timeout(5), httpx2.AsyncClient(trust_env=False) as http:
+            bridge = McpBridge(Path.cwd(), http)
+            async with create_connected_server_and_client_session(bridge_server(bridge)) as client:
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                if "session_info" not in names or names != bridge.names:
+                    raise RuntimeError("The packaged MCP tool catalog did not load")
+
+    asyncio.run(probe())
+    print(f"SAW MCP self-test passed ({__version__})")
+
+
 async def run_bridge(state_dir: Path, launch_app: Path | None = None) -> None:
     # The SDK may include malformed incoming data in debug/warning logs.
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
@@ -177,17 +210,7 @@ async def run_bridge(state_dir: Path, launch_app: Path | None = None) -> None:
         trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(5405, connect=2, pool=2)
     ) as http:
         bridge = McpBridge(state_dir, http, launch_app)
-        server: Server[Any, Any] = Server(
-            "saw-supervisor", version=__version__, instructions=load_catalog()["instructions"]
-        )
-
-        @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
-        async def list_tools() -> list[types.Tool]:
-            return bridge.tools
-
-        @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
-        async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-            return await bridge.call(name, arguments)
+        server = bridge_server(bridge)
 
         # Keep the original process streams open for the frozen launcher to flush.
         if isinstance(sys.stdin, TextIOWrapper):

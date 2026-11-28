@@ -14,6 +14,7 @@ import uvicorn
 
 from supervisor import __version__
 from supervisor.app import create_app
+from supervisor.catalog import is_published_image
 from supervisor.docker_mgr import DockerManager, RuntimeLaunch
 from supervisor.egress_preflight import PREFLIGHT_PORT_ENV, parse_preflight_port
 from supervisor.listeners import MAX_MESSAGE_BYTES, bind_loopback
@@ -28,12 +29,20 @@ def main() -> None:
 
         bridge_parser = argparse.ArgumentParser(prog="saw-supervisor mcp")
         bridge_parser.add_argument(
+            "--selftest", action="store_true", help="Check the bundled MCP contract and server"
+        )
+        bridge_parser.add_argument(
             "--state-dir", type=Path, default=os.getenv("SAW_STATE_DIR") or Path.home() / ".saw"
         )
         bridge_parser.add_argument(
             "--launch-app", type=Path, help="Absolute app executable to launch on demand"
         )
         bridge = bridge_parser.parse_args(sys.argv[2:])
+        if bridge.selftest:
+            from supervisor.mcp_bridge import selftest
+
+            selftest()
+            return
         if bridge.launch_app is not None and (
             not bridge.launch_app.is_absolute() or not bridge.launch_app.is_file()
         ):
@@ -43,6 +52,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run the local supervisor", epilog="Use 'mcp --help' for the stdio bridge."
     )
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--port", type=int, default=0, help="Loopback port (default: OS-assigned)")
     parser.add_argument(
         "--runtime-mock", action="store_true", help="Enable the SA-12 echo-only model fixture"
@@ -70,6 +80,7 @@ def main() -> None:
     )
     parser.add_argument("--egress-image", default=os.getenv("SAW_EGRESS_IMAGE"))
     parser.add_argument("--egress-image-id", default=os.getenv("SAW_EGRESS_IMAGE_ID"))
+    parser.add_argument("--beta-release", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--channel-socket", type=Path, help="Base path for per-session Linux channel sockets"
     )
@@ -82,6 +93,16 @@ def main() -> None:
         parser.error("SAW_EGRESS_MODE must be off or proxy")
     if args.egress_mode == "proxy" and args.runtime_dir is None:
         parser.error("Proxy mode requires --runtime-dir")
+    if args.beta_release:
+        if (
+            args.egress_mode != "proxy"
+            or args.runtime_mode != "executor"
+            or not args.egress_image
+            or not is_published_image(args.egress_image)
+        ):
+            parser.error("The beta runtime requires its digest-pinned egress image and executor")
+        if args.state_dir is None:
+            args.state_dir = Path.home() / ".saw"
     preflight_port = None
     if args.egress_mode == "proxy":
         try:
@@ -123,6 +144,7 @@ def main() -> None:
                 expected_image_id=args.egress_image_id,
                 desktop_proxy=sys.platform == "win32" and args.egress_mode == "proxy",
                 executor=args.runtime_mode == "executor",
+                beta_release=args.beta_release,
             )
 
         def request_shutdown() -> None:

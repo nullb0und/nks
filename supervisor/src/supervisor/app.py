@@ -32,7 +32,7 @@ from starlette.websockets import WebSocketDisconnect
 from supervisor import __version__
 from supervisor.audit import AuditError, AuditWriter
 from supervisor.audit_feed import AuditFeed, audit_path, audit_sessions, parsed_command
-from supervisor.catalog import ImageCatalog
+from supervisor.catalog import ImageCatalog, is_published_image
 from supervisor.chat import Chat, Transcript, Turn, archived_sessions
 from supervisor.contracts import REQUEST_TYPES, message_validator
 from supervisor.docker_mgr import (
@@ -968,6 +968,16 @@ def create_app(
                         executor=runtime_launch.executor,
                     )
                     if managed_proxy:
+                        if runtime_launch.beta_release:
+                            egress_image = runtime_launch.egress_image
+                            if not (
+                                is_published_image(image.image)
+                                and egress_image is not None
+                                and is_published_image(egress_image)
+                            ):
+                                raise DockerFailure(DockerCode.INVALID_CONFIG, "beta_catalog")
+                            await asyncio.to_thread(docker_manager.ensure_image, image.image)
+                            await asyncio.to_thread(docker_manager.ensure_image, egress_image)
                         image_digest = await asyncio.to_thread(
                             docker_manager.local_image_digest, image.image
                         )

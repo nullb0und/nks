@@ -339,6 +339,7 @@ class RuntimeLaunch:
     expected_image_id: str | None = None
     desktop_proxy: bool = False
     executor: bool = False
+    beta_release: bool = False
 
 
 class DockerManager:

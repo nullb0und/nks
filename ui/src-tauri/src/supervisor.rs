@@ -83,6 +83,25 @@ pub(crate) async fn start_supervisor(
     } else if std::env::var_os("SAW_RUNTIME_MODE").is_none() {
         command = command.env("SAW_RUNTIME_MODE", "gateway-agent");
     }
+    let beta = crate::beta::BetaRelease::load(&app)?;
+    if let Some((release, runtime)) = &beta {
+        crate::beta::verify_docker().await?;
+        let runtime = crate::beta::stage_runtime(&app, runtime)?;
+        if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
+            let bridge = std::env::current_exe()
+                .map_err(|_| "Could not find the AppImage’s supervisor.")?
+                .with_file_name("supervisor");
+            crate::beta::installed_bridge(&app, bridge)?;
+        }
+        command = command
+            .arg("--beta-release")
+            .env("SAW_RUNTIME_DIR", runtime)
+            .env("SAW_RUNTIME_MODE", "executor")
+            .env("SAW_MODEL_GATEWAY", "0")
+            .env("SAW_EGRESS_MODE", "proxy")
+            .env("SAW_EGRESS_IMAGE", &release.egress_image)
+            .env("SAW_EGRESS_IMAGE_ID", &release.egress_image_id);
+    }
     let (mut events, child) = command
         .set_process_group(true)
         .spawn()
@@ -102,7 +121,11 @@ pub(crate) async fn start_supervisor(
     .flatten();
     let Some(ready) = ready else {
         let _ = child.kill();
-        return Err("Supervisor did not provide a valid READY record");
+        return Err(if beta.is_some() {
+            "The beta supervisor could not start. Check that Docker is running and your account can access it, then retry."
+        } else {
+            "Supervisor did not provide a valid READY record"
+        });
     };
     let pid = child.pid();
     let info = SupervisorInfo { pid, ready };

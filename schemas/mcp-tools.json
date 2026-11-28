@@ -56,7 +56,7 @@
     },
     {
       "name": "session_info",
-      "description": "Get the active session's project name, image, policy name, and start time.",
+      "description": "Get the active session's project, image, policy, start time, and SAW version.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -87,13 +87,19 @@
           "started_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$",
+            "maxLength": 64
           }
         },
         "required": [
           "project_name",
           "image",
           "policy_name",
-          "started_at"
+          "started_at",
+          "version"
         ]
       }
     },

@@ -9,6 +9,13 @@ import yaml
 
 _IMAGE_ID = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
 _IMAGE_REF = re.compile(r"saw/[a-z][a-z0-9-]{0,62}:[0-9]+\.[0-9]+\.[0-9]+\Z")
+_PUBLISHED_REF = re.compile(
+    r"ghcr\.io/(?:[a-z0-9][a-z0-9._-]*/)+[a-z0-9][a-z0-9._-]*@sha256:[0-9a-f]{64}\Z"
+)
+
+
+def is_published_image(image: str) -> bool:
+    return _PUBLISHED_REF.fullmatch(image) is not None
 
 
 @dataclass(frozen=True)
@@ -51,8 +58,10 @@ class ImageCatalog:
             if not all(isinstance(record[field], str) and record[field] for field in expected):
                 raise CatalogError("Image catalog values must be nonempty strings")
             image = CatalogImage(**record)
-            if not _IMAGE_ID.fullmatch(image.id) or not _IMAGE_REF.fullmatch(image.image):
-                raise CatalogError("An image ID or local image reference is invalid")
+            if not _IMAGE_ID.fullmatch(image.id) or not (
+                _IMAGE_REF.fullmatch(image.image) or is_published_image(image.image)
+            ):
+                raise CatalogError("An image ID or reviewed image reference is invalid")
             if image.id in images or image.image in references:
                 raise CatalogError("Image IDs and local image references must be unique")
             if (
