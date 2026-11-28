@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tauri::{Manager, State};
 
 mod account;
+mod claude_config;
+mod claude_setup;
 mod settings;
 mod supervisor;
 
@@ -14,34 +16,6 @@ pub(crate) struct DesktopFeatures {
 #[tauri::command]
 fn desktop_features(features: State<'_, DesktopFeatures>) -> DesktopFeatures {
     *features.inner()
-}
-
-#[tauri::command]
-fn claude_bridge_entry() -> Result<serde_json::Value, &'static str> {
-    let filename = if cfg!(windows) {
-        "supervisor.exe"
-    } else {
-        "supervisor"
-    };
-    let command = std::env::current_exe()
-        .map_err(|_| "Could not locate the installed bridge")?
-        .with_file_name(filename);
-    if !command.is_file() {
-        return Err("Could not locate the installed bridge");
-    }
-    let mut args = vec!["mcp".into()];
-    if let Some(directory) = std::env::var_os("SAW_STATE_DIR").filter(|value| !value.is_empty()) {
-        let directory = std::path::absolute(directory).map_err(|_| "Invalid SAW state path")?;
-        args.push("--state-dir".into());
-        args.push(
-            directory
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "Invalid SAW state path")?,
-        );
-    }
-    let command = command.to_str().ok_or("Invalid bridge path")?;
-    Ok(serde_json::json!({"command": command, "args": args}))
 }
 
 #[tauri::command]
@@ -96,7 +70,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_chat_link,
             desktop_features,
-            claude_bridge_entry,
+            claude_setup::claude_setup,
+            claude_setup::reveal_claude_extension,
+            claude_setup::update_claude_config,
             supervisor::start_supervisor,
             supervisor::stop_supervisor,
             account::login,

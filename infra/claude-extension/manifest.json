@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.3.schema.json",
+  "manifest_version": "0.3",
+  "name": "saw-sandbox",
+  "display_name": "SAW Sandbox",
+  "version": "0.1.0",
+  "description": "Connect Claude Desktop to a running Sandboxed Agent Workbench session.",
+  "author": { "name": "Sandboxed Agent Workbench" },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/sa-supervisor",
+    "mcp_config": {
+      "command": "${__dirname}/server/sa-supervisor",
+      "args": ["mcp", "${user_config.bridge}"],
+      "env": { "SAW_EXTENSION_STATE_DIR": "${user_config.state_directory}" }
+    }
+  },
+  "compatibility": { "platforms": ["win32", "linux"] },
+  "tools_generated": true,
+  "user_config": {
+    "bridge": {
+      "type": "file",
+      "title": "SAW bridge executable",
+      "description": "Choose the installed supervisor path shown in the SAW setup wizard.",
+      "required": true
+    },
+    "state_directory": {
+      "type": "string",
+      "title": "SAW state directory",
+      "description": "Leave empty unless the SAW wizard shows a custom state directory.",
+      "default": ""
+    }
+  }
+}

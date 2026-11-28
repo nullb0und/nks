@@ -147,15 +147,19 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 assert status["client"] == status["last_call"]["client"] == TEST_CLIENT.model_dump()
                 assert status["session"] is None and status["task_summary"] is None
                 assert status["no_session_call_at"] == status["last_call"]["at"]
+                first_check = status["last_session_info"]
+                assert first_check["client"] == TEST_CLIENT.model_dump()
                 sid = await start(http)
                 status = (await http.get("/mcp-status", headers=CONTROL)).json()
                 assert status["session"]["id"] == sid and status["no_session_call_at"] is None
+                assert status["last_session_info"] == first_check
                 summary = "Update README; password=fixture-private"
                 result = await mcp.call_tool("begin_task", {"summary": summary})
                 assert result.structuredContent == {"recorded": True}
                 status = (await http.get("/mcp-status", headers=CONTROL)).json()
                 assert status["task_summary"] == "Update README; [REDACTED]"
                 assert status["last_call"]["client"] == TEST_CLIENT.model_dump()
+                assert status["last_session_info"] == first_check
                 version_mismatch = await http.post(
                     "/mcp/tools/session_info",
                     headers={**scope, BRIDGE_VERSION_HEADER: "99.0.0"},
@@ -174,6 +178,10 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 assert result.content == [
                     types.TextContent(type="text", text=json.dumps(result.structuredContent))
                 ]
+                status = (await http.get("/mcp-status", headers=CONTROL)).json()
+                checked = status["last_session_info"]
+                assert checked["client"] == TEST_CLIENT.model_dump()
+                assert checked["request_id"] != first_check["request_id"]
                 assert (
                     await http.post(f"/sessions/{sid}/stop", headers=CONTROL)
                 ).status_code == 200
@@ -189,6 +197,7 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 assert [call["tool"] for call in calls] == ["begin_task", "session_info"]
                 assert all(call["client"] == TEST_CLIENT.name for call in calls)
                 assert all(call["client_version"] == TEST_CLIENT.version for call in calls)
+                assert calls[1]["request_id"] == checked["request_id"]
                 assert calls[0]["task_context"]["summary"] == "Update README; [REDACTED]"
                 assert "fixture-private" not in audit.read_text(encoding="utf-8")
                 stopped = (await http.get("/mcp-status", headers=CONTROL)).json()

@@ -5,11 +5,53 @@ first argument. The development entry point is `uv run saw-supervisor mcp`.
 `sa-supervisor` is also available as a Python console command. The native
 sidecar uses the same `mcp` subcommand.
 
-In SAW, open **Home** and select **Open Claude setup** to get the entry for
-Claude Desktop's `mcpServers` configuration. It includes the absolute path
-to the bundled supervisor and any custom `SAW_STATE_DIR`. For manual setup,
-place an entry like the one below under `mcpServers.sandbox` and follow the
-[manual acceptance checklist](mcp-policy-tuning.md#manual-acceptance-in-claude-desktop).
+In SAW, open **Home** and select **Open Claude setup**. Install the extension
+if the wizard shows an MCPB file. Use either the extension or the config file
+for Claude Desktop.
+
+1. Select **Show extension file** in SAW. In Claude Desktop, open **Settings**
+   → **Desktop app**, then select **Manage** next to **Extensions**. Older
+   versions list **Extensions** directly under **Settings**.
+2. Under **Advanced settings**, select **Install extension** (**Install
+   Extension** in the Ubuntu beta), choose the MCPB and follow the prompts.
+   In the extension settings, choose the installed
+   supervisor shown by SAW as the **SAW bridge executable**. Enter **SAW state
+   directory** only if the wizard shows a custom path. The bundled launcher
+   runs that installed binary with the `mcp` subcommand.
+3. Select **Test connection**, then ask Claude to call `session_info` using the
+   Sandbox tools. The indicator turns green when a new authenticated call
+   arrives. Start a session on SAW Home when you want to use the tools.
+
+You can always allow the SAW tools in Claude Desktop. The supervisor still
+checks the policy for each call. Manual approval keeps Claude Desktop’s
+per-call prompt. SAW controls calls through its own tools. Disable other local
+extensions and built-in tools with shell or file access while using the
+sandbox. [Claude Desktop extension settings](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
+
+### Config file and Claude Code
+
+Quit Claude Desktop first. Choose **Connect automatically** and confirm the
+path shown in the native dialog. SAW saves an exact backup of any existing file
+before updating `mcpServers.sandbox` atomically. It leaves invalid JSON and
+conflicting entries in place and displays the backup path for invalid JSON.
+**Disconnect** removes an entry only if it matches the installed bridge
+configuration. Quit and reopen Claude Desktop after a change. To disconnect an
+installed MCPB, remove it in Claude Desktop’s Extensions settings.
+
+- Windows uses `%APPDATA%\Claude\claude_desktop_config.json`. For the Microsoft
+  Store package, SAW also checks its `LocalCache\Roaming\Claude` profile under
+  `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc`.
+- Ubuntu uses `${XDG_CONFIG_HOME:-$HOME/.config}/Claude/claude_desktop_config.json`.
+  [MCP local-server guide](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+
+For Claude Code, select **Copy command** and run it in PowerShell on Windows
+or a terminal on Linux. The command uses the verified
+`claude mcp add --scope user --transport stdio sandbox -- <bridge> mcp` form
+and supplies the configured state directory if needed. Test it using the same
+wizard. [Claude Code MCP commands](https://code.claude.com/docs/en/mcp)
+
+For manual Claude Desktop setup, place the following entry under
+`mcpServers.sandbox`. Substitute the paths shown in the wizard.
 
 ```json
 {
@@ -22,6 +64,20 @@ The bridge defaults to `SAW_STATE_DIR` or `~/.saw`. It asks the user to open
 SAW when discovery is missing or the supervisor cannot be reached. Opt in to
 launching the installed desktop app with `--launch-app /absolute/path/to/app`.
 The executable path comes from local launch configuration.
+
+### Build the bundles
+
+Run `uv run --locked python infra/dev/build_claude_extension.py` on each
+native platform with Rust and Node installed. The script pins Anthropic’s
+`@anthropic-ai/mcpb` 2.1.2 CLI, sets the version from the Tauri app, and
+validates the MCPB 0.3 manifest while packing. Run it with `--verify` after
+building the supervisor sidecar to check that the bundled launcher starts the
+installed bridge over stdio. It stages the platform bundle
+and an installer resource overlay under `ui/src-tauri/target/mcpb`. Pass
+`--config src-tauri/target/mcpb/tauri.conf.json` to `pnpm --dir ui exec tauri build`
+when building the installer. The Desktop supervisor workflow includes the
+extension in the installer and uploads the standalone MCPB per platform.
+[MCPB manifest and tooling](https://github.com/modelcontextprotocol/mcpb)
 
 ## Discovery and session binding
 

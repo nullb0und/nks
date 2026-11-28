@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect, useReducer, useRef, useState } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 import type { Defaults, SessionOptions } from './desktop'
 import { SessionLaunchForm, type SessionLaunch } from './SessionSettings'
 import type { McpStatus, SupervisorApiClient } from './supervisorApi'
@@ -219,48 +218,5 @@ export function Home({
         </section>
       )}
     </div>
-  )
-}
-
-export function ClaudeSetup() {
-  const [entry, setEntry] = useState<string>()
-  const [error, setError] = useState(false)
-  useEffect(() => {
-    let active = true
-    void invoke<{ command: string; args: string[] }>('claude_bridge_entry').then(
-      (bridge) => {
-        if (active) setEntry(JSON.stringify({ sandbox: bridge }, null, 2))
-      },
-      () => {
-        if (active) setError(true)
-      },
-    )
-    return () => {
-      active = false
-    }
-  }, [])
-  return (
-    <section
-      id="claude-setup"
-      className="panel desktop-settings"
-      aria-labelledby="claude-setup-title"
-    >
-      <h2 id="claude-setup-title">Claude setup</h2>
-      <ol className="home-steps">
-        <li>
-          Add this entry under <code>mcpServers</code> in Claude Desktop’s local MCP configuration.
-        </li>
-        <li>
-          Restart Claude Desktop, start a session in SAW, and ask Claude to call{' '}
-          <code>session_info</code>.
-        </li>
-      </ol>
-      {entry && (
-        <pre className="claude-entry" aria-label="Claude MCP server entry">
-          {entry}
-        </pre>
-      )}
-      {error && <p role="alert">Could not locate the bundled supervisor.</p>}
-    </section>
   )
 }
