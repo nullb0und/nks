@@ -128,7 +128,9 @@ uv run --locked pytest supervisor/tests/test_mcp_bridge.py tests/schemas/test_mc
 
 `begin_task` and `session_info` require explicit session capability rules. For
 example, an allow rule can use `match: {kind: capability, name: begin_task}` or
-`match: {kind: capability, name: session_info}`. No preset is enabled implicitly.
+`match: {kind: capability, name: session_info}`. MCP-executor sessions without an explicit policy receive `claude-desktop-default`.
+Other sessions retain their existing selection behavior. See the
+[MCP policy tuning runbook](mcp-policy-tuning.md) for the proposed SA-66 checklist.
 
 `begin_task` filters the summary before storing it or sending it to the host
 feed. Each success appends a timestamped entry correlated with the bridge call

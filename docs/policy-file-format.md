@@ -63,8 +63,9 @@ the same name. Only `.yaml` files are listed or resolved by name.
 
 Session creation may include `policy_ref` in its request body. The selected
 policy is loaded and validated when the session is created, then captured as an
-immutable snapshot for that session. Omitting `policy_ref` preserves the existing
-in-memory policy behavior. An invalid named file rejects session creation with
+immutable snapshot for that session. For MCP-executor sessions, omitting `policy_ref` selects the shipped
+`claude-desktop-default.yaml`. Other sessions retain the existing in-memory policy
+or implicit `project-read.yaml` selection. An invalid named file rejects session creation with
 the loader's file/line/column diagnostics. Explicit file paths are supported by
 the location API only when a caller opts in; the session API accepts policy names.
 
