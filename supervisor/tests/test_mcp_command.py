@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI, WebSocket
 from supervisor.audit import AuditError, AuditWriter, verify
 from supervisor.executor import Executor, ExecutorUnavailable
-from supervisor.mcp_contract import INVALID_ARGUMENTS
+from supervisor.mcp_contract import INVALID_ARGUMENTS, fixed_error
 from supervisor.mcp_output import command_result
 from supervisor.policy.adapter import events_from_message
 from supervisor.policy.mcp import DETACH_COMMANDS, inspect_command
@@ -326,9 +326,9 @@ def test_argument_errors(rig: Rig, arguments: dict[str, Any]) -> None:
     assert result["content"][0]["text"] == INVALID_ARGUMENTS and not rig.dispatched
 
 
-def test_inactive_call_declines(rig: Rig) -> None:
+def test_inactive_call_returns_catalog_result(rig: Rig) -> None:
     rig.stop()
-    assert rig.call("run_command", {"command": "echo x"})[0] == DENIED
+    assert rig.call("run_command", {"command": "echo x"})[0] == fixed_error("no_active_session")
     assert not rig.dispatched
 
 

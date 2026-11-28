@@ -139,7 +139,7 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                     await http.post("/mcp/tools/session_info", headers=CONTROL, json={})
                 ).status_code == 401
                 result = await mcp.call_tool("session_info")
-                assert result.model_dump(exclude_none=True) == fixed_error("declined")
+                assert result.model_dump(exclude_none=True) == fixed_error("no_active_session")
                 assert (await http.get("/mcp-status", headers=CONTROL)).json() == {
                     "client": TEST_CLIENT.model_dump()
                 }

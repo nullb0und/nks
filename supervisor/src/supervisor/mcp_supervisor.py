@@ -205,7 +205,7 @@ class McpService:
         return fixed_error(
             "declined"
             if (
-                name in {"read_file", "run_command", "begin_task", "session_info"}
+                name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
                 and self._audited(name)
             )
             or name in self._declined_tools
@@ -215,7 +215,7 @@ class McpService:
     def _cancelled(self, name: str) -> ToolResult:
         return (
             fixed_error("declined")
-            if name in {"read_file", "run_command", "begin_task", "session_info"}
+            if name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
             and self._audited(name)
             else tool_error(CALL_CANCELLED)
         )
@@ -274,7 +274,7 @@ class McpService:
             )
 
         if binding is None or not self._is_running(binding):
-            return await reject("inactive_session", self._inactive(name))
+            return await reject("inactive_session", fixed_error("no_active_session"))
         if name not in self._schemas.inputs:
             return tool_error(TOOL_UNAVAILABLE)
         while binding.timestamps and binding.timestamps[0] <= now - 60:

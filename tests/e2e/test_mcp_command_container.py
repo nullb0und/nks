@@ -93,6 +93,19 @@ sys.stdout.buffer.write(b'TAIL\\n')
             ).exit_code
             == 0
         )
+        # The workload bypassing MCP still cannot write the root-owned .sa mount.
+        permissions = container.exec_run(
+            ["stat", "-c", "%u:%g %a", "/workspace/.sa"], user="10001:10001"
+        )
+        assert permissions.output.strip() == b"0:0 755"
+        for command in (
+            ["cp", "/workspace/output.py", "/workspace/.sa/cp-test"],
+            ["mv", "/workspace/output.py", "/workspace/.sa/mv-test"],
+            ["touch", "/workspace/.sa/touch-test"],
+            ["mkdir", "/workspace/.sa/mkdir-test"],
+        ):
+            denied = container.exec_run(command, user="10001:10001")
+            assert denied.exit_code != 0 and b"Permission denied" in denied.output
         raw = container.exec_run(["head", "-c", "1024", path], user="10001:10001").output
         assert AWS_EXAMPLE.encode() in raw  # The executor log remains raw at rest.
 

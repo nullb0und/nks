@@ -874,12 +874,24 @@ def create_app(
             selected_platform: Platform = "windows" if os.name == "nt" else "posix"
             permitted_roots = (project_root,) if project_root is not None else ()
             policy_ref = launch.policy_ref if launch is not None else None
-            if policy_ref is not None or (project is not None and selected_snapshot is None):
+            mcp_default = (
+                mcp_token is not None
+                and runtime_launch is not None
+                and runtime_launch.executor
+                and policy_ref is None
+            )
+            if (
+                mcp_default
+                or policy_ref is not None
+                or (project is not None and selected_snapshot is None)
+            ):
                 try:
                     source_path = (
                         policy_locations.resolve_policy(policy_ref)
                         if policy_ref is not None
-                        else Path(__file__).resolve().parent / "presets" / "project-read.yaml"
+                        else Path(__file__).resolve().parent
+                        / "presets"
+                        / ("claude-desktop-default.yaml" if mcp_default else "project-read.yaml")
                     )
                     loaded = load_policy_file(
                         source_path,

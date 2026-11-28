@@ -1,0 +1,129 @@
+# Claude Desktop MCP default. Baseline: balanced.yaml; Sprint 4 baseline UNVERIFIED.
+# Date: 2026-11-28
+# Tune during the sprint using the SA-66 manual script (not present in this repo).
+# Every tuning change must add a change-log entry and an adjacent # reason: comment.
+# Metadata stays balanced; session_info display name comes from this file name.
+# File-handling commands are excluded until their path arguments receive policy events.
+# Follow-up: authorize command path arguments; ADR-0011 defers syscall enforcement.
+# Network rules are unchanged. They do not authorize pip/npm/git/curl exec calls.
+# Managed egress still evaluates network rules, including traffic from allowed scripts.
+# Change log:
+# change: task.begin — Permit filtered task-context updates.
+# change: session.info — Permit filtered session metadata.
+# change: workspace.read — Read workspace files through read_file or script inspection; supervisor .sa floor applies.
+# change: workspace.write — Write workspace files through write_file; supervisor .sa floor applies.
+# change: command.log-read — Read raw command logs through read_file redaction; supervisor requires exact UUID paths.
+# change: exec.echo — Permit a literal command name only.
+# change: exec.pwd — Permit a literal command name only.
+# change: exec.true — Permit a literal command name only.
+# change: exec.false — Permit a literal command name only.
+# change: exec.python — Permit only the MCP inspected workspace-script form; interpreter flags decline.
+# change: exec.python3 — Permit only the MCP inspected workspace-script form; interpreter flags decline.
+# change: exec.bash — Permit only the MCP inspected workspace-script form; interpreter flags decline.
+# change: exec.sh — Permit only the MCP inspected workspace-script form; interpreter flags decline.
+# change: exec.node — Permit only the MCP inspected workspace-script form; interpreter flags decline.
+# Exclusions (default deny; each is a decision the user may relax later):
+# Exclude perl. # reason: not inspected by run_command
+# Exclude ruby. # reason: not inspected by run_command
+# Exclude make. # reason: not inspected by run_command
+# Exclude npm. # reason: not inspected by run_command
+# Exclude npx. # reason: not inspected by run_command
+# Exclude pip. # reason: not inspected by run_command
+# Exclude pip3. # reason: not inspected by run_command
+# Exclude curl. # reason: not inspected by run_command
+# Exclude wget. # reason: not inspected by run_command
+# Exclude git. # reason: not inspected by run_command
+# Exclude ssh. # reason: not inspected by run_command
+# Exclude scp. # reason: not inspected by run_command
+# Exclude docker. # reason: not inspected by run_command
+# Exclude sudo. # reason: not inspected by run_command
+# Exclude su. # reason: not inspected by run_command
+# Exclude env. # reason: not inspected by run_command
+# Exclude nohup. # reason: not inspected by run_command
+# Exclude eval. # reason: not inspected by run_command
+# Exclude xargs. # reason: not inspected by run_command
+# Exclude find. # reason: not inspected by run_command
+# Exclude awk. # reason: not inspected by run_command
+# Exclude any package manager. # reason: not inspected by run_command
+# Exclude wildcards such as python* and pip install*. # reason: not inspected by run_command
+# Exclude ls. # reason: command path arguments are not evaluated as file events
+# Exclude cat. # reason: command path arguments are not evaluated as file events
+# Exclude head. # reason: command path arguments are not evaluated as file events
+# Exclude tail. # reason: command path arguments are not evaluated as file events
+# Exclude wc. # reason: command path arguments are not evaluated as file events
+# Exclude grep. # reason: command path arguments are not evaluated as file events
+# Exclude cp. # reason: command path arguments are not evaluated as file events
+# Exclude mv. # reason: command path arguments are not evaluated as file events
+# Exclude touch. # reason: command path arguments are not evaluated as file events
+# Exclude mkdir. # reason: command path arguments are not evaluated as file events
+# Exclude sort. # reason: command path arguments are not evaluated as file events
+# Exclude uniq. # reason: command path arguments are not evaluated as file events
+# Exclude diff. # reason: command path arguments are not evaluated as file events
+# Exclude sed. # reason: e commands/flags execute code; -i writes bypass file tools
+# PROPOSED SA-30 network allowlist. See ADR-0010 for host evidence.
+version: 1
+preset: balanced
+hard_deny: []
+allow:
+  # reason: Permit filtered task-context updates.
+  - id: task.begin
+    match: {kind: capability, name: "begin_task"}
+  # reason: Permit filtered session metadata.
+  - id: session.info
+    match: {kind: capability, name: "session_info"}
+  # reason: Read workspace files through read_file or script inspection; supervisor .sa floor applies.
+  - id: workspace.read
+    match: {kind: path, glob: "/workspace/**"}
+  # reason: Write workspace files through write_file; supervisor .sa floor applies.
+  - id: workspace.write
+    match: {kind: file_write, glob: "/workspace/**"}
+  # reason: Read raw command logs through read_file redaction; supervisor requires exact UUID paths.
+  - id: command.log-read
+    match: {kind: path, glob: "/workspace/.sa/logs/*.txt"}
+  # reason: Permit a literal command name only.
+  - id: exec.echo
+    match: {kind: exec, binary: "echo"}
+  # reason: Permit a literal command name only.
+  - id: exec.pwd
+    match: {kind: exec, binary: "pwd"}
+  # reason: Permit a literal command name only.
+  - id: exec.true
+    match: {kind: exec, binary: "true"}
+  # reason: Permit a literal command name only.
+  - id: exec.false
+    match: {kind: exec, binary: "false"}
+  # reason: Permit only the MCP inspected workspace-script form; interpreter flags decline.
+  - id: exec.python
+    match: {kind: exec, binary: "python"}
+  # reason: Permit only the MCP inspected workspace-script form; interpreter flags decline.
+  - id: exec.python3
+    match: {kind: exec, binary: "python3"}
+  # reason: Permit only the MCP inspected workspace-script form; interpreter flags decline.
+  - id: exec.bash
+    match: {kind: exec, binary: "bash"}
+  # reason: Permit only the MCP inspected workspace-script form; interpreter flags decline.
+  - id: exec.sh
+    match: {kind: exec, binary: "sh"}
+  # reason: Permit only the MCP inspected workspace-script form; interpreter flags decline.
+  - id: exec.node
+    match: {kind: exec, binary: "node"}
+  - id: pypi-index
+    match: {kind: network, host: pypi.org, ports: [80, 443], protocol: tcp}
+  - id: pypi-files
+    match: {kind: network, host: files.pythonhosted.org, ports: [80, 443], protocol: tcp}
+  - id: npm-registry
+    match: {kind: network, host: registry.npmjs.org, ports: [80, 443], protocol: tcp}
+  - id: ubuntu-snapshot
+    match: {kind: network, host: snapshot.ubuntu.com, ports: [80, 443], protocol: tcp}
+  - id: debian-mirror
+    match: {kind: network, host: deb.debian.org, ports: [80, 443], protocol: tcp}
+  - id: github-clone-release
+    match: {kind: network, host: github.com, ports: [80, 443], protocol: tcp}
+  - id: github-release-assets
+    match: {kind: network, host: release-assets.githubusercontent.com, ports: [80, 443], protocol: tcp}
+  - id: github-release-source
+    match: {kind: network, host: codeload.github.com, ports: [80, 443], protocol: tcp}
+host_tools:
+  default: deny
+  allow: []
+default: deny

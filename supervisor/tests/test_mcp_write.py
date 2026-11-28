@@ -17,7 +17,7 @@ from supervisor.app import create_app
 from supervisor.audit import AuditError, AuditWriter, verify
 from supervisor.executor import Executor, ExecutorUnavailable
 from supervisor.file_broker import FileBroker
-from supervisor.mcp_contract import CALL_CANCELLED, INVALID_ARGUMENTS, ToolResult, fixed_error
+from supervisor.mcp_contract import INVALID_ARGUMENTS, ToolResult, fixed_error
 from supervisor.mcp_endpoint import BRIDGE_VERSION_HEADER
 from supervisor.policy import PolicySet
 from supervisor.sessions import SessionManager
@@ -448,11 +448,11 @@ def test_cancel_or_stop_after_authorization_does_not_dispatch(
         assert authorized.wait(3)
         if stop:
             rig.stop()
-            expected = fixed_error("no_active_session")
+            expected = DENIED
         else:
             cancel = rig.http.post(f"/mcp/cancel/{call_id}", headers=MCP_AUTH)
             assert cancel.status_code == 204
-            expected = {"isError": True, "content": [{"type": "text", "text": CALL_CANCELLED}]}
+            expected = DENIED
         assert result.result(timeout=3)[0] == expected
     assert rig.dispatched == []
     assert [event["outcome"] for event in log_events(rig.log, call_id)] == [

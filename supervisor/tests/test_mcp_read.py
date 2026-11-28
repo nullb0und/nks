@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from supervisor.audit import AuditError, AuditWriter, verify
 from supervisor.executor import Executor, ExecutorUnavailable
-from supervisor.mcp_contract import INVALID_ARGUMENTS, ToolResult
+from supervisor.mcp_contract import INVALID_ARGUMENTS, ToolResult, fixed_error
 from supervisor.policy import PolicySet
 from supervisor.secret_filter import REDACTION, filter_secrets
 from test_mcp_write import (
@@ -328,7 +328,7 @@ def test_read_cancellation_and_inactive_session_decline(
     assert len(operations) == 1
     if stop:
         result, inactive_id = rig.call("read_file", {"path": READ_PATH})
-        assert result == DENIED and len(operations) == 1
+        assert result == fixed_error("no_active_session") and len(operations) == 1
         (unbound_log,) = (rig.root / "mcp" / "sessions").glob("*/audit.jsonl")
         (event,) = log_events(unbound_log, inactive_id)
         assert event["type"] == "mcp.completed" and event["outcome"] == "inactive_session"

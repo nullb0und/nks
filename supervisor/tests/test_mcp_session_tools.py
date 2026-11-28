@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from supervisor.app import create_app
 from supervisor.audit import AuditError, AuditWriter, verify
-from supervisor.mcp_contract import INVALID_ARGUMENTS
+from supervisor.mcp_contract import INVALID_ARGUMENTS, fixed_error
 from supervisor.policy import CapabilityMatch, PolicyEvent, PolicySet, Rule
 from test_api import AUTH, CONTROL_TOKEN
 from test_mcp_write import (
@@ -107,7 +107,7 @@ def test_policy_denial_and_inactive(
     assert log_events(rig.log, call_id)[-1]["decision"] == "declined"
     assert history(rig) == ()
     rig.stop()
-    assert rig.call(tool, args)[0] == DENIED
+    assert rig.call(tool, args)[0] == fixed_error("no_active_session")
     assert rig.dispatched == []
 
 
