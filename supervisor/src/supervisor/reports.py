@@ -55,10 +55,18 @@ async def summarize(
 
     # Scan metadata first so even an earlier task mentioning a later rule ID is redacted.
     private: set[str] = set()
+    completed_requests: set[tuple[str, str]] = set()
     while True:
         data = await page(session_id, cursor)
         for row in data["events"]:
             event = row["event"]
+            if (
+                event.get("type") == "mcp.completed"
+                and not event.get("action")
+                and isinstance(request_id := event.get("request_id"), str)
+                and isinstance(tool := event.get("tool"), str)
+            ):
+                completed_requests.add((request_id, tool))
             for key in ("rule_id", "policy_hash"):
                 if isinstance(value := event.get(key), str) and value:
                     private.add(value)
@@ -93,6 +101,13 @@ async def summarize(
                         truncated = True
             # Authorization and completion are separate records for the same action.
             if kind not in {"policy.verdict", "mcp.completed", "mcp.attempt"}:
+                continue
+            if (
+                kind == "policy.verdict"
+                and isinstance(request_id := event.get("request_id"), str)
+                and isinstance(tool := event.get("tool"), str)
+                and (request_id, tool) in completed_requests
+            ):
                 continue
             if event.get("tool") == "get_report_data":
                 continue

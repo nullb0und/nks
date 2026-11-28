@@ -46,12 +46,10 @@ fn desktop_config(app: &AppHandle) -> Result<PathBuf, &'static str> {
         .config_dir()
         .map_err(|_| "Could not locate Claude Desktop’s config.")?;
     let store_profile = if cfg!(windows) {
-        app.path().local_data_dir().ok().and_then(|local| {
-            let package = local.join("Packages/Claude_pzs8sxrjxfjjc");
-            package
-                .is_dir()
-                .then(|| package.join("LocalCache/Roaming/Claude"))
-        })
+        app.path()
+            .local_data_dir()
+            .ok()
+            .and_then(|local| claude_config::windows_profile(&local))
     } else {
         None
     };

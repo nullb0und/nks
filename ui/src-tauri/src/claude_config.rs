@@ -13,6 +13,17 @@ use std::{
 const FILENAME: &str = "claude_desktop_config.json";
 const SERVER: &str = "sandbox";
 
+pub(crate) fn windows_profile(local: &Path) -> Option<PathBuf> {
+    let current = local.join("Claude-Data/claude_pzs8sxrjxfjjc");
+    if current.join(FILENAME).is_file() {
+        return Some(current);
+    }
+    let package = local.join("Packages/Claude_pzs8sxrjxfjjc");
+    package
+        .is_dir()
+        .then(|| package.join("LocalCache/Roaming/Claude"))
+}
+
 pub(crate) fn config_path(base: &Path, store_profile: Option<&Path>) -> PathBuf {
     let normal = base.join("Claude").join(FILENAME);
     if let Some(profile) = store_profile {
@@ -229,6 +240,22 @@ mod tests {
         assert_eq!(config_path(&xdg, None), xdg.join("Claude").join(FILENAME));
         fs::create_dir_all(&store).unwrap();
         assert_eq!(config_path(&roaming, Some(&store)), store.join(FILENAME));
+    }
+
+    #[test]
+    fn detects_current_claude_data_before_legacy_store_profile() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(windows_profile(root.path()).is_none());
+        let package = root.path().join("Packages/Claude_pzs8sxrjxfjjc");
+        fs::create_dir_all(&package).unwrap();
+        assert_eq!(
+            windows_profile(root.path()).unwrap(),
+            package.join("LocalCache/Roaming/Claude")
+        );
+        let current = root.path().join("Claude-Data/claude_pzs8sxrjxfjjc");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join(FILENAME), b"{}").unwrap();
+        assert_eq!(windows_profile(root.path()).unwrap(), current);
     }
 
     #[test]

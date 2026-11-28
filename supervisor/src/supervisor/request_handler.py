@@ -114,6 +114,12 @@ def _matched_rule_ids(decision: Decision) -> list[str]:
     )
 
 
+def _set_verdict(record: dict[str, Any], allow: bool) -> None:
+    record["allow"] = allow
+    if "decision" in record:
+        record["decision"] = "allowed" if allow else "declined"
+
+
 @lru_cache(maxsize=16)
 def _container_file_policy(
     rules: tuple[Rule, ...], kind: Literal["file_read", "file_write"]
@@ -745,7 +751,7 @@ class RequestHandler:
             # This also records failures before a broker or durable writer was available.
             if not await audit_completion(record):
                 result = None
-                record["allow"] = False
+                _set_verdict(record, False)
             await self._publish_decision(record, result is not None, started)
         return result if active() else None
 
@@ -908,11 +914,14 @@ class RequestHandler:
         still_running: Callable[[], bool] | None,
     ) -> bool:
         if not isinstance(writer, DurableAuditSink):
+            _set_verdict(record, False)
             if writer is not None:
-                writer.record({**record, "allow": False})
+                writer.record(dict(record))
             return False
-        if still_running is not None and not still_running():
-            record["allow"] = False
+        _set_verdict(
+            record,
+            record["allow"] and (still_running is None or still_running()),
+        )
         if record["allow"] and access is not None and access.change is not None and broker:
             change = access.change
             pending = {key: value for key, value in record.items() if key != "allow"}
@@ -934,7 +943,7 @@ class RequestHandler:
             else:
                 reason = None
             if reason is not None:
-                record["allow"] = False
+                _set_verdict(record, False)
                 record["payload"] = {**record["payload"], "reason": reason}
             await writer.record_durable(record, max(0.1, deadline - monotonic()))
             return reason is None
@@ -948,6 +957,7 @@ class RequestHandler:
                 raise ValueError("File grant unavailable")
             await asyncio.to_thread(broker.grant, record["payload"]["path"], access)
         except Exception:
+            _set_verdict(record, False)
             await writer.record_durable(
                 {
                     **record,

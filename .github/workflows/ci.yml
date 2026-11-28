@@ -255,4 +255,16 @@ jobs:
           SA_EXECUTOR_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent
         run: |
           docker info
-          uv run pytest tests/harness tests/e2e -m docker
+          uv run pytest tests/harness tests/e2e -m docker --ignore=tests/e2e/test_mcp_sdk_acceptance.py
+      - name: MCP SDK acceptance (SA-66, no model)
+        env:
+          SA_EXECUTOR_BINARY: ${{ github.workspace }}/runtime/target/x86_64-unknown-linux-musl/release/sa-agent
+          SA66_EVIDENCE_DIR: artifacts/sa66
+        run: uv run pytest tests/e2e/test_mcp_sdk_acceptance.py -m docker --junitxml=artifacts/sa66/mcp-sdk.xml
+      - name: Upload MCP acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sa66-mcp-sdk-evidence
+          path: artifacts/sa66/
+          if-no-files-found: warn
