@@ -6,6 +6,7 @@ export const eventTypes = {
   network: 'Network',
   syscall: 'Syscall',
   model: 'Model',
+  mcp: 'MCP call',
   other: 'Session',
 } as const
 

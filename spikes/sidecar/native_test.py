@@ -167,6 +167,12 @@ def main():
         )
 
     def text(name):
+        if name in {"phase", "pid"}:
+            return script(
+                "return document.querySelector('[data-testid=\"supervisor-status\"]')"
+                f"?.dataset.{name}",
+                read_only=True,
+            )
         return script(
             f"return document.querySelector('[data-testid=\"{name}\"]')?.textContent",
             read_only=True,
@@ -271,14 +277,14 @@ def main():
             p.pid for p in app_process.children(recursive=True) if p.name().startswith("supervisor")
         } == expected_supervisors
         checks.append("second app exits; no extra supervisor")
-        progress("navigate Status, Sessions and Settings")
-        for page in ("Sessions", "Settings", "Status"):
+        progress("navigate Home, Live feed and Settings")
+        for page in ("Live feed", "Settings", "Home"):
             script(
                 "[...document.querySelectorAll('nav button')]"
                 f".find(button => button.textContent.trim() === {json.dumps(page)}).click()"
             )
             wait_for(
-                lambda: (
+                lambda page=page: (
                     script("return document.querySelector('h1')?.textContent", read_only=True)
                     == page
                 )

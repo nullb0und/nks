@@ -69,6 +69,30 @@ function setup(load: (query: EventQuery) => EventPage | Promise<EventPage>) {
   return { api, ...render(<LiveFeed api={api} />) }
 }
 
+it('shows the active task and the client of an MCP call', async () => {
+  const audit = event(0, {
+    category: 'mcp',
+    event: {
+      type: 'mcp.call',
+      tool: 'begin_task',
+      client: { name: 'claude-desktop', version: '1.2.3' },
+      task_summary: 'Review the README',
+    },
+  })
+  const api = {
+    events: vi.fn(async () => page([audit])),
+    eventSessions: vi.fn(),
+    eventDetails: vi.fn(),
+  }
+  render(<LiveFeed api={api} activeSessionId={session.id} taskSummary="Review the README" />)
+  expect(screen.getByText('Review the README')).toBeTruthy()
+  expect(screen.getByRole('columnheader', { name: 'Client' })).toBeTruthy()
+  const row = await screen.findByRole('row', { name: /begin_task/ })
+  expect(within(row).getByText('Claude Desktop 1.2.3')).toBeTruthy()
+  expect(api.events).toHaveBeenCalledWith(session.id, {}, expect.any(AbortSignal))
+  expect(api.eventSessions).not.toHaveBeenCalled()
+})
+
 beforeEach(() => {
   localStorage.clear()
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(420)
@@ -109,8 +133,14 @@ it('renders the latest task summary as plain text while retaining task history',
   const markup = '<img src=x onerror=alert(1)> **task** [link](https://example.com)'
   const context = { summary: markup, timestamp: session.created_at, request_id: 'task-request' }
   const task = event(0, {
-    category: 'other',
-    event: { type: 'mcp.completed', tool: 'begin_task', task_context: context },
+    category: 'mcp',
+    event: {
+      type: 'mcp.completed',
+      tool: 'begin_task',
+      task_context: context,
+      client: 'claude-desktop',
+      client_version: '1.2.3',
+    },
   })
   const { container } = setup(() => ({ ...page([task]), task_context: context }))
   const header = await screen.findByLabelText('Current task')
@@ -118,6 +148,7 @@ it('renders the latest task summary as plain text while retaining task history',
   expect(header.querySelector('img, a, strong')).toBeNull()
   expect(container.querySelector('img')).toBeNull()
   expect(await screen.findByRole('cell', { name: markup })).toBeTruthy()
+  expect(screen.getByRole('cell', { name: 'Claude Desktop 1.2.3' })).toBeTruthy()
 })
 
 afterEach(() => {

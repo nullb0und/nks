@@ -5,7 +5,9 @@ import logging
 import os
 import re
 import subprocess
+import sys
 from contextlib import suppress
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -187,7 +189,13 @@ async def run_bridge(state_dir: Path, launch_app: Path | None = None) -> None:
         async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
             return await bridge.call(name, arguments)
 
-        async with stdio_server() as (incoming, outgoing), anyio.create_task_group() as tasks:
+        # Keep the original process streams open for the frozen launcher to flush.
+        if isinstance(sys.stdin, TextIOWrapper):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        if isinstance(sys.stdout, TextIOWrapper):
+            sys.stdout.reconfigure(encoding="utf-8")
+        transport = stdio_server(anyio.wrap_file(sys.stdin), anyio.wrap_file(sys.stdout))
+        async with transport as (incoming, outgoing), anyio.create_task_group() as tasks:
             send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
 
             async def observe_client() -> None:

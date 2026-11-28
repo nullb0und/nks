@@ -175,10 +175,14 @@ async fn json_body<T: DeserializeOwned>(mut response: reqwest::Response) -> Resu
 }
 
 impl Account {
-    pub fn new() -> Self {
-        let url = std::env::var("SAW_MODEL_GATEWAY_URL")
-            .ok()
-            .and_then(|raw| gateway_url(&raw));
+    pub fn new(enabled: bool) -> Self {
+        let url = if enabled {
+            std::env::var("SAW_MODEL_GATEWAY_URL")
+                .ok()
+                .and_then(|raw| gateway_url(&raw))
+        } else {
+            None
+        };
         let vault = Arc::new(Keychain(
             url.as_ref()
                 .map(Url::as_str)

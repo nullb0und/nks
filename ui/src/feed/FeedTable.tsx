@@ -12,6 +12,7 @@ const icons: Record<EventType, string> = {
   network: '⇄',
   syscall: '⚙',
   model: '◇',
+  mcp: '↔',
   other: '•',
 }
 
@@ -56,6 +57,11 @@ const columns: ColumnDef<FeedRow>[] = [
         {row.original.target}
       </button>
     ),
+  },
+  {
+    id: 'client',
+    header: 'Client',
+    cell: ({ row }) => <span title={row.original.client}>{row.original.client || '—'}</span>,
   },
   {
     id: 'verdict',

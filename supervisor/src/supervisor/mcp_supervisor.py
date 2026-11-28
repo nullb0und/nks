@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -67,7 +67,9 @@ class CallContext:
     started: float = field(default_factory=monotonic)
 
     def audit(self, name: str) -> McpAudit:
-        return McpAudit(name, self.call_id, self.client.name, self.started)
+        return McpAudit(
+            name, self.call_id, self.client.name, self.started, client_version=self.client.version
+        )
 
 
 McpToolHandler = Callable[[CallContext, dict[str, Any]], Awaitable[dict[str, Any] | None]]
@@ -104,6 +106,24 @@ class McpService:
         self._schemas = McpSchemas()
         self._binding: _Binding | None = None
         self.client: McpClient | None = None
+        self._last_call: tuple[datetime, McpClient] | None = None
+        self._no_session_call_at: datetime | None = None
+
+    def status(self) -> dict[str, Any]:
+        session = self._manager.active()
+        tasks = self._manager.task_history(session.id) if session is not None else ()
+        last_call = self._last_call
+        return {
+            "client": self.client.model_dump() if self.client else None,
+            "last_call": {"at": last_call[0].isoformat(), "client": last_call[1].model_dump()}
+            if last_call
+            else None,
+            "no_session_call_at": self._no_session_call_at.isoformat()
+            if self._no_session_call_at
+            else None,
+            "session": session.model_dump(mode="json") if session else None,
+            "task_summary": tasks[-1].summary if tasks else None,
+        }
 
     def announce(self, client: McpClient) -> None:
         if client == self.client:
@@ -117,13 +137,11 @@ class McpService:
         self._binding = _Binding(session_id)
 
     def start(self, session_id: UUID, when: datetime) -> None:
-        if (
-            (binding := self._binding) is not None
-            and binding.session_id == session_id
-            and binding.started_at is None
-        ):
-            binding.started_at = when
-            self._manager.start_mcp_info(session_id, when)
+        if (binding := self._binding) is not None and binding.session_id == session_id:
+            if binding.started_at is None:
+                binding.started_at = when
+                self._manager.start_mcp_info(session_id, when)
+            self._no_session_call_at = None
 
     def close(self, session_id: UUID | None = None) -> tuple[asyncio.Task[ToolResult], ...]:
         binding = self._binding
@@ -188,15 +206,21 @@ class McpService:
     async def invalid_request(self, name: str, body: dict[str, Any], started: float) -> ToolResult:
         active = self._manager.active()
         request_id = None
-        client = "other"
+        client = None
         if isinstance(raw_id := body.get("call_id"), str):
             with suppress(ValueError):
                 request_id = UUID(raw_id)
         with suppress(ModelError):
-            client = McpClient.model_validate(body.get("client")).name
+            client = McpClient.model_validate(body.get("client"))
         return await self._attempt(
             active.id if active is not None else None,
-            McpAudit(name, request_id, client, started),
+            McpAudit(
+                name,
+                request_id,
+                client.name if client else "other",
+                started,
+                client_version=client.version if client else None,
+            ),
             "invalid_arguments",
             tool_error(INVALID_ARGUMENTS),
         )
@@ -257,8 +281,15 @@ class McpService:
         now = monotonic()
         started = now if started is None else started
         self.announce(request.client)
+        self._last_call = (datetime.now(UTC), request.client)
         binding = self._binding
-        audit = McpAudit(name, request.call_id, request.client.name, started)
+        audit = McpAudit(
+            name,
+            request.call_id,
+            request.client.name,
+            started,
+            client_version=request.client.version,
+        )
 
         async def reject(outcome: str, response: ToolResult) -> ToolResult:
             arguments = None
@@ -274,6 +305,7 @@ class McpService:
             )
 
         if binding is None or not self._is_running(binding):
+            self._no_session_call_at = self._last_call[0]
             return await reject("inactive_session", fixed_error("no_active_session"))
         if name not in self._schemas.inputs:
             return tool_error(TOOL_UNAVAILABLE)

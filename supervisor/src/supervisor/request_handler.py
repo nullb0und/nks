@@ -62,6 +62,7 @@ class McpAudit:
     client: str
     started: float
     action: str = ""
+    client_version: str | None = None
 
     def event(self, kind: str, outcome: str, **fields: Any) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class McpAudit:
             "tool": self.tool,
             "request_id": str(self.request_id) if self.request_id is not None else None,
             "client": self.client,
+            **({"client_version": self.client_version} if self.client_version is not None else {}),
             "arguments": {},
             "decision": "declined",
             "outcome": outcome,
@@ -512,7 +514,12 @@ class RequestHandler:
                     }
 
                 internal = McpAudit(
-                    call.tool, call.request_id, call.client, call.started, f"script.read:{path}"
+                    call.tool,
+                    call.request_id,
+                    call.client,
+                    call.started,
+                    f"script.read:{path}",
+                    client_version=call.client_version,
                 )
                 passed = await self._handle_mcp_file(
                     session_id,

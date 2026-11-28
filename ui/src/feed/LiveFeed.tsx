@@ -56,7 +56,7 @@ function FilterBar({ filters, set }: { filters: Filters; set: (value: Filters) =
           type="search"
           value={filters.search}
           onChange={(e) => update('search', e.target.value)}
-          placeholder="Command, path, host or rule"
+          placeholder="Command, path, client or rule"
           maxLength={256}
         />
       </label>
@@ -141,12 +141,15 @@ function SessionFeed({
   api,
   sessionId,
   filters,
+  taskSummary,
 }: {
   api: FeedApi
   sessionId: string
   filters: Filters
+  taskSummary?: string | null
 }) {
   const { rows, counters, phase, taskContext } = useAuditFeed(api, sessionId)
+  const currentTask = taskContext?.summary ?? taskSummary
   const [pausedAt, setPausedAt] = useState<number | null>(null)
   const [archive, setArchive] = useState<ArchivePage>()
   const [busy, setBusy] = useState(false)
@@ -195,7 +198,11 @@ function SessionFeed({
 
   return (
     <>
-      {taskContext && <p aria-label="Current task">{taskContext.summary}</p>}
+      {currentTask && (
+        <p aria-label="Current task" className="home-task-summary">
+          {currentTask}
+        </p>
+      )}
       <Counters counters={counters} />
       <div className="feed-toolbar">
         <span role="status">
@@ -265,7 +272,15 @@ function SessionFeed({
   )
 }
 
-export function LiveFeed({ api }: { api: FeedApi }) {
+export function LiveFeed({
+  api,
+  activeSessionId,
+  taskSummary,
+}: {
+  api: FeedApi
+  activeSessionId?: string
+  taskSummary?: string | null
+}) {
   const [sessions, setSessions] = useState<Session[]>([])
   const [selected, setSelected] = useState('')
   const [filters, setFilters] = useState(readFilters)
@@ -273,6 +288,7 @@ export function LiveFeed({ api }: { api: FeedApi }) {
   const [error, setError] = useState(false)
 
   useEffect(() => {
+    if (activeSessionId !== undefined) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function refresh() {
@@ -298,7 +314,7 @@ export function LiveFeed({ api }: { api: FeedApi }) {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [api])
+  }, [api, activeSessionId])
 
   useEffect(() => {
     try {
@@ -308,28 +324,41 @@ export function LiveFeed({ api }: { api: FeedApi }) {
     }
   }, [filters])
 
+  const sessionId = activeSessionId ?? selected
   return (
     <section className="feed panel" aria-label="Live feed">
-      <label className="feed-session">
-        Session
-        <select
-          value={selected}
-          onChange={(event) => setSelected(event.target.value)}
-          disabled={!sessions.length}
-        >
-          {!sessions.length && <option value="">No sessions</option>}
-          {sessions.map((session) => (
-            <option key={session.id} value={session.id}>
-              {new Date(session.created_at).toLocaleString()} · {session.state} ·{' '}
-              {session.id.slice(0, 8)}
-            </option>
-          ))}
-        </select>
-      </label>
+      {activeSessionId ? (
+        <header className="home-feed-heading">
+          <h2>Live feed</h2>
+        </header>
+      ) : (
+        <label className="feed-session">
+          Session
+          <select
+            value={selected}
+            onChange={(event) => setSelected(event.target.value)}
+            disabled={!sessions.length}
+          >
+            {!sessions.length && <option value="">No sessions</option>}
+            {sessions.map((session) => (
+              <option key={session.id} value={session.id}>
+                {new Date(session.created_at).toLocaleString()} · {session.state} ·{' '}
+                {session.id.slice(0, 8)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {error && <p role="alert">Could not refresh the session list.</p>}
       <FilterBar filters={filters} set={setFilters} />
-      {selected ? (
-        <SessionFeed key={selected} api={api} sessionId={selected} filters={filters} />
+      {sessionId ? (
+        <SessionFeed
+          key={sessionId}
+          api={api}
+          sessionId={sessionId}
+          filters={filters}
+          taskSummary={taskSummary}
+        />
       ) : (
         <p className="feed-empty">
           {loaded ? 'Audit events will appear when a session starts.' : 'Loading sessions…'}

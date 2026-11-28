@@ -1,9 +1,48 @@
+use serde::Serialize;
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Manager, State};
 
 mod account;
 mod settings;
 mod supervisor;
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct DesktopFeatures {
+    model_gateway: bool,
+}
+
+#[tauri::command]
+fn desktop_features(features: State<'_, DesktopFeatures>) -> DesktopFeatures {
+    *features.inner()
+}
+
+#[tauri::command]
+fn claude_bridge_entry() -> Result<serde_json::Value, &'static str> {
+    let filename = if cfg!(windows) {
+        "supervisor.exe"
+    } else {
+        "supervisor"
+    };
+    let command = std::env::current_exe()
+        .map_err(|_| "Could not locate the installed bridge")?
+        .with_file_name(filename);
+    if !command.is_file() {
+        return Err("Could not locate the installed bridge");
+    }
+    let mut args = vec!["mcp".into()];
+    if let Some(directory) = std::env::var_os("SAW_STATE_DIR").filter(|value| !value.is_empty()) {
+        let directory = std::path::absolute(directory).map_err(|_| "Invalid SAW state path")?;
+        args.push("--state-dir".into());
+        args.push(
+            directory
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "Invalid SAW state path")?,
+        );
+    }
+    let command = command.to_str().ok_or("Invalid bridge path")?;
+    Ok(serde_json::json!({"command": command, "args": args}))
+}
 
 #[tauri::command]
 fn open_chat_link(url: String) -> Result<(), &'static str> {
@@ -23,6 +62,12 @@ fn open_chat_link(url: String) -> Result<(), &'static str> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let features = DesktopFeatures {
+        model_gateway: matches!(
+            std::env::var("SAW_MODEL_GATEWAY").as_deref(),
+            Ok("1" | "true")
+        ),
+    };
     let context = tauri::generate_context!();
     // Recent WebView2 ignores WEBVIEW2_* overrides in elevated CI hosts.
     // Test binaries pass these options through the native environment API.
@@ -44,11 +89,14 @@ pub fn run() {
         context
     };
     tauri::Builder::default()
-        .manage(Arc::new(account::Account::new()))
+        .manage(features)
+        .manage(Arc::new(account::Account::new(features.model_gateway)))
         .manage(supervisor::Supervisor::default())
         .manage(settings::SettingsLock::default())
         .invoke_handler(tauri::generate_handler![
             open_chat_link,
+            desktop_features,
+            claude_bridge_entry,
             supervisor::start_supervisor,
             supervisor::stop_supervisor,
             account::login,
@@ -72,12 +120,14 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            account::monitor(
-                app.handle().clone(),
-                app.state::<Arc<account::Account>>().inner().clone(),
-                app.state::<supervisor::Supervisor>().inner().clone(),
-            );
+        .setup(move |app| {
+            if features.model_gateway {
+                account::monitor(
+                    app.handle().clone(),
+                    app.state::<Arc<account::Account>>().inner().clone(),
+                    app.state::<supervisor::Supervisor>().inner().clone(),
+                );
+            }
             Ok(())
         })
         .build(context)

@@ -17,6 +17,10 @@ from supervisor.sessions import Session, SessionState
 PAGE_BYTES = 4 * 1024 * 1024
 
 EVENT_TYPES = {
+    "mcp.call": "mcp",
+    "mcp.attempt": "mcp",
+    "mcp.authorized": "mcp",
+    "mcp.completed": "mcp",
     "exec.request": "exec",
     "file.request": "file_read",
     "file.read": "file_read",

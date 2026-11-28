@@ -6,8 +6,9 @@ import { connectionLabel } from './uiState'
 import { AccountPanel } from './AccountPanel'
 import { SessionSettings } from './SessionSettings'
 import { useAccount, useDefaults, type Account } from './desktop'
+import { ClaudeSetup, Home } from './Home'
 
-const pages = ['Status', 'Sessions', 'Live feed', 'Settings'] as const
+const pages = ['Home', 'Chat', 'Live feed', 'Settings'] as const
 type Page = (typeof pages)[number]
 const LiveFeed = lazy(() =>
   import('./feed/LiveFeed').then(({ LiveFeed }) => ({ default: LiveFeed })),
@@ -18,10 +19,12 @@ const SessionsPage = lazy(() =>
 
 function App() {
   const state = useSyncExternalStore(supervisor.subscribe, supervisor.snapshot)
-  const [page, setPage] = useState<Page>('Status')
+  const [page, setPage] = useState<Page>('Home')
+  const [setupOpened, setSetupOpened] = useState(false)
+  const [modelGateway, setModelGateway] = useState(false)
   const native = isTauri()
   const api = state.phase === 'connected' ? supervisor.client() : undefined
-  const { account, setAccount } = useAccount(native)
+  const { account, setAccount } = useAccount(native && modelGateway)
   const { defaults, options, save, settingsError, catalogError } = useDefaults(native, api)
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState(false)
@@ -39,6 +42,13 @@ function App() {
 
   useEffect(() => {
     if (!native) return
+    let active = true
+    void invoke<{ model_gateway: boolean }>('desktop_features').then(
+      (features) => {
+        if (active) setModelGateway(features.model_gateway === true)
+      },
+      () => {},
+    )
     void supervisor.start()
     const unlisten = getCurrentWindow().onCloseRequested(async (event) => {
       event.preventDefault()
@@ -49,6 +59,7 @@ function App() {
       }
     })
     return () => {
+      active = false
       void unlisten.then((remove) => remove())
     }
   }, [native])
@@ -66,17 +77,19 @@ function App() {
           </div>
         </div>
         <nav aria-label="Main navigation">
-          {pages.map((item) => (
-            <button
-              key={item}
-              className={`nav-item${page === item ? ' selected' : ''}`}
-              aria-current={page === item ? 'page' : undefined}
-              onClick={() => setPage(item)}
-            >
-              <span className="nav-indicator" aria-hidden="true" />
-              {item}
-            </button>
-          ))}
+          {pages
+            .filter((item) => item !== 'Chat' || modelGateway)
+            .map((item) => (
+              <button
+                key={item}
+                className={`nav-item${page === item ? ' selected' : ''}`}
+                aria-current={page === item ? 'page' : undefined}
+                onClick={() => setPage(item)}
+              >
+                <span className="nav-indicator" aria-hidden="true" />
+                {item}
+              </button>
+            ))}
         </nav>
         <div className={`connection ${state.phase}`} role="status" aria-live="polite">
           <span className="dot" aria-hidden="true" />
@@ -87,18 +100,24 @@ function App() {
         </div>
       </aside>
 
-      <main className={page === 'Live feed' ? 'content feed-content' : 'content'}>
+      <main
+        className={page === 'Live feed' || page === 'Home' ? 'content feed-content' : 'content'}
+      >
         <header className="page-header">
           <div>
-            <p className="eyebrow">SANDBOXED AGENT WORKBENCH</p>
             <h1>{page}</h1>
           </div>
           <div className="settings-actions">
-            <span className={`status-pill ${state.phase}`}>
+            <span
+              className={`status-pill ${state.phase}`}
+              data-testid="supervisor-status"
+              data-phase={state.phase}
+              data-pid={state.pid}
+            >
               <span className="dot" aria-hidden="true" />
               {connectionLabel(state.phase)}
             </span>
-            {account && (
+            {modelGateway && account && (
               <div className="account-menu">
                 {account.user ? (
                   <details>
@@ -134,41 +153,29 @@ function App() {
           </p>
         )}
 
-        {page === 'Status' && (
-          <section className="panel" aria-label="Supervisor status">
-            <div className="panel-heading">
-              <div>
-                <p className="eyebrow">LOCAL SERVICE</p>
-                <h2>Supervisor connection</h2>
-              </div>
-              <span className={`large-dot ${state.phase}`} aria-hidden="true" />
-            </div>
-            <dl className="details">
-              <div>
-                <dt>State</dt>
-                <dd data-testid="phase">{state.phase}</dd>
-              </div>
-              <div>
-                <dt>Process ID</dt>
-                <dd data-testid="pid">{state.pid ?? '—'}</dd>
-              </div>
-              <div>
-                <dt>Control API</dt>
-                <dd>{state.port ? `127.0.0.1:${state.port}` : '—'}</dd>
-              </div>
-            </dl>
-            {state.error && (
-              <p role="alert" className="error">
-                {state.error}
-              </p>
-            )}
-            <p className="help-text">
-              The supervisor starts with the desktop app and stops when its window closes.
-            </p>
-          </section>
+        {state.error && (
+          <p role="alert" className="error">
+            {state.error}
+          </p>
         )}
 
-        {page === 'Sessions' &&
+        {page === 'Home' && (
+          <Home
+            api={api}
+            defaults={defaults}
+            options={options}
+            saveDefaults={save}
+            modelGateway={modelGateway}
+            setupOpened={setupOpened}
+            openSetup={() => {
+              setSetupOpened(true)
+              setPage('Settings')
+            }}
+          />
+        )}
+
+        {page === 'Chat' &&
+          modelGateway &&
           (api ? (
             <Suspense fallback={<p role="status">Loading sessions…</p>}>
               <SessionsPage
@@ -203,13 +210,20 @@ function App() {
 
         {page === 'Settings' && native && (
           <>
-            {account ? (
-              <AccountPanel account={account} update={setAccount} signOut={signOut} />
-            ) : (
-              <p role="status">Loading Gateway account…</p>
-            )}
+            <ClaudeSetup />
+            {modelGateway &&
+              (account ? (
+                <AccountPanel account={account} update={setAccount} signOut={signOut} />
+              ) : (
+                <p role="status">Loading Gateway account…</p>
+              ))}
             {defaults && options && (
-              <SessionSettings defaults={defaults} options={options} save={save} />
+              <SessionSettings
+                defaults={defaults}
+                options={options}
+                save={save}
+                modelGateway={modelGateway}
+              />
             )}
             {settingsError && <p role="alert">Could not load desktop settings.</p>}
             {catalogError && <p role="alert">Could not load the image and policy catalogs.</p>}

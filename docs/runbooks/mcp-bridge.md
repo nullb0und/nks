@@ -5,12 +5,11 @@ first argument. The development entry point is `uv run saw-supervisor mcp`.
 `sa-supervisor` is also available as a Python console command. The native
 sidecar uses the same `mcp` subcommand.
 
-Set the MCP server command to the absolute path of the bundled supervisor
-binary. If SAW uses a custom `SAW_STATE_DIR`, pass the same directory to the
-bridge. Complete platform-specific configuration is in the
+In SAW, open **Home** and select **Open Claude setup** to get the entry for
+Claude Desktop's `mcpServers` configuration. It includes the absolute path
+to the bundled supervisor and any custom `SAW_STATE_DIR`. For manual setup,
+place an entry like the one below under `mcpServers.sandbox` and follow the
 [manual acceptance checklist](mcp-policy-tuning.md#manual-acceptance-in-claude-desktop).
-The bare server entry below goes under `mcpServers.sandbox`; it is not a complete
-Claude Desktop configuration file.
 
 ```json
 {
@@ -45,9 +44,11 @@ The executable path comes from local launch configuration.
   identity and return exactly `Request declined.` if that session stops after
   admission.
 - The PID and bearer token stay off the MCP wire. `GET /mcp-status` is a
-  UI control endpoint with the last reported client name and version.
-  A known client is included in a new audit header. A client identified
-  later is appended to the audit chain as an `mcp.client` event.
+  UI control endpoint with the last reported client, last tool call time,
+  and active session. A known client is included in a new audit header.
+  The live feed shows the client that made each MCP call and the latest
+  `begin_task` summary. A tool call before session start shows a banner
+  on Home and returns a no-active-session error to the client.
 - The bridge forwards cancellations to the originating supervisor. The
   supervisor cancels the bound task. SA-59 uses that cancellation at the
   executor boundary to stop its process group.
@@ -61,9 +62,13 @@ start a new session, and call `session_info` again from the same MCP client.
 
 The bridge advertises the SA-56 catalog. `run_command`, `read_file`, and
 `write_file` use the supervisor's policy and durable audit pipeline.
-`session_info` returns session metadata. Project tools and reporting return a
-fixed decline pending their handlers. This connection test needs no
-gateway, provider key, or model call.
+`begin_task` records a redacted summary and `session_info` returns session
+metadata. Both require policy approval. Project tools and reporting return
+a fixed decline pending their handlers.
+
+The desktop starts with `model_gateway` disabled. The MCP connection test
+needs no gateway or provider key. Set `SAW_MODEL_GATEWAY=1` before launching
+the desktop to enable gateway sign-in and chat.
 
 ## Command inspection and output
 
