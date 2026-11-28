@@ -294,6 +294,30 @@
         }
       }
     },
+    "previewCut": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preview_cut",
+        "head_tail_join_utf8_byte_offset",
+        "capture_end_clipped"
+      ],
+      "properties": {
+        "preview_cut": {"type": "boolean"},
+        "head_tail_join_utf8_byte_offset": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 30720
+        },
+        "capture_end_clipped": {"type": "boolean"}
+      },
+      "if": {
+        "properties": {"preview_cut": {"const": false}}
+      },
+      "then": {
+        "properties": {"head_tail_join_utf8_byte_offset": {"const": null}}
+      }
+    },
     "exec.result": {
       "type": "object",
       "additionalProperties": false,
@@ -327,6 +351,15 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "preview_cuts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stdout", "stderr"],
+          "properties": {
+            "stdout": {"$ref": "#/$defs/previewCut"},
+            "stderr": {"$ref": "#/$defs/previewCut"}
+          }
         },
         "log_path": {
           "type": "string",

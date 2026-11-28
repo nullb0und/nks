@@ -42,6 +42,7 @@ from supervisor.mcp_supervisor import (
     ToolCall,
 )
 from supervisor.mcp_types import SERVER_INSTRUCTIONS
+from supervisor.policy import CapabilityMatch, PolicySet, Rule
 from supervisor.private_files import _user_sid
 from supervisor.sessions import SessionManager
 
@@ -66,6 +67,12 @@ async def running(
     app = create_app(
         "test-control-only",
         audit_root=state,
+        policy=PolicySet(
+            (
+                Rule(id="info", kind="allow", match=CapabilityMatch(name="session_info")),
+                Rule(id="task", kind="allow", match=CapabilityMatch(name="begin_task")),
+            )
+        ),
         mcp_token=token,
         mcp_handlers=handlers,
         request_shutdown=lambda: None,
@@ -174,10 +181,15 @@ def test_stdio_discovery_scope_and_restart(tmp_path: Path) -> None:
                 header = json.loads(audit.read_bytes().splitlines()[0])["event"]
                 assert header["mcp_client"] == TEST_CLIENT.model_dump()
                 feed = (await http.get(f"/session/{sid}/events", headers=CONTROL)).json()
-                calls = [row for row in feed["events"] if row["category"] == "mcp"]
-                assert [row["event"]["tool"] for row in calls] == ["begin_task", "session_info"]
-                assert all(row["event"]["client"] == TEST_CLIENT.model_dump() for row in calls)
-                assert calls[0]["event"]["task_summary"] == "Update README; [REDACTED]"
+                calls = [
+                    row["event"]
+                    for row in feed["events"]
+                    if row["category"] == "mcp" and row["event"]["type"] == "mcp.completed"
+                ]
+                assert [call["tool"] for call in calls] == ["begin_task", "session_info"]
+                assert all(call["client"] == TEST_CLIENT.name for call in calls)
+                assert all(call["client_version"] == TEST_CLIENT.version for call in calls)
+                assert calls[0]["task_context"]["summary"] == "Update README; [REDACTED]"
                 assert "fixture-private" not in audit.read_text(encoding="utf-8")
                 stopped = (await http.get("/mcp-status", headers=CONTROL)).json()
                 assert stopped["session"] is None and stopped["task_summary"] is None
@@ -282,7 +294,12 @@ def test_queue_session_replacement_and_rate_limit() -> None:
             await asyncio.Future()
             return {}
 
-        service = McpService(manager, lambda _sid, _event: True, {"run_command": handler})
+        async def info(context: CallContext, _arguments: dict[str, Any]) -> dict[str, Any]:
+            return dict(manager.mcp_info(context.session_id))
+
+        service = McpService(
+            manager, lambda _sid, _event: True, {"run_command": handler, "session_info": info}
+        )
 
         def replace() -> None:
             active = manager.create()

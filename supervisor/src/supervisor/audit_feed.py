@@ -18,6 +18,9 @@ PAGE_BYTES = 4 * 1024 * 1024
 
 EVENT_TYPES = {
     "mcp.call": "mcp",
+    "mcp.attempt": "mcp",
+    "mcp.authorized": "mcp",
+    "mcp.completed": "mcp",
     "exec.request": "exec",
     "file.request": "file_read",
     "file.read": "file_read",
@@ -115,6 +118,7 @@ class AuditFeed:
         self.types: Counter[str] = Counter()
         self.allowed = 0
         self.denied = 0
+        self.task_context: dict[str, Any] | None = None
         self.lock = Lock()
 
     def index(self, stream: BinaryIO, committed: int | None) -> None:
@@ -146,6 +150,10 @@ class AuditFeed:
             self.types[category(event)] += 1
             self.allowed += event.get("allow") is True
             self.denied += event.get("allow") is False
+            if event.get("type") == "mcp.completed" and event.get("tool") == "begin_task":
+                context = event.get("task_context")
+                if isinstance(context, dict) and isinstance(context.get("summary"), str):
+                    self.task_context = context
 
     def page(
         self, after: int | None, before: int | None, limit: int, committed: int | None
@@ -184,6 +192,7 @@ class AuditFeed:
                     "denied": self.denied,
                     "by_type": dict(self.types),
                 },
+                "task_context": self.task_context,
             }
 
 

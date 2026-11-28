@@ -32,7 +32,10 @@ export function object(value: unknown): Record<string, unknown> {
 }
 
 function targetFor(event: Record<string, unknown>): string {
+  const summary = object(event.task_context).summary
+  if (event.tool === 'begin_task' && typeof summary === 'string') return summary
   const { command, path, destination, host, port, syscall, model_alias, tool } = {
+    ...object(event.arguments),
     ...event,
     ...object(event.payload),
   }
@@ -57,8 +60,11 @@ export function describeRow(record: AuditRecord) {
   const source = string(event.source)
   const verdict = decision === true ? 'allowed' : decision === false ? 'denied' : ''
   const type = eventTypes[record.category] ?? eventTypes.other
-  const identity = object(event.client ?? object(event.payload).client ?? event.mcp_client)
-  const client = clientLabel(identity.name, identity.version)
+  const identity = event.client ?? object(event.payload).client ?? event.mcp_client
+  const client =
+    typeof identity === 'string'
+      ? clientLabel(identity, event.client_version)
+      : clientLabel(object(identity).name, object(identity).version)
   return {
     ...record,
     time: Date.parse(record.ts),
@@ -69,7 +75,7 @@ export function describeRow(record: AuditRecord) {
     source,
     client,
     latency: typeof event.latency_ms === 'number' ? event.latency_ms : undefined,
-    search: [type, target, verdict, rule, source, client, event.type, event.request_id]
+    search: [type, target, verdict, rule, source, client, event.type, event.tool, event.request_id]
       .map(string)
       .join('\n')
       .toLocaleLowerCase(),

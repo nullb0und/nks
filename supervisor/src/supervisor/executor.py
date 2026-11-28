@@ -1,6 +1,7 @@
 """Host-side dispatch of approved work over the SA-59 session channel."""
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -16,11 +17,29 @@ from supervisor.contracts import message_validator
 from supervisor.runtime_v0 import envelope
 from supervisor.sessions import SessionManager, SessionState
 
+log = logging.getLogger(__name__)
 EXECUTOR_VERSION = 5
 EXECUTOR_SUBPROTOCOL = "sa.runtime.v5.executor"
 INCOMING_LIMIT = 2 * 1024 * 1024
 MAX_RUNNING = 4
 KINDS = {"exec.run": "exec.result", "fs.read": "fs.read.result", "fs.write": "fs.write.result"}
+
+
+def _valid_preview_cuts(
+    cuts: dict[str, Any], stdout: bytes, stderr: bytes, truncated: bool
+) -> bool:
+    any_cut = False
+    for name, stream in (("stdout", stdout), ("stderr", stderr)):
+        cut = cuts[name]
+        offset = cut["head_tail_join_utf8_byte_offset"]
+        if offset is not None:
+            if not cut["preview_cut"] or type(offset) is not int or not 0 <= offset <= len(stream):
+                return False
+            # A UTF-8 character boundary cannot start with a continuation byte.
+            if offset < len(stream) and stream[offset] & 0xC0 == 0x80:
+                return False
+        any_cut |= cut["preview_cut"] or cut["capture_end_clipped"]
+    return any_cut == truncated
 
 
 class ExecutorUnavailable(RuntimeError):
@@ -78,7 +97,12 @@ class Executor:
             await peer.websocket.send_json(message)
 
     async def approved(
-        self, session_id: UUID, kind: str, arguments: dict[str, Any]
+        self,
+        session_id: UUID,
+        kind: str,
+        arguments: dict[str, Any],
+        *,
+        on_request_id: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Dispatch after the caller has approved this exact operation and session."""
         if kind not in KINDS or "request_id" in arguments:
@@ -98,6 +122,8 @@ class Executor:
         call = _Call(kind, asyncio.get_running_loop().create_future())
         peer.calls[request_id] = call
         try:
+            if on_request_id is not None:
+                on_request_id(request_id)
             await self._send(peer, session_id, kind, {**arguments, "request_id": request_id})
             timeout = arguments["timeout_s"] + 2 if kind == "exec.run" else 10
             async with asyncio.timeout(timeout):
@@ -186,12 +212,20 @@ class Executor:
             return
         if kind not in {KINDS[call.kind], "executor.error"}:
             raise ValueError("Wrong executor result kind")
-        if kind == "exec.result" and (
-            not call.started
-            or len(payload["stdout"].encode()) + len(payload["stderr"].encode()) > 30720
-            or payload["log_path"] != f"/workspace/.sa/logs/{request_id}.txt"
-        ):
-            raise ValueError("Invalid command result")
+        if kind == "exec.result":
+            stdout = payload["stdout"].encode()
+            stderr = payload["stderr"].encode()
+            if (
+                not call.started
+                or len(stdout) + len(stderr) > 30720
+                or payload["log_path"] != f"/workspace/.sa/logs/{request_id}.txt"
+            ):
+                raise ValueError("Invalid command result")
+            if "preview_cuts" in payload and not _valid_preview_cuts(
+                payload["preview_cuts"], stdout, stderr, payload["truncated"]
+            ):
+                log.warning("executor_preview_cuts_invalid")
+                payload = {key: value for key, value in payload.items() if key != "preview_cuts"}
         if kind == "fs.read.result" and len(payload["content"].encode()) > 262144:
             raise ValueError("Invalid read result")
         call.reply.set_result({"type": kind, **payload})

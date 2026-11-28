@@ -158,6 +158,23 @@ struct Preview {
     head: Vec<u8>,
     tail: Vec<u8>,
     size: usize,
+    capture_end_clipped: bool,
+}
+
+struct PreviewCut {
+    preview_cut: bool,
+    head_tail_join_utf8_byte_offset: Option<usize>,
+    capture_end_clipped: bool,
+}
+
+impl PreviewCut {
+    fn payload(&self) -> Value {
+        json!({
+            "preview_cut": self.preview_cut,
+            "head_tail_join_utf8_byte_offset": self.head_tail_join_utf8_byte_offset,
+            "capture_end_clipped": self.capture_end_clipped,
+        })
+    }
 }
 
 impl Preview {
@@ -173,9 +190,8 @@ impl Preview {
         self.size = self.size.saturating_add(bytes.len());
     }
 
-    fn render(&self, budget: usize) -> (String, bool) {
-        let adjusted = self.size > budget;
-        if adjusted {
+    fn render(&self, budget: usize) -> (String, PreviewCut) {
+        let (output, preview_cut, join) = if self.size > budget {
             let first = self.head.len().min(budget / 2);
             let last = self.tail.len().min(budget - first);
             let mut head = String::from_utf8_lossy(&self.head[..first]).into_owned();
@@ -185,15 +201,25 @@ impl Preview {
             while !tail.is_char_boundary(start) {
                 start += 1;
             }
+            let join = (start < tail.len()).then_some(head.len());
             head.push_str(&tail[start..]);
-            return (head, true);
-        }
-        let mut bytes = self.head.clone();
-        bytes.extend_from_slice(&self.tail);
-        let mut output = String::from_utf8_lossy(&bytes).into_owned();
-        let truncated = output.len() > budget;
-        trim_end(&mut output, budget);
-        (output, truncated)
+            (head, true, join)
+        } else {
+            let mut bytes = self.head.clone();
+            bytes.extend_from_slice(&self.tail);
+            let mut output = String::from_utf8_lossy(&bytes).into_owned();
+            let preview_cut = output.len() > budget;
+            trim_end(&mut output, budget);
+            (output, preview_cut, None)
+        };
+        (
+            output,
+            PreviewCut {
+                preview_cut,
+                head_tail_join_utf8_byte_offset: join,
+                capture_end_clipped: self.capture_end_clipped,
+            },
+        )
     }
 }
 
@@ -208,17 +234,17 @@ fn trim_end(text: &mut String, maximum: usize) {
 struct Capture {
     log: Log,
     saved: usize,
-    discarded: bool,
     streams: [Preview; 2],
 }
 
 impl Capture {
     fn append(&mut self, stream: usize, bytes: &[u8]) -> io::Result<()> {
         let keep = bytes.len().min(CAPTURE_LIMIT - self.saved);
-        self.discarded |= keep < bytes.len();
+        let preview = &mut self.streams[stream];
+        preview.capture_end_clipped |= keep < bytes.len();
         if keep != 0 {
             self.log.file.write_all(&bytes[..keep])?;
-            self.streams[stream].append(&bytes[..keep]);
+            preview.append(&bytes[..keep]);
         }
         self.saved += keep;
         Ok(())
@@ -244,6 +270,14 @@ impl Capture {
             }
         }
         Ok(())
+    }
+
+    fn render(&self) -> ((String, PreviewCut), (String, PreviewCut)) {
+        let [stdout, stderr] = &self.streams;
+        let stdout_budget = PREVIEW_LIMIT - stderr.size.min(PREVIEW_LIMIT / 2);
+        let stdout = stdout.render(stdout_budget);
+        let stderr = stderr.render(PREVIEW_LIMIT - stdout.0.len());
+        (stdout, stderr)
     }
 }
 
@@ -315,7 +349,6 @@ pub(super) async fn execute(
     let mut capture = Capture {
         log,
         saved: 0,
-        discarded: false,
         streams: [Preview::default(), Preview::default()],
     };
     let code = tokio::select! {
@@ -334,12 +367,113 @@ pub(super) async fn execute(
         capture.drain(&mut stdout, &mut stderr),
     )
     .await;
-    let stdout_budget = PREVIEW_LIMIT - capture.streams[1].size.min(PREVIEW_LIMIT / 2);
-    let (stdout, truncated_out) = capture.streams[0].render(stdout_budget);
-    let (stderr, truncated_err) = capture.streams[1].render(PREVIEW_LIMIT - stdout.len());
+    let ((stdout, stdout_cut), (stderr, stderr_cut)) = capture.render();
+    let truncated = stdout_cut.preview_cut
+        || stderr_cut.preview_cut
+        || stdout_cut.capture_end_clipped
+        || stderr_cut.capture_end_clipped;
     Ok(json!({
         "request_id":id.to_string(), "exit_code":code, "stdout":stdout, "stderr":stderr,
-        "truncated":truncated_out || truncated_err || capture.discarded,
+        "truncated":truncated,
+        "preview_cuts":{"stdout":stdout_cut.payload(),"stderr":stderr_cut.payload()},
         "log_path":format!("/workspace/.sa/logs/{id}.txt"), "duration_ms":began.elapsed().as_millis() as u64,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture() -> Capture {
+        let file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let store = Arc::new(Logs {
+            _root: file.try_clone().unwrap(),
+            directory: PathBuf::new(),
+            active: Mutex::new(HashSet::new()),
+        });
+        Capture {
+            log: Log {
+                file,
+                id: Uuid::new_v4(),
+                store,
+            },
+            saved: 0,
+            streams: [Preview::default(), Preview::default()],
+        }
+    }
+
+    #[test]
+    fn short_preview_has_no_cut_or_join() {
+        let mut preview = Preview::default();
+        preview.append("a🙂z".as_bytes());
+        let (output, cut) = preview.render(6);
+        assert_eq!(output, "a🙂z");
+        assert!(!cut.preview_cut);
+        assert_eq!(cut.head_tail_join_utf8_byte_offset, None);
+        assert!(!cut.capture_end_clipped);
+    }
+
+    #[test]
+    fn join_uses_final_utf8_after_raw_cuts_split_characters() {
+        let mut preview = Preview::default();
+        let input = format!("ab🙂{}🙂cd", "x".repeat(PREVIEW_LIMIT / 2));
+        preview.append(input.as_bytes());
+        let (output, cut) = preview.render(6);
+        assert_eq!(output, "abcd");
+        assert!(cut.preview_cut);
+        let join = cut.head_tail_join_utf8_byte_offset.unwrap();
+        assert!(output.is_char_boundary(join));
+        assert_eq!(output.split_at(join), ("ab", "cd"));
+    }
+
+    #[test]
+    fn adjusted_preview_with_no_retained_tail_has_no_join() {
+        let mut preview = Preview::default();
+        preview.append(b"short captured output");
+        let (output, cut) = preview.render(6);
+        assert_eq!(output, "sho");
+        assert!(cut.preview_cut);
+        assert_eq!(cut.head_tail_join_utf8_byte_offset, None);
+    }
+
+    #[test]
+    fn lossy_expansion_can_clip_a_preview_without_a_join() {
+        let mut preview = Preview::default();
+        preview.append(b"a\xff");
+        let (output, cut) = preview.render(2);
+        assert_eq!(output, "a");
+        assert!(cut.preview_cut);
+        assert_eq!(cut.head_tail_join_utf8_byte_offset, None);
+    }
+
+    #[test]
+    fn shared_preview_budget_can_cut_only_stdout() {
+        let mut capture = capture();
+        capture.append(0, &vec![b'x'; PREVIEW_LIMIT]).unwrap();
+        capture.append(1, b"err").unwrap();
+        let ((stdout, stdout_cut), (stderr, stderr_cut)) = capture.render();
+        assert_eq!(stdout.len() + stderr.len(), PREVIEW_LIMIT);
+        assert!(stdout_cut.preview_cut);
+        assert_eq!(
+            stdout_cut.head_tail_join_utf8_byte_offset,
+            Some(stdout.len() / 2)
+        );
+        assert_eq!(stderr, "err");
+        assert!(!stderr_cut.preview_cut);
+        assert_eq!(stderr_cut.head_tail_join_utf8_byte_offset, None);
+    }
+
+    #[test]
+    fn capture_overflow_marks_only_the_stream_with_discarded_bytes() {
+        let mut capture = capture();
+        capture.saved = CAPTURE_LIMIT - 1;
+        capture.append(1, b"xy").unwrap();
+        assert_eq!(capture.saved, CAPTURE_LIMIT);
+        let ((stdout, stdout_cut), (stderr, stderr_cut)) = capture.render();
+        assert!(stdout.is_empty());
+        assert!(!stdout_cut.capture_end_clipped);
+        assert_eq!(stderr, "x");
+        assert!(stderr_cut.capture_end_clipped);
+        assert!(!stderr_cut.preview_cut);
+    }
 }

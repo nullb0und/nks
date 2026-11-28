@@ -173,6 +173,42 @@ pub fn valid_tool_args(kind: &str, args: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn executor_result_round_trips_with_and_without_preview_cuts() {
+        let request_id = "1db484ab-b082-4e9a-8f6a-27510f64fba1";
+        let mut result = json!({
+            "request_id": request_id,
+            "exit_code": 0,
+            "stdout": "a🙂z",
+            "stderr": "err",
+            "truncated": true,
+            "log_path": format!("/workspace/.sa/logs/{request_id}.txt"),
+            "duration_ms": 1,
+        });
+        for has_metadata in [false, true] {
+            if has_metadata {
+                result["preview_cuts"] = json!({
+                    "stdout": {
+                        "preview_cut": true,
+                        "head_tail_join_utf8_byte_offset": 5,
+                        "capture_end_clipped": false,
+                    },
+                    "stderr": {
+                        "preview_cut": false,
+                        "head_tail_join_utf8_byte_offset": null,
+                        "capture_end_clipped": false,
+                    },
+                });
+            }
+            let text = Message::executor("session", "exec.result", result.clone())
+                .encode()
+                .unwrap();
+            let received = Message::parse_executor(&text, "session").unwrap();
+            assert_eq!(received.payload, result);
+        }
+    }
+
     #[test]
     fn shared_v4_examples_pass_the_rust_validator() {
         let directory =

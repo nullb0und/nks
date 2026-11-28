@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -11,6 +12,18 @@ from threading import RLock
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from supervisor.mcp_types import SessionInfoResult
+
+TASK_CONTEXT_LIMIT = 100
+
+
+class TaskContext(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    summary: str
+    timestamp: datetime
+    request_id: UUID
 
 
 class SessionState(StrEnum):
@@ -49,6 +62,10 @@ class _Entry:
     session: Session
     token_hash: bytes = field(repr=False)
     failed_attempts: int = 0
+    task_context: deque[TaskContext] = field(
+        default_factory=lambda: deque(maxlen=TASK_CONTEXT_LIMIT)
+    )
+    mcp_info: SessionInfoResult | None = None
 
 
 class SessionManager:
@@ -92,6 +109,43 @@ class SessionManager:
     def active(self) -> Session | None:
         with self._lock:
             return self._entry(self._active).session if self._active is not None else None
+
+    def task_history(self, session_id: UUID) -> tuple[TaskContext, ...]:
+        with self._lock:
+            return tuple(self._entry(session_id).task_context)
+
+    def append_task(self, session_id: UUID, summary: str, request_id: UUID) -> TaskContext:
+        with self._lock:
+            entry = self._entry(session_id)
+            if entry.session.state is not SessionState.RUNNING:
+                raise SessionConflict("Session is inactive")
+            task = TaskContext(summary=summary, timestamp=datetime.now(UTC), request_id=request_id)
+            entry.task_context.append(task)
+            return task
+
+    def bind_mcp_info(
+        self, session_id: UUID, project_name: str, image: str, policy_name: str
+    ) -> None:
+        with self._lock:
+            self._entry(session_id).mcp_info = {
+                "project_name": project_name,
+                "image": image,
+                "policy_name": policy_name,
+                "started_at": "",
+            }
+
+    def start_mcp_info(self, session_id: UUID, when: datetime) -> None:
+        with self._lock:
+            info = self._entry(session_id).mcp_info
+            if info is not None and not info["started_at"]:
+                info["started_at"] = when.isoformat()
+
+    def mcp_info(self, session_id: UUID) -> SessionInfoResult:
+        with self._lock:
+            info = self._entry(session_id).mcp_info
+            if info is None or not info["started_at"]:
+                raise SessionConflict("Session information unavailable")
+            return info.copy()
 
     def transition(self, session_id: UUID, action: str) -> Session:
         with self._lock:

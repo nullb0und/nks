@@ -222,10 +222,35 @@ def test_executor_output_limits_and_concurrency(execution: tuple[ManagedRuntime,
         rig.approved(base, "exec.run", command="true", cwd="/workspace", timeout_s=5).result(5)
     assert [future.result(6)["stdout"] for future in pending] == list("0123")
 
+    uncut = {
+        "preview_cut": False,
+        "head_tail_join_utf8_byte_offset": None,
+        "capture_end_clipped": False,
+    }
+    short = run(rig, base, "printf out; printf err >&2")
+    assert (short["stdout"], short["stderr"], short["truncated"]) == ("out", "err", False)
+    assert short["preview_cuts"] == {"stdout": uncut, "stderr": uncut}
+
+    one_cut = run(rig, base, "head -c 32768 /dev/zero | tr '\\000' x; printf err >&2")
+    assert one_cut["truncated"] is True and one_cut["stderr"] == "err"
+    assert one_cut["stdout"] == "x" * (30720 - 3)
+    assert one_cut["preview_cuts"] == {
+        "stdout": {**uncut, "preview_cut": True, "head_tail_join_utf8_byte_offset": 15358},
+        "stderr": uncut,
+    }
+
     command = "head -c 11534336 /dev/zero | tr '\\000' x"
     first = run(rig, base, command)
     assert first["exit_code"] == 0 and first["truncated"] is True
     assert first["stdout"] == "x" * 30720
+    assert first["preview_cuts"] == {
+        "stdout": {
+            "preview_cut": True,
+            "head_tail_join_utf8_byte_offset": 15360,
+            "capture_end_clipped": True,
+        },
+        "stderr": uncut,
+    }
     assert int(run(rig, base, f"wc -c < {first['log_path']}")["stdout"]) == 10 * 1024 * 1024
     for _ in range(20):
         last = run(rig, base, command)

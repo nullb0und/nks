@@ -16,6 +16,7 @@ from supervisor.egress_contract import GUEST_WORKSPACE
 from .adapter import events_from_message
 from .floor import FILE_READ_FLOOR
 from .models import (
+    CapabilityMatch,
     Decision,
     ExecMatch,
     HostToolMatch,
@@ -117,6 +118,8 @@ def _argument_matcher(pattern: str, platform: Platform) -> Callable[[str], bool]
 
 def _compile(rule: Rule, platform: Platform) -> tuple[tuple[str, ...], Predicate]:
     match = rule.match
+    if isinstance(match, CapabilityMatch):
+        return (match.name,), lambda event: event.capability == match.name
     flags = glob.GLOBSTAR | glob.DOTGLOB | glob.FORCEUNIX | glob.CASE
     if isinstance(match, ExecMatch | HostToolMatch):
         binary = _command_pattern(
@@ -293,6 +296,7 @@ class PolicySet:
                 "file_delete": _path_key(value.path or ""),
                 "network": value.host,
                 "syscall": value.syscall,
+                "capability": value.capability,
             }[kind_key]
             for kind in ("hard_deny", "allow"):
                 exact = self._index.get((kind, kind_key, key or ""), ())

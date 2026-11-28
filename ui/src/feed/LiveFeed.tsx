@@ -141,12 +141,15 @@ function SessionFeed({
   api,
   sessionId,
   filters,
+  taskSummary,
 }: {
   api: FeedApi
   sessionId: string
   filters: Filters
+  taskSummary?: string | null
 }) {
-  const { rows, counters, phase } = useAuditFeed(api, sessionId)
+  const { rows, counters, phase, taskContext } = useAuditFeed(api, sessionId)
+  const currentTask = taskContext?.summary ?? taskSummary
   const [pausedAt, setPausedAt] = useState<number | null>(null)
   const [archive, setArchive] = useState<ArchivePage>()
   const [busy, setBusy] = useState(false)
@@ -195,6 +198,11 @@ function SessionFeed({
 
   return (
     <>
+      {currentTask && (
+        <p aria-label="Current task" className="home-task-summary">
+          {currentTask}
+        </p>
+      )}
       <Counters counters={counters} />
       <div className="feed-toolbar">
         <span role="status">
@@ -322,7 +330,6 @@ export function LiveFeed({
       {activeSessionId ? (
         <header className="home-feed-heading">
           <h2>Live feed</h2>
-          {taskSummary && <p className="home-task-summary">{taskSummary}</p>}
         </header>
       ) : (
         <label className="feed-session">
@@ -345,7 +352,13 @@ export function LiveFeed({
       {error && <p role="alert">Could not refresh the session list.</p>}
       <FilterBar filters={filters} set={setFilters} />
       {sessionId ? (
-        <SessionFeed key={sessionId} api={api} sessionId={sessionId} filters={filters} />
+        <SessionFeed
+          key={sessionId}
+          api={api}
+          sessionId={sessionId}
+          filters={filters}
+          taskSummary={taskSummary}
+        />
       ) : (
         <p className="feed-empty">
           {loaded ? 'Audit events will appear when a session starts.' : 'Loading sessions…'}
