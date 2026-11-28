@@ -31,6 +31,8 @@ export function object(value: unknown): Record<string, unknown> {
 }
 
 function targetFor(event: Record<string, unknown>): string {
+  const summary = object(event.task_context).summary
+  if (event.tool === 'begin_task' && typeof summary === 'string') return summary
   const { command, path, destination, host, port, syscall, model_alias } = {
     ...event,
     ...object(event.payload),

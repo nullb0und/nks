@@ -105,6 +105,21 @@ beforeEach(() => {
   })
 })
 
+it('renders the latest task summary as plain text while retaining task history', async () => {
+  const markup = '<img src=x onerror=alert(1)> **task** [link](https://example.com)'
+  const context = { summary: markup, timestamp: session.created_at, request_id: 'task-request' }
+  const task = event(0, {
+    category: 'other',
+    event: { type: 'mcp.completed', tool: 'begin_task', task_context: context },
+  })
+  const { container } = setup(() => ({ ...page([task]), task_context: context }))
+  const header = await screen.findByLabelText('Current task')
+  expect(header.textContent).toBe(markup)
+  expect(header.querySelector('img, a, strong')).toBeNull()
+  expect(container.querySelector('img')).toBeNull()
+  expect(await screen.findByRole('cell', { name: markup })).toBeTruthy()
+})
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()

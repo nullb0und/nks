@@ -125,3 +125,25 @@ deadline enforced by the service.
 ```sh
 uv run --locked pytest supervisor/tests/test_mcp_bridge.py tests/schemas/test_mcp_contract.py
 ```
+
+`begin_task` and `session_info` require explicit session capability rules. For
+example, an allow rule can use `match: {kind: capability, name: begin_task}` or
+`match: {kind: capability, name: session_info}`. No preset is enabled implicitly.
+
+`begin_task` filters the summary before storing it or sending it to the host
+feed. Each success appends a timestamped entry correlated with the bridge call
+ID. The session store retains the latest 100 entries; the hash-chained audit
+log retains every completed entry. Feed replay includes that full audit history,
+and its header displays the latest summary as plain text.
+
+Authorization must be durable before the task entry is appended. If completion
+audit fails after the append, the call declines and the entry stays in memory;
+it is not rolled back. The existing host audit fallback is attempted. Reusing
+the call ID cannot append the entry again. This follows the same no-replay rule
+as executor operations whose side effects have already happened.
+
+`session_info` reads bound session metadata through policy and writes one durable
+completion record before returning. It returns only `project_name`, `image`,
+`policy_name`, and `started_at`, with secret filtering on every string. It is the
+only tool permitted to return the trusted policy display name. It returns no
+rule data, task history, internal identifiers, hashes, or host paths.

@@ -1,5 +1,29 @@
 {
   "$defs": {
+    "CapabilityMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "capability",
+          "default": "capability",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "enum": [
+            "begin_task",
+            "session_info"
+          ],
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "CapabilityMatch",
+      "type": "object"
+    },
     "ExecMatch": {
       "additionalProperties": false,
       "properties": {
@@ -62,6 +86,7 @@
         "match": {
           "discriminator": {
             "mapping": {
+              "capability": "#/$defs/CapabilityMatch",
               "exec": "#/$defs/ExecMatch",
               "file_delete": "#/$defs/PathMatch",
               "file_write": "#/$defs/PathMatch",
@@ -87,6 +112,9 @@
             },
             {
               "$ref": "#/$defs/HostToolMatch"
+            },
+            {
+              "$ref": "#/$defs/CapabilityMatch"
             }
           ],
           "title": "Match"

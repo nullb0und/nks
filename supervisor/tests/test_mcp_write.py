@@ -20,6 +20,7 @@ from supervisor.file_broker import FileBroker
 from supervisor.mcp_contract import CALL_CANCELLED, INVALID_ARGUMENTS, ToolResult, fixed_error
 from supervisor.mcp_endpoint import BRIDGE_VERSION_HEADER
 from supervisor.policy import PolicySet
+from supervisor.sessions import SessionManager
 from test_api import AUTH, CONTROL_TOKEN
 
 from supervisor import __version__
@@ -51,6 +52,8 @@ FORBIDDEN_OUTPUT = (
     BLOCKED_LOG_RULE_ID,
     EXEC_RULE_ID,
     EXEC_DENY_ID,
+    "distinct-begin-capability",
+    "distinct-info-capability",
     "distinct executor diagnostics",
     CONTENT,
 )
@@ -58,9 +61,11 @@ DENIED = fixed_error("declined")
 OPERATION_ID = str(uuid4())
 
 
-def assert_no_mcp_leaks(result: ToolResult) -> None:
+def assert_no_mcp_leaks(result: ToolResult, *, allow_policy_name: bool = False) -> None:
     serialized = json.dumps(result, ensure_ascii=False)
     for value in FORBIDDEN_OUTPUT:
+        if allow_policy_name and value == POLICY_NAME:
+            continue
         assert value not in serialized
 
 
@@ -79,6 +84,7 @@ class Rig:
     log: Path
     root: Path
     dispatched: list[tuple[UUID, str, dict[str, Any]]]
+    manager: SessionManager
 
     def call(
         self,
@@ -102,7 +108,7 @@ class Rig:
         assert response.status_code == 200
         data: ToolResult = response.json()
         if check_leaks:
-            assert_no_mcp_leaks(data)
+            assert_no_mcp_leaks(data, allow_policy_name=tool == "session_info")
         return data, call_id
 
     def write(
@@ -130,6 +136,10 @@ hard_deny:
   - id: {BLOCKED_LOG_RULE_ID}
     match: {{kind: path, glob: {BLOCKED_LOG}}}
 allow:
+  - id: distinct-begin-capability
+    match: {{kind: capability, name: begin_task}}
+  - id: distinct-info-capability
+    match: {{kind: capability, name: session_info}}
   - id: {EXEC_RULE_ID}
     note: {RULE_TEXT}
     match: {{kind: exec, binary: "**"}}
@@ -169,7 +179,10 @@ host_tools: {{default: deny, allow: []}}
 
     for method in ("prepare", "grant", "apply_change"):
         monkeypatch.setattr(FileBroker, method, unexpected_broker_call)
-    app = create_app(CONTROL_TOKEN, audit_root=tmp_path, mcp_token="mcp-test-token")
+    manager = SessionManager()
+    app = create_app(
+        CONTROL_TOKEN, audit_root=tmp_path, mcp_token="mcp-test-token", sessions=manager
+    )
     with TestClient(app) as http:
         created = http.post("/sessions", json={"policy_ref": POLICY_NAME}, headers=AUTH)
         assert created.status_code == 201, created.text
@@ -181,6 +194,7 @@ host_tools: {{default: deny, allow: []}}
             tmp_path / "sessions" / session_id / "audit.jsonl",
             tmp_path,
             dispatched,
+            manager,
         )
 
 

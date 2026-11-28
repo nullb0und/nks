@@ -10,6 +10,7 @@ from supervisor.mcp_supervisor import AttemptAudit, CallContext, McpToolHandler
 from supervisor.mcp_types import ReadFileArguments, RunCommandArguments, WriteFileArguments
 from supervisor.policy import PolicySnapshot
 from supervisor.request_handler import DurableAuditSink, RequestHandler, mcp_audit_arguments
+from supervisor.sessions import SessionManager
 
 DECLINED_TOOLS = frozenset(
     {"list_project", "open_project_file", "propose_project_change", "get_report_data"}
@@ -23,7 +24,23 @@ def build_mcp_handlers(
     audit_writer_for: Callable[[UUID], DurableAuditSink | None],
     audit_attempt: AttemptAudit,
     running: Callable[[UUID], bool],
+    sessions: SessionManager,
 ) -> dict[str, McpToolHandler]:
+    async def session_tool(
+        name: str, context: CallContext, arguments: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        result = await handler.handle_mcp_session(
+            str(context.session_id),
+            context.audit(name),
+            arguments,
+            snapshot_for(context.session_id),
+            sessions=sessions,
+            audit_writer=audit_writer_for(context.session_id),
+            audit_completion=partial(audit_attempt, context.session_id),
+            still_running=partial(running, context.session_id),
+        )
+        return dict(result) if result is not None else None
+
     async def run_command(context: CallContext, arguments: dict[str, Any]) -> dict[str, Any] | None:
         session_id = context.session_id
 
@@ -95,6 +112,8 @@ def build_mcp_handlers(
         )
 
     return {
+        "begin_task": partial(session_tool, "begin_task"),
+        "session_info": partial(session_tool, "session_info"),
         "run_command": run_command,
         "read_file": read_file,
         "write_file": write_file,

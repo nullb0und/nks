@@ -4,12 +4,14 @@ import { contiguousPage, describeRow, MAX_RECENT, recentRows, type FeedRow } fro
 import type { AuditCounters, EventPage } from './types'
 
 type FeedState = {
+  taskContext: EventPage['task_context']
   rows: FeedRow[]
   counters: AuditCounters
   phase: 'loading' | 'live' | 'reconnecting' | 'history'
 }
 
 const initial: FeedState = {
+  taskContext: null,
   rows: [],
   counters: { allowed: 0, denied: 0, by_type: {} },
   phase: 'loading',
@@ -47,6 +49,7 @@ export function useAuditFeed(api: Pick<SupervisorApiClient, 'events'>, sessionId
       pending = []
       const phase = attempts ? 'reconnecting' : live ? 'live' : 'history'
       setState((previous) => ({
+        taskContext: latest.task_context ?? previous.taskContext,
         rows: rows.length ? recentRows(previous.rows, rows) : previous.rows,
         counters,
         phase,

@@ -29,7 +29,6 @@ from supervisor.mcp_contract import (
     tool_error,
 )
 from supervisor.mcp_endpoint import BRIDGE_VERSION_HEADER, VERSION_PATTERN, compatible_version
-from supervisor.mcp_types import SessionInfoResult
 from supervisor.policy.paths import (
     is_protected_workspace_read,
     is_protected_workspace_write,
@@ -79,9 +78,6 @@ AttemptAudit = Callable[[UUID | None, dict[str, Any]], Awaitable[bool]]
 @dataclass
 class _Binding:
     session_id: UUID
-    project_name: str
-    image: str
-    policy_name: str
     started_at: datetime | None = None
     closed: bool = False
     permits: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_PARALLEL))
@@ -117,7 +113,8 @@ class McpService:
             self._audit(session.id, {"type": "mcp.client", "client": client.model_dump()})
 
     def bind(self, session_id: UUID, project_name: str, image: str, policy_name: str) -> None:
-        self._binding = _Binding(session_id, project_name, image, policy_name)
+        self._manager.bind_mcp_info(session_id, project_name, image, policy_name)
+        self._binding = _Binding(session_id)
 
     def start(self, session_id: UUID, when: datetime) -> None:
         if (
@@ -126,6 +123,7 @@ class McpService:
             and binding.started_at is None
         ):
             binding.started_at = when
+            self._manager.start_mcp_info(session_id, when)
 
     def close(self, session_id: UUID | None = None) -> tuple[asyncio.Task[ToolResult], ...]:
         binding = self._binding
@@ -159,7 +157,8 @@ class McpService:
 
     def _audited(self, name: str) -> bool:
         return self._audit_attempt is not None and (
-            name in {"write_file", "read_file", "run_command"} or name in self._declined_tools
+            name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+            or name in self._declined_tools
         )
 
     async def _attempt(
@@ -173,7 +172,12 @@ class McpService:
         if self._audit_attempt is not None and self._audited(call.tool):
             metadata = mcp_audit_arguments(arguments) if arguments is not None else {}
             kind = "mcp.attempt"
-            if call.tool in {"read_file", "run_command"} and outcome in {
+            if call.tool in {
+                "read_file",
+                "run_command",
+                "begin_task",
+                "session_info",
+            } and outcome in {
                 "inactive_session",
                 "cancelled",
             }:
@@ -200,7 +204,10 @@ class McpService:
     def _inactive(self, name: str) -> ToolResult:
         return fixed_error(
             "declined"
-            if (name in {"read_file", "run_command"} and self._audited(name))
+            if (
+                name in {"read_file", "run_command", "begin_task", "session_info"}
+                and self._audited(name)
+            )
             or name in self._declined_tools
             else "no_active_session"
         )
@@ -208,7 +215,8 @@ class McpService:
     def _cancelled(self, name: str) -> ToolResult:
         return (
             fixed_error("declined")
-            if name in {"read_file", "run_command"} and self._audited(name)
+            if name in {"read_file", "run_command", "begin_task", "session_info"}
+            and self._audited(name)
             else tool_error(CALL_CANCELLED)
         )
 
@@ -336,15 +344,6 @@ class McpService:
                     self._inactive(name),
                     request.arguments,
                 )
-            if name == "session_info":
-                assert binding.started_at is not None
-                info: SessionInfoResult = {
-                    "project_name": binding.project_name,
-                    "image": binding.image,
-                    "policy_name": binding.policy_name,
-                    "started_at": binding.started_at.isoformat(),
-                }
-                return self._schemas.success(name, dict(info))
             if (handler := self._handlers.get(name)) is None:
                 return tool_error(TOOL_UNAVAILABLE)
             # SA-59 handlers forward task cancellation to the executor's process group.

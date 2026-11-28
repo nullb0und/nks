@@ -79,3 +79,9 @@ requests; each in-flight request keeps the snapshot it already read. An invalid,
 missing, or unreadable file leaves the active snapshot in place and records one
 deduplicated `policy.reload_warning` event in the trusted audit log. The warning
 contains only the filename, a short diagnostic, and the still-active policy hash.
+
+Session-only MCP capabilities use `match: {kind: capability, name: begin_task}`
+or `match: {kind: capability, name: session_info}`. These are the only supported
+capability names. Capability events have no host or container path, and retain
+the same default-deny and hard-deny precedence as other events. An exec or path
+allow does not implicitly authorize either session capability.

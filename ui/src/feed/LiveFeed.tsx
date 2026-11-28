@@ -146,7 +146,7 @@ function SessionFeed({
   sessionId: string
   filters: Filters
 }) {
-  const { rows, counters, phase } = useAuditFeed(api, sessionId)
+  const { rows, counters, phase, taskContext } = useAuditFeed(api, sessionId)
   const [pausedAt, setPausedAt] = useState<number | null>(null)
   const [archive, setArchive] = useState<ArchivePage>()
   const [busy, setBusy] = useState(false)
@@ -195,6 +195,7 @@ function SessionFeed({
 
   return (
     <>
+      {taskContext && <p aria-label="Current task">{taskContext.summary}</p>}
       <Counters counters={counters} />
       <div className="feed-toolbar">
         <span role="status">

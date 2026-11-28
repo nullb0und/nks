@@ -318,6 +318,7 @@ def create_app(
             audits.get,
             audit_mcp_attempt,
             lambda session_id: manager.get(session_id).state == SessionState.RUNNING,
+            manager,
         )
         mcp = McpService(
             manager,
