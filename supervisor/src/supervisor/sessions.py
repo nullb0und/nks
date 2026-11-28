@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from supervisor import __version__
 from supervisor.mcp_types import SessionInfoResult
 
 TASK_CONTEXT_LIMIT = 100
@@ -132,6 +133,7 @@ class SessionManager:
                 "image": image,
                 "policy_name": policy_name,
                 "started_at": "",
+                "version": __version__,
             }
 
     def start_mcp_info(self, session_id: UUID, when: datetime) -> None:

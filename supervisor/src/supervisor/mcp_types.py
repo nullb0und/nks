@@ -37,6 +37,7 @@ class SessionInfoResult(TypedDict):
     image: str
     policy_name: str
     started_at: str
+    version: str
 
 
 class RunCommandArguments(TypedDict):

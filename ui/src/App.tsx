@@ -8,6 +8,7 @@ import { SessionSettings } from './SessionSettings'
 import { useAccount, useDefaults, type Account } from './desktop'
 import { ClaudeSetup } from './ClaudeSetup'
 import { Home } from './Home'
+import { APP_VERSION } from './version'
 
 const pages = ['Home', 'Chat', 'Live feed', 'Settings'] as const
 type Page = (typeof pages)[number]
@@ -74,7 +75,7 @@ function App() {
           </span>
           <div>
             <strong>SAW</strong>
-            <small>Agent Workbench</small>
+            <small>Agent Workbench · v{APP_VERSION}</small>
           </div>
         </div>
         <nav aria-label="Main navigation">
@@ -155,9 +156,16 @@ function App() {
         )}
 
         {state.error && (
-          <p role="alert" className="error">
-            {state.error}
-          </p>
+          <div className="notice">
+            <p role="alert" className="error">
+              {state.error}
+            </p>
+            {native && state.phase === 'failed' && (
+              <button type="button" onClick={() => void supervisor.start()}>
+                Retry startup
+              </button>
+            )}
+          </div>
         )}
 
         {page === 'Home' && (

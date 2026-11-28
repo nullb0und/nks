@@ -9,7 +9,7 @@ use crate::{
     settings::SettingsLock,
 };
 
-fn bridge_entry() -> Result<BridgeEntry, &'static str> {
+fn bridge_entry(app: &AppHandle) -> Result<BridgeEntry, &'static str> {
     let filename = if cfg!(windows) {
         "supervisor.exe"
     } else {
@@ -21,6 +21,7 @@ fn bridge_entry() -> Result<BridgeEntry, &'static str> {
     if !command.is_file() {
         return Err("Could not locate the installed bridge.");
     }
+    let command = crate::beta::installed_bridge(app, command)?;
     let mut args = vec!["mcp".into()];
     if let Some(directory) = std::env::var_os("SAW_STATE_DIR").filter(|value| !value.is_empty()) {
         let directory = std::path::absolute(directory).map_err(|_| "Invalid SAW state path.")?;
@@ -84,7 +85,7 @@ pub(crate) struct Setup {
 #[tauri::command]
 pub(crate) fn claude_setup(app: AppHandle) -> Result<Setup, &'static str> {
     Ok(Setup {
-        bridge: bridge_entry()?,
+        bridge: bridge_entry(&app)?,
         config_path: desktop_config(&app)?,
         extension: extension_path(&app)
             .and_then(|path| path.file_name()?.to_str().map(str::to_owned)),
@@ -108,7 +109,7 @@ pub(crate) async fn update_claude_config(
     connect: bool,
 ) -> Result<Option<ConfigUpdate>, ConfigError> {
     let path = desktop_config(&app)?;
-    let entry = bridge_entry()?;
+    let entry = bridge_entry(&app)?;
     let action = if connect { "Connect" } else { "Disconnect" };
     let change = if connect {
         "Add the SAW sandbox server to"

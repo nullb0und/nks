@@ -113,7 +113,7 @@ extension in the installer and uploads the standalone MCPB per platform.
 
 Start SAW and start a sandbox session in the desktop app. Configure the
 stdio bridge in the client, then call `session_info`. The result contains
-the project name, image, policy name, and original start time. Restart SAW,
+the project name, image, policy name, original start time, and SAW version. Restart SAW,
 start a new session, and call `session_info` again from the same MCP client.
 
 The bridge advertises the SA-56 catalog. `run_command`, `read_file`, and
@@ -211,8 +211,9 @@ the call ID cannot append the entry again. This follows the same no-replay rule
 as executor operations whose side effects have already happened.
 
 `session_info` reads bound session metadata through policy and writes one durable
-completion record before returning. It returns only `project_name`, `image`,
-`policy_name`, and `started_at`, with secret filtering on every string. It is the
+completion record before returning. It returns `project_name`, `image`,
+`policy_name`, `started_at`, and the release `version`. The session strings
+pass through the secret filter. It is the
 only tool permitted to return the trusted policy display name. It returns no
 rule data, task history, internal identifiers, hashes, or host paths.
 

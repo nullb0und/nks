@@ -71,7 +71,7 @@ def agent_proxy_environment(address: IPv4Address, image: str) -> dict[str, str]:
         "SA_MANAGED_EGRESS_PROXY": "1",
         "SA_MANAGED_EXEC_ROOT": GUEST_WORKSPACE,
     }
-    name = image.rsplit("/", 1)[-1].split(":", 1)[0]
+    name = image.rsplit("/", 1)[-1].split("@", 1)[0].split(":", 1)[0]
     if name == "ubuntu-python":
         env |= {"PIP_PROXY": proxy_url(address), "PIP_CACHE_DIR": "/tmp/sa-pip-cache"}
     elif name == "node":

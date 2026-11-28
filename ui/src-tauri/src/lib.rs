@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::{Manager, State};
 
 mod account;
+mod beta;
 mod claude_config;
 mod claude_setup;
 mod settings;
