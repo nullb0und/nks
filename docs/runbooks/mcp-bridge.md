@@ -7,7 +7,10 @@ sidecar uses the same `mcp` subcommand.
 
 Set the MCP server command to the absolute path of the bundled supervisor
 binary. If SAW uses a custom `SAW_STATE_DIR`, pass the same directory to the
-bridge. Here is the server entry for a manual local connection test.
+bridge. Complete platform-specific configuration is in the
+[manual acceptance checklist](mcp-policy-tuning.md#manual-acceptance-in-claude-desktop).
+The bare server entry below goes under `mcpServers.sandbox`; it is not a complete
+Claude Desktop configuration file.
 
 ```json
 {
@@ -37,8 +40,10 @@ The executable path comes from local launch configuration.
   replaces it.
 - Only a running session accepts calls. The supervisor limits that session
   to four concurrent calls, 30 queued calls, and 120 calls per rolling
-  minute. Queued calls retain their original session identity and receive
-  the no-session result if it stops.
+  minute. Calls arriving without a running session get the catalog no-session
+  result before argument validation. Queued calls retain their original session
+  identity and return exactly `Request declined.` if that session stops after
+  admission.
 - The PID and bearer token stay off the MCP wire. `GET /mcp-status` is a
   UI control endpoint with the last reported client name and version.
   A known client is included in a new audit header. A client identified
@@ -149,3 +154,22 @@ completion record before returning. It returns only `project_name`, `image`,
 `policy_name`, and `started_at`, with secret filtering on every string. It is the
 only tool permitted to return the trusted policy display name. It returns no
 rule data, task history, internal identifiers, hashes, or host paths.
+
+
+## Tool design and acceptance
+
+See [SA-58 MCP tools](../design/mcp-tools.md) for the per-tool pipeline, decisions,
+known limits, origin/main failure proof, PR #112 merge notes and automated versus
+manual evidence. The [draft PR description](../design/sa58-pr-description.md) is
+local documentation only. No PR has been created.
+
+The proposed real-stdio scenario can be run without a Claude account:
+
+```sh
+SA_EXECUTOR_BINARY=/absolute/path/to/static/executor \
+SA_MCP_TRANSCRIPT_DIR=/tmp/sa58-transcripts \
+uv run pytest -m docker tests/e2e/test_mcp_acceptance.py -v
+```
+
+It runs once as claude-desktop and once as claude-code. The full transcript
+contains requests and responses; no token from endpoint.json is included.
