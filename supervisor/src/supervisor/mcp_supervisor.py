@@ -42,6 +42,7 @@ MAX_QUEUED = 30
 MAX_PER_MINUTE = 120
 MAX_BODY = 8 * 1024**2  # A 1 MiB replacement may be JSON-escaped.
 MAX_EARLY_CANCELLATIONS = 128
+PROJECT_TOOLS = frozenset({"list_project", "open_project_file", "propose_project_change"})
 
 
 class McpClient(BaseModel):
@@ -184,6 +185,7 @@ class McpService:
     def _audited(self, name: str) -> bool:
         return self._audit_attempt is not None and (
             name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+            or name in PROJECT_TOOLS
             or name in self._declined_tools
         )
 
@@ -237,7 +239,10 @@ class McpService:
         return fixed_error(
             "declined"
             if (
-                name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+                (
+                    name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+                    or name in PROJECT_TOOLS
+                )
                 and self._audited(name)
             )
             or name in self._declined_tools
@@ -247,7 +252,10 @@ class McpService:
     def _cancelled(self, name: str) -> ToolResult:
         return (
             fixed_error("declined")
-            if name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+            if (
+                name in {"write_file", "read_file", "run_command", "begin_task", "session_info"}
+                or name in PROJECT_TOOLS
+            )
             and self._audited(name)
             else tool_error(CALL_CANCELLED)
         )

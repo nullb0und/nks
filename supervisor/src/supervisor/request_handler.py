@@ -7,11 +7,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
+from threading import Event
 from time import monotonic
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from supervisor.file_broker import FILE_REQUESTS, FileAccess, FileBroker
+from supervisor.file_changes import ChangeDenied
 from supervisor.mcp_contract import McpSchemas
 from supervisor.mcp_output import command_result
 from supervisor.mcp_read import READ_CHUNK_BYTES, ReadDeclined, collect_file, read_file
@@ -36,6 +38,7 @@ from supervisor.policy.paths import (
     is_protected_workspace_write,
     normalize_path,
 )
+from supervisor.project_archive import WorkspaceFile
 from supervisor.project_paths import ProjectConflict, ProjectLocked
 from supervisor.script_scanner import scan_script
 from supervisor.secret_filter import filter_secrets
@@ -571,6 +574,179 @@ class RequestHandler:
             list_operation_ids=True,
             prepare=prepare,
         )
+
+    async def handle_mcp_project(
+        self,
+        session_id: str,
+        call: McpAudit,
+        arguments: dict[str, Any],
+        snapshot: PolicySnapshot | None,
+        *,
+        broker: FileBroker | None,
+        audit_writer: DurableAuditSink | None,
+        audit_completion: Callable[[dict[str, Any]], Awaitable[bool]],
+        still_running: Callable[[], bool],
+        dispatch: Callable[[dict[str, Any], Callable[[str], None]], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any] | None:
+        """Use the session's SA-28/29 broker for every project operation."""
+        started = monotonic()
+        deadline = started + self.timeout
+        stopped = Event()
+
+        def active() -> bool:
+            return not stopped.is_set() and still_running()
+
+        name = arguments["path"]
+        kind = {
+            "list_project": "file.list",
+            "open_project_file": "file.request",
+            "propose_project_change": "file.submit",
+        }[call.tool]
+        payload = {"path": name}
+        content = None
+        if kind == "file.submit":
+            content = arguments["content"].encode("utf-8") if "content" in arguments else None
+            payload.update(
+                base_hash=arguments["version"],
+                container_path=arguments.get("from_workspace", "/workspace/.saw-proposal"),
+            )
+        record = {
+            **call.event(
+                "policy.verdict", "policy_denied", arguments=mcp_audit_arguments(arguments)
+            ),
+            "request_type": kind,
+            "event_type": kind,
+            "allow": False,
+            "source": "default",
+            "rule_ids": [],
+            "policy_hash": snapshot.policy_hash if snapshot else None,
+            "payload": {"path": name},
+        }
+        access: FileAccess | None = None
+        operation_ids: list[str] = []
+        loop = asyncio.get_running_loop()
+
+        async def workspace(path: str, cap: int) -> WorkspaceFile:
+            if snapshot is None or is_protected_workspace_read(path) or cap < 1:
+                raise ChangeDenied("invalid_workspace_file")
+            policy = _container_file_policy(snapshot.policy_set.rules, "file_read")
+            decision = await asyncio.to_thread(
+                policy.evaluate, PolicyEvent(kind="file_read", path=path)
+            )
+            if not decision.allow:
+                raise ChangeDenied("source_policy_denied")
+
+            async def fetch(value: dict[str, Any]) -> dict[str, Any]:
+                if not active():
+                    raise ChangeDenied("inactive_session")
+                return await dispatch(value, operation_ids.append)
+
+            data = await collect_file(path, fetch, active, cap=cap)
+            return WorkspaceFile(data, False)
+
+        def pull(path: str, cap: int, until: float) -> WorkspaceFile:
+            future = asyncio.run_coroutine_threadsafe(workspace(path, cap), loop)
+            try:
+                incoming = future.result(timeout=max(0, until - monotonic()))
+                if broker is not None and broker.pull is not None:
+                    # Preserve SA-29's regular-file and mode checks. The archive
+                    # must contain the same bytes the executor just read.
+                    archived = broker.pull(path, cap, until)
+                    if archived.data != incoming.data:
+                        raise ChangeDenied("workspace_changed")
+                    return archived
+                return incoming
+            finally:
+                future.cancel()
+
+        result: dict[str, Any] | None = None
+        try:
+            async with asyncio.timeout(self.timeout):
+                if not await self._claim(session_id, str(call.request_id)):
+                    record["outcome"] = "request_ignored"
+                elif not active():
+                    record["outcome"] = "inactive_session"
+                elif broker is None or snapshot is None:
+                    record["outcome"] = "project_unavailable"
+                else:
+                    access = await asyncio.to_thread(
+                        broker.prepare,
+                        kind,
+                        payload,
+                        snapshot.policy_set,
+                        deadline,
+                        content=content,
+                        pull=pull,
+                    )
+                    record.update(
+                        allow=access.decision.allow,
+                        source=access.decision.source,
+                        rule_ids=_matched_rule_ids(access.decision),
+                        rule_id=access.decision.rule_id,
+                        payload={"path": name, **access.metadata},
+                    )
+                    record["outcome"] = access.metadata.get(
+                        "reason", "authorized" if access.decision.allow else "policy_denied"
+                    )
+                if await self._file_result(audit_writer, broker, access, record, deadline, active):
+                    assert access is not None and access.result is not None
+                    if kind == "file.list":
+                        entries = access.result["entries"]
+                        result = {
+                            "entries": [
+                                {"name": item["name"], "kind": item["type"]} for item in entries
+                            ],
+                            "truncated": access.metadata["truncated"],
+                        }
+                    elif kind == "file.request":
+                        assert access.data is not None
+                        binary = access.metadata["binary"]
+                        result = {
+                            "container_path": access.result["path"],
+                            "version": access.result["sha256"],
+                            "size": access.metadata["size"],
+                            "binary": binary,
+                            "truncated": False,
+                        }
+                        if not binary:
+                            text = filter_secrets(access.data.decode("utf-8")).text.encode("utf-8")
+                            result["content"] = text[:READ_CHUNK_BYTES].decode(
+                                "utf-8", errors="ignore"
+                            )
+                            result["truncated"] = len(text) > READ_CHUNK_BYTES
+                    else:
+                        assert access.change is not None
+                        result = {
+                            "version": access.change.sha256,
+                            "lines_added": access.change.added,
+                            "lines_removed": access.change.removed,
+                        }
+        except asyncio.CancelledError:
+            stopped.set()
+            record["outcome"] = "cancelled"
+            raise
+        except TimeoutError:
+            stopped.set()
+            record["outcome"] = "broker_timeout"
+        except Exception as error:
+            log.warning("mcp_project_failed error_type=%s", type(error).__name__)
+            record["outcome"] = "project_operation_failed"
+        finally:
+            record.update(
+                type="mcp.completed",
+                allow=result is not None,
+                decision="allowed" if result is not None else "declined",
+                latency_ms=(monotonic() - started) * 1000,
+                executor_request_ids=operation_ids,
+            )
+            if result is not None:
+                record["outcome"] = "completed"
+            # This also records failures before a broker or durable writer was available.
+            if not await audit_completion(record):
+                result = None
+                record["allow"] = False
+            await self._publish_decision(record, result is not None, started)
+        return result if active() else None
 
     async def _handle_mcp_file[T](
         self,

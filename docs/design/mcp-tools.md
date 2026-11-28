@@ -21,7 +21,10 @@ operation, durable completion, host feed publication and fail-closed return.
 | write_file | Normalize path; .sa write floor before policy; file_write policy; durable authorization; fs.write; durable completion; bytes_written only. |
 | begin_task | Capability policy; filter summary; durable authorization; append task context; durable completion; recorded=true only. |
 | session_info | Capability policy; read and filter four metadata strings; one durable audit record before return. No mutation or separate authorization record is needed. |
-| list_project, open_project_file, propose_project_change, get_report_data | Registered fixed-decline stubs; audited attempts, no executor or broker dispatch. |
+| get_report_data | Registered fixed-decline stubs; audited attempts, no executor or broker dispatch. |
+| list_project | Reuse the project's SA-28 listing, read-policy filtering and 2,000-entry cap. |
+| open_project_file | SA-28 descriptor, path, secret and quota checks; durable verdict; read-only container copy and grant; bounded redacted text or binary metadata. |
+| propose_project_change | Check the grant and current host hash; read a workspace source through the executor or use inline text; SA-29 content checks, durable authorization, backup and atomic write; return version and line counts. |
 
 Host audit records are not tool results. Content is represented by hashes and
 sizes; filtered task summaries are intentionally retained as task_context.

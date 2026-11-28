@@ -40,7 +40,14 @@ FIXTURES: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     ),
     "open_project_file": (
         {"path": "README.md"},
-        {"container_path": "/host/README.md", "content": "Hello", "version": "opaque-version"},
+        {
+            "container_path": "/host/README.md",
+            "content": "Hello",
+            "version": "opaque-version",
+            "size": 5,
+            "binary": False,
+            "truncated": False,
+        },
     ),
     "propose_project_change": (
         {"path": "README.md", "content": "Updated", "version": "opaque-version"},

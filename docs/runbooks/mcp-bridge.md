@@ -234,3 +234,31 @@ uv run pytest -m docker tests/e2e/test_mcp_acceptance.py -v
 
 It runs once as claude-desktop and once as claude-code. The full transcript
 contains requests and responses; no token from endpoint.json is included.
+
+## Project files over MCP
+
+Start a Docker-backed session with a project folder. The project tools reuse the
+SA-28 read broker and SA-29 atomic write path for that session.
+
+- `list_project` takes a relative directory, with `.` selecting the project root.
+  It returns up to 2,000 visible names and kinds after read-policy filtering.
+- `open_project_file` copies an approved file to its root-owned, read-only
+  `/host/` path and returns its grant hash as the opaque `version`. Text is
+  redacted before truncation to 256 KiB. Binary files return metadata only.
+- `propose_project_change` takes that version and either up to 1 MiB of replacement
+  UTF-8 content or a `/workspace/` source. The executor reads workspace text, and
+  the SA-29 archive check verifies the matching bytes and source file mode.
+  Both sources pass the existing grant, host conflict, policy, secret, content,
+  growth and type checks before a durable approval and atomic replacement.
+  Success returns a new version and line counts. Backups and full diffs remain
+  in the local session store and are available in the live feed.
+
+Conflicts and policy denials both return `Request declined.`. The local audit
+feed contains the detailed reason. Project file bodies are excluded from audit
+records, while approved diffs are stored separately for the user's drawer.
+
+Run the broker and route tests with
+`uv run pytest supervisor/tests/test_mcp_project.py supervisor/tests/test_file_broker.py supervisor/tests/test_file_write_back.py`.
+For real stdio and container permissions, set `SA_EXECUTOR_BINARY` to the current
+static executor and run
+`uv run pytest -m docker tests/e2e/test_project_mcp_stdio.py`.
