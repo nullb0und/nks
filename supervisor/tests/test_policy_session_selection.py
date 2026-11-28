@@ -146,6 +146,7 @@ def test_legacy_policy_keeps_its_hash_and_decision(tmp_path: Path) -> None:
                 "rules": [rule.model_dump(mode="json") for rule in policy.rules],
                 "permitted_roots": policy.permitted_roots,
                 "platform": policy.platform,
+                "max_write_growth": policy.max_write_growth,
             }
         )
     ).hexdigest()

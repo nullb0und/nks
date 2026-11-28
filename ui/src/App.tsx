@@ -10,7 +10,7 @@ import { ClaudeSetup } from './ClaudeSetup'
 import { Home } from './Home'
 import { APP_VERSION } from './version'
 
-const pages = ['Home', 'Chat', 'Live feed', 'Settings'] as const
+const pages = ['Home', 'Chat', 'Live feed', 'Reports', 'Settings'] as const
 type Page = (typeof pages)[number]
 const LiveFeed = lazy(() =>
   import('./feed/LiveFeed').then(({ LiveFeed }) => ({ default: LiveFeed })),
@@ -18,6 +18,8 @@ const LiveFeed = lazy(() =>
 const SessionsPage = lazy(() =>
   import('./chat/SessionsPage').then(({ SessionsPage }) => ({ default: SessionsPage })),
 )
+
+const Reports = lazy(() => import('./Reports').then(({ Reports }) => ({ default: Reports })))
 
 function App() {
   const state = useSyncExternalStore(supervisor.subscribe, supervisor.snapshot)
@@ -166,6 +168,12 @@ function App() {
               </button>
             )}
           </div>
+        )}
+
+        {page === 'Reports' && api && (
+          <Suspense fallback={<p role="status">Loading reports…</p>}>
+            <Reports api={api} />
+          </Suspense>
         )}
 
         {page === 'Home' && (

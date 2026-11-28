@@ -157,7 +157,7 @@ chat, normalized content blocks, SSE events and the optional staging tool smoke 
 - Append-only JSON Lines on the host, outside the container. Each record includes `prev_hash` and `hash = SHA256(prev_hash || canonical_json)`. The [v1 contract](schemas/README.md#audit-records) specifies digest encoding and canonicalization. The UI verifies the chain on open and flags tampering.
 - Record: `id, ts, session, event_type, payload, rule_hits, judge{scores,verdict}, final_verdict, source (rule|judge|override), latency_ms`.
 - Dashboards: counts, allowed vs denied, risk timeline, top denied categories, file/network/host-tool activity.
-- AI report: the supervisor sends a redacted structured summary (not raw secrets) to a cloud model through the gateway and renders what the agent did, goals reached, and risky behavior.
+- Session reports: the local dashboard uses audit data without a model. After a session stops, the user can authorize Claude Desktop with a one-use, 10-minute code to fetch a redacted summary and write a report. See [SA-64 session reports](docs/design/session-reports.md).
 
 ## 4. Localhost channel
 
