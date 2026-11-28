@@ -193,13 +193,20 @@ class FileBroker:
         return policy.evaluate({"kind": kind, "path": str(path)})
 
     def prepare(
-        self, kind: str, payload: dict[str, Any], policy: PolicySet, deadline: float
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        policy: PolicySet,
+        deadline: float,
+        *,
+        content: bytes | None = None,
+        pull: Callable[[str, int, float], WorkspaceFile] | None = None,
     ) -> FileAccess:
         if not self._lock.acquire(blocking=False):
             return FileAccess(metadata={"reason": "broker_busy"})
         try:
             if kind in FILE_MUTATIONS:
-                return self._prepare_change(kind, payload, policy, deadline)
+                return self._prepare_change(kind, payload, policy, deadline, content, pull)
             return self._prepare(kind, payload, policy, deadline)
         except TimeoutError:
             return FileAccess(metadata={"reason": "broker_timeout"})
@@ -228,8 +235,10 @@ class FileBroker:
             return FileAccess(decision)
         candidate = self.root.resolve(parts)
         if is_list:
-            entries = self._list(candidate, policy, deadline)
-            return FileAccess(decision, {"entries": len(entries)}, {"entries": entries})
+            entries, truncated = self._list(candidate, policy, deadline)
+            return FileAccess(
+                decision, {"entries": len(entries), "truncated": truncated}, {"entries": entries}
+            )
 
         with self.root.open_file(candidate) as stream:
             info = os.fstat(stream.fileno())
@@ -271,7 +280,13 @@ class FileBroker:
         )
 
     def _prepare_change(
-        self, kind: str, payload: dict[str, Any], policy: PolicySet, deadline: float
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        policy: PolicySet,
+        deadline: float,
+        content: bytes | None,
+        pull: Callable[[str, int, float], WorkspaceFile] | None,
     ) -> FileAccess:
         deleting = kind == "file.delete"
         keys = {"path", "base_hash"} if deleting else {"path", "base_hash", "container_path"}
@@ -302,7 +317,8 @@ class FileBroker:
         executable = False
         if not deleting:
             source = payload["container_path"]
-            if self.pull is None or not isinstance(source, str):
+            reader = pull or self.pull
+            if not isinstance(source, str) or (content is None and reader is None):
                 raise ChangeDenied("invalid_workspace_file")
             try:
                 workspace_parts(source)
@@ -310,7 +326,16 @@ class FileBroker:
                 if budget < 0 or self._reads >= self.limits.reads:
                     raise ChangeDenied("file_limit")
                 self._reads += 1
-                incoming = self.pull(source, budget, deadline)
+                if content is not None:
+                    incoming = WorkspaceFile(
+                        content,
+                        os.name != "nt"
+                        and previous is not None
+                        and bool(previous.info.st_mode & 0o111),
+                    )
+                else:
+                    assert reader is not None
+                    incoming = reader(source, budget, deadline)
                 data, executable = incoming.data, incoming.executable
             except (ChangeDenied, TimeoutError):
                 raise
@@ -337,8 +362,11 @@ class FileBroker:
         )
         return FileAccess(decision, metadata, result, change=change)
 
-    def _list(self, directory: Path, policy: PolicySet, deadline: float) -> list[dict[str, str]]:
-        allowed = []
+    def _list(
+        self, directory: Path, policy: PolicySet, deadline: float
+    ) -> tuple[list[dict[str, str]], bool]:
+        allowed: list[dict[str, str]] = []
+        truncated = False
         response_bytes = 0
         with self.root.entries(directory) as entries:
             for entry in entries:
@@ -365,12 +393,11 @@ class FileBroker:
                     continue
                 if self._policy(directory / entry.name, policy, "file_read").allow:
                     response_bytes += len(json.dumps(entry.name, ensure_ascii=False).encode()) + 40
-                    if response_bytes > 900_000:
+                    if response_bytes > 900_000 or len(allowed) == 2000:
+                        truncated = True
                         break  # Leave space for the v3 WebSocket envelope.
                     allowed.append({"name": entry.name, "type": entry_type})
-                    if len(allowed) == 2000:
-                        break
-        return sorted(allowed, key=lambda item: item["name"])
+        return sorted(allowed, key=lambda item: item["name"]), truncated
 
     def grant(self, name: str, access: FileAccess) -> None:
         data = access.data

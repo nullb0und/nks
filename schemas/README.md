@@ -187,6 +187,11 @@ keeps internal policy metadata on the host.
   `propose_project_change`. The caller supplies exactly one replacement
   source and uses the returned version for subsequent changes. The
   supervisor applies the SA-29 conflict and content checks to both sources.
+- `list_project` returns up to 2,000 names and kinds after SA-28 policy filtering.
+  `open_project_file` returns `size`, `binary`, and `truncated` alongside the
+  container path and version. Text is redacted and limited to 256 KiB of UTF-8.
+  Binary results omit `content`. A successful proposal returns the new version
+  and line counts. Its full diff is available through the local audit feed.
 - `get_report_data` addresses a stopped session using its single-use code,
   independent of any active session. Codes expire after ten minutes. Wrong,
   expired, and used codes yield `errors.declined`. The result exposes only a

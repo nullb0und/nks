@@ -95,8 +95,11 @@ class OpenProjectFileArguments(TypedDict):
 
 class OpenProjectFileResult(TypedDict):
     container_path: str
-    content: str
+    content: NotRequired[str]
     version: str
+    size: int
+    binary: bool
+    truncated: bool
 
 
 class ProposeProjectChangeArgumentsWithContent(TypedDict):

@@ -486,14 +486,16 @@ def test_inactive_write_is_audited_without_dispatch(rig: Rig) -> None:
         ("get_report_data", {"code": "ABC1-2DE"}),
     ],
 )
-def test_stub_declines_and_audits_without_dispatch(
+def test_unavailable_project_or_report_declines_without_dispatch(
     rig: Rig, tool: str, arguments: dict[str, Any]
 ) -> None:
     result, call_id = rig.call(tool, arguments)
     assert result == DENIED
     assert rig.dispatched == []
-    (event,) = log_events(rig.log, call_id)
+    event = log_events(rig.log, call_id)[-1]
     assert event["tool"] == tool and event["decision"] == "declined"
-    assert event["outcome"] == "unsupported_tool"
+    assert event["outcome"] == (
+        "unsupported_tool" if tool == "get_report_data" else "project_unavailable"
+    )
     audit_text = json.dumps(event, ensure_ascii=False)
     assert CONTENT not in audit_text and "ABC1-2DE" not in audit_text

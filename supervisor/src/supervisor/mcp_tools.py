@@ -6,15 +6,14 @@ from typing import Any, cast
 from uuid import UUID
 
 from supervisor.executor import Executor
+from supervisor.file_broker import FileBroker
 from supervisor.mcp_supervisor import AttemptAudit, CallContext, McpToolHandler
 from supervisor.mcp_types import ReadFileArguments, RunCommandArguments, WriteFileArguments
 from supervisor.policy import PolicySnapshot
 from supervisor.request_handler import DurableAuditSink, RequestHandler, mcp_audit_arguments
 from supervisor.sessions import SessionManager
 
-DECLINED_TOOLS = frozenset(
-    {"list_project", "open_project_file", "propose_project_change", "get_report_data"}
-)
+DECLINED_TOOLS = frozenset({"get_report_data"})
 
 
 def build_mcp_handlers(
@@ -25,6 +24,7 @@ def build_mcp_handlers(
     audit_attempt: AttemptAudit,
     running: Callable[[UUID], bool],
     sessions: SessionManager,
+    broker_for: Callable[[UUID], FileBroker | None],
 ) -> dict[str, McpToolHandler]:
     async def session_tool(
         name: str, context: CallContext, arguments: dict[str, Any]
@@ -111,11 +111,37 @@ def build_mcp_handlers(
             ),
         )
 
+    async def project_tool(
+        name: str, context: CallContext, arguments: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        session_id = context.session_id
+
+        async def dispatch(
+            payload: dict[str, Any], correlate: Callable[[str], None]
+        ) -> dict[str, Any]:
+            return await executor.approved(session_id, "fs.read", payload, on_request_id=correlate)
+
+        return await handler.handle_mcp_project(
+            str(session_id),
+            context.audit(name),
+            arguments,
+            snapshot_for(session_id),
+            broker=broker_for(session_id),
+            audit_writer=audit_writer_for(session_id),
+            audit_completion=partial(audit_attempt, session_id),
+            still_running=partial(running, session_id),
+            dispatch=dispatch,
+        )
+
     return {
         "begin_task": partial(session_tool, "begin_task"),
         "session_info": partial(session_tool, "session_info"),
         "run_command": run_command,
         "read_file": read_file,
         "write_file": write_file,
+        **{
+            name: partial(project_tool, name)
+            for name in ("list_project", "open_project_file", "propose_project_change")
+        },
         **{name: partial(decline, name) for name in DECLINED_TOOLS},
     }

@@ -185,7 +185,11 @@ def test_invalid_script_invocations_never_execute(rig: Rig, command: str) -> Non
     assert not rig.dispatched
 
 
-@pytest.mark.parametrize("script", ["cat /home/agent/.ssh/id_rsa", "x" * (256 * 1024 + 1)])
+@pytest.mark.parametrize(
+    "script",
+    ["cat /home/agent/.ssh/id_rsa", "x" * (256 * 1024 + 1)],
+    ids=["sensitive-path", "over-scan-limit"],
+)
 def test_failed_script_scan_never_executes(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, script: str
 ) -> None:
