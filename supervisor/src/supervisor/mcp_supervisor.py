@@ -98,7 +98,10 @@ class McpService:
         *,
         audit_attempt: AttemptAudit | None = None,
         declined_tools: frozenset[str] = frozenset(),
+        report_data: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
+        self._report_timestamps: deque[float] = deque()
+        self._report_data = report_data
         self._manager = manager
         self._audit = audit
         self._handlers = dict(handlers or {})
@@ -214,6 +217,8 @@ class McpService:
         return response
 
     async def invalid_request(self, name: str, body: dict[str, Any], started: float) -> ToolResult:
+        if name == "get_report_data" and self._report_data is not None:
+            return fixed_error("declined")
         active = self._manager.active()
         request_id = None
         client = None
@@ -321,6 +326,35 @@ class McpService:
                 response,
                 arguments,
             )
+
+        if name == "get_report_data" and self._report_data is not None:
+            while self._report_timestamps and self._report_timestamps[0] <= now - 60:
+                self._report_timestamps.popleft()
+            if len(self._report_timestamps) >= MAX_PER_MINUTE:
+                return fixed_error("declined")
+            self._report_timestamps.append(now)
+            result = fixed_error("declined")
+            try:
+                arguments = self._validate_arguments(name, request.arguments)
+                data = await self._report_data(arguments["code"])
+                if data is not None:
+                    candidate = self._schemas.success(name, data)
+                    if not candidate["isError"]:
+                        result = candidate
+            except Exception:
+                pass
+            if self._audit_attempt is not None:
+                recorded = await self._audit_attempt(
+                    None,
+                    audit.event(
+                        "mcp.completed",
+                        "report_declined" if result["isError"] else "report_shared",
+                        decision="declined" if result["isError"] else "allowed",
+                    ),
+                )
+                if not recorded:
+                    return fixed_error("declined")
+            return result
 
         if binding is None or not self._is_running(binding):
             self._no_session_call_at = self._last_call[0]

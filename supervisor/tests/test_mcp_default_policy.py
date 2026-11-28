@@ -201,11 +201,14 @@ def test_every_tool_without_session_uses_catalog_before_argument_validation(
     rig.stop()
     before = rig.manager.task_history(UUID(rig.session_id))
     result, call_id = rig.call(tool, {"unexpected": "unsubmitted secret value"})
-    assert result == fixed_error("no_active_session")
+    assert result == fixed_error("declined" if tool == "get_report_data" else "no_active_session")
     assert rig.dispatched == [] and rig.manager.task_history(UUID(rig.session_id)) == before
     (path,) = (rig.root / "mcp/sessions").glob("*/audit.jsonl")
     (event,) = log_events(path, call_id)
-    assert event["outcome"] == "inactive_session" and event["arguments"] == {}
+    assert event["outcome"] == (
+        "report_declined" if tool == "get_report_data" else "inactive_session"
+    )
+    assert event["arguments"] == {}
     assert event["client"] == "other" and event["tool"] == tool
     assert "unsubmitted secret value" not in path.read_text()
     assert verify(path).valid
@@ -331,12 +334,16 @@ def test_every_tool_before_first_session_is_audited(
                 "arguments": {"unexpected": "submitted value"},
             },
         ).json()
-        assert result == fixed_error("no_active_session")
+        assert result == fixed_error(
+            "declined" if tool == "get_report_data" else "no_active_session"
+        )
         assert manager.active() is None
     (path,) = (tmp_path / "mcp/sessions").glob("*/audit.jsonl")
     (event,) = log_events(path, call_id)
     assert event["arguments"] == {} and event["tool"] == tool
     assert event["request_id"] == call_id and event["client"] == "other"
-    assert event["outcome"] == "inactive_session"
+    assert event["outcome"] == (
+        "report_declined" if tool == "get_report_data" else "inactive_session"
+    )
     assert "submitted value" not in path.read_text()
     assert verify(path).valid

@@ -19,6 +19,22 @@ export interface Session {
   project_root?: string | null
 }
 
+export interface ReportSummary {
+  task_summaries: string[]
+  actions: { at: string; tool: string; decision: string; command?: string }[]
+  file_changes: { path: string; lines_added: number; lines_removed: number }[]
+  network_hosts: string[]
+  totals: {
+    actions: number
+    allowed: number
+    declined: number
+    files_changed: number
+    network_hosts: number
+  }
+  by_tool: Record<string, number>
+  truncated: boolean
+}
+
 export interface ClaudeClient {
   name: 'claude-desktop' | 'claude-code' | 'other'
   version: string
@@ -127,6 +143,21 @@ export class SupervisorApiClient {
 
   eventDetails(sessionId: string, seq: number, signal?: AbortSignal): Promise<EventDetails> {
     return this.request(`/session/${encodeURIComponent(sessionId)}/events/${seq}`, { signal })
+  }
+
+  report(id: string, signal?: AbortSignal): Promise<{ summary: ReportSummary; report: string }> {
+    return this.request(`/session/${encodeURIComponent(id)}/report`, { signal })
+  }
+
+  reportCode(id: string): Promise<{ code: string; expires_in: number; prompt: string }> {
+    return this.request(`/session/${encodeURIComponent(id)}/report-code`, { method: 'POST' })
+  }
+
+  saveReport(id: string, text: string): Promise<void> {
+    return this.request(`/session/${encodeURIComponent(id)}/report`, {
+      method: 'POST',
+      body: { text },
+    })
   }
 
   images(): Promise<SessionOptions['images']> {

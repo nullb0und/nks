@@ -492,10 +492,13 @@ def test_unavailable_project_or_report_declines_without_dispatch(
     result, call_id = rig.call(tool, arguments)
     assert result == DENIED
     assert rig.dispatched == []
-    event = log_events(rig.log, call_id)[-1]
+    path = rig.log
+    if tool == "get_report_data":
+        (path,) = (rig.root / "mcp/sessions").glob("*/audit.jsonl")
+    event = log_events(path, call_id)[-1]
     assert event["tool"] == tool and event["decision"] == "declined"
     assert event["outcome"] == (
-        "unsupported_tool" if tool == "get_report_data" else "project_unavailable"
+        "report_declined" if tool == "get_report_data" else "project_unavailable"
     )
     audit_text = json.dumps(event, ensure_ascii=False)
     assert CONTENT not in audit_text and "ABC1-2DE" not in audit_text

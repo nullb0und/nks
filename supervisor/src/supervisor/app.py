@@ -65,7 +65,9 @@ from supervisor.policy import (
 from supervisor.policy.locations import PolicyLocationError, PolicyLocations
 from supervisor.policy.paths import Platform
 from supervisor.policy.reload import ReloadService
+from supervisor.private_files import private_file
 from supervisor.project_paths import ProjectConflict, ProjectLocked, ProjectRoot
+from supervisor.reports import ReportCodes, summarize
 from supervisor.request_handler import RequestHandler
 from supervisor.runtime_v0 import (
     CHAT_SUBPROTOCOL,
@@ -309,6 +311,36 @@ def create_app(
         holder = policy_holders.get(session_id)
         return holder.get() if holder is not None else None
 
+    report_codes = ReportCodes()
+
+    async def report_summary(session_id: UUID) -> dict[str, Any]:
+        session: Session | None
+        try:
+            session = manager.get(session_id)
+        except SessionNotFound:
+            saved = await asyncio.to_thread(audit_sessions, audit_root) if audit_root else []
+            session = next((item for item in saved if item.id == session_id), None)
+        if session is None:
+            raise HTTPException(404, "Session not found")
+        if session.state != SessionState.STOPPED:
+            raise HTTPException(409, "Stop the session first")
+        writer = audits.get(session_id)
+        if writer is not None and not writer.finished:
+            raise HTTPException(409, "Session audit is still closing")
+
+        async def page(session_id: UUID, cursor: int) -> dict[str, Any]:
+            return await event_page(session_id, cursor, None, 500, 0)
+
+        return await summarize(session_id, page)
+
+    async def report_data(code: str) -> dict[str, Any] | None:
+        session_id = report_codes.consume(code)
+        if session_id is None:
+            return None
+        data = await report_summary(session_id)
+        data.pop("by_tool")
+        return data
+
     mcp = None
     if mcp_token is not None:
         handlers = build_mcp_handlers(
@@ -335,6 +367,7 @@ def create_app(
             },
             audit_attempt=audit_mcp_attempt,
             declined_tools=DECLINED_TOOLS,
+            report_data=report_data,
         )
 
     async def close_mcp(session_id: UUID | None = None) -> None:
@@ -715,6 +748,46 @@ def create_app(
 
     feed_api = APIRouter(dependencies=[Depends(require_control)])
     no_store = {"Cache-Control": "no-store"}
+
+    def report_path(session_id: UUID) -> Path:
+        if audit_root is None:
+            raise HTTPException(404, "Audit log not found")
+        path = audit_path(audit_root, session_id).parent / "report.txt"
+        if path.is_symlink() or path.is_junction():
+            raise HTTPException(503, "Report unavailable")
+        return path
+
+    @feed_api.get("/session/{session_id}/report")
+    async def session_report(session_id: UUID) -> JSONResponse:
+        summary = await report_summary(session_id)
+        path = report_path(session_id)
+        text = await asyncio.to_thread(path.read_text, encoding="utf-8") if path.exists() else ""
+        return JSONResponse({"summary": summary, "report": text}, headers=no_store)
+
+    @feed_api.post("/session/{session_id}/report-code")
+    async def session_report_code(session_id: UUID) -> JSONResponse:
+        await report_summary(session_id)
+        code = report_codes.issue(session_id)
+        prompt = (
+            f"Call `get_report_data` with code {code} and write a session report: "
+            "what was done, which goals were reached, and any risky behaviour."
+        )
+        return JSONResponse({"code": code, "expires_in": 600, "prompt": prompt}, headers=no_store)
+
+    @feed_api.post("/session/{session_id}/report", status_code=204)
+    async def save_session_report(session_id: UUID, request: Request) -> Response:
+        await report_summary(session_id)
+        body = await bounded_object(request, 300_000)
+        if set(body) != {"text"} or not isinstance(body["text"], str) or len(body["text"]) > 65536:
+            raise HTTPException(422, "Invalid report")
+        path = report_path(session_id)
+        temporary = path.with_name(f".report-{uuid4().hex}")
+        try:
+            await asyncio.to_thread(private_file, temporary, body["text"])
+            await asyncio.to_thread(temporary.replace, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return Response(status_code=204, headers=no_store)
 
     @feed_api.get("/event-sessions")
     async def list_event_sessions() -> JSONResponse:
