@@ -30,12 +30,28 @@ already running as the same OS user or an administrator.
 | SA66-04 | P2 | Current Windows Store Claude uses LocalAppData/Claude-Data/claude_pzs8sxrjxfjjc. The wizard selected the older package profile. Added current-profile detection before the legacy fallback and a filesystem regression test. |
 | SA66-05 | P2, Sprint 6 | A permitted workspace script can change after supervisor inspection and before the executor reopens its path. The inspected bytes are not pinned to execution. Bind execution to the inspected hash or descriptor and add a deterministic concurrent write/scan/execute regression. |
 | SA66-06 | P2 | An allowed project operation could persist allow=true with decision=declined, and reports counted both its verdict and completion, doubling actions and diff statistics. Fixed verdict synchronization across success/failure paths and report precedence by request ID/tool. Legacy and incomplete records remain visible. Real broker roundtrip, failure and paginated report regressions pass. |
+| SA66-07 | P2, Sprint 6 | Default WSL polling missed policy changes in four real reload tests, leaving the prior snapshot/cache authoritative. Native-backend diagnostics passed those four tests. Add content-aware polling or digest reconciliation and deterministic same-second allow-to-deny regression coverage. |
 
 SA66-05 is evident in RequestHandler.handle_mcp_command, between script
 collection and durable command authorization, and in the runtime command
 launcher, which receives a script path. This review did not execute a
 real-runtime exploit. Script scanning therefore provides a content check of
 the collected snapshot, with the recorded race remaining.
+
+SA66-07 was observed under UID 1001 with WSL auto-polling enabled and the
+unchanged policy watcher from main. Upstream notify stores polling mtime in
+whole seconds; content comparison is disabled by default. Watchfiles uses
+that default. This supports a same-second missed-edit explanation, an
+inference from source and the backend comparison. A watcher-readiness race
+was not established. See [notify PollWatcher](https://raw.githubusercontent.com/notify-rs/notify/notify-8.0.0/notify/src/poll.rs),
+[notify configuration](https://raw.githubusercontent.com/notify-rs/notify/notify-8.0.0/notify/src/config.rs)
+and [watchfiles RustNotify](https://raw.githubusercontent.com/samuelcolvin/watchfiles/v1.3.0/src/lib.rs).
+
+Without a detected change, ReloadService does not replace the active policy
+or flush the egress admission cache. A tightening can therefore leave previous
+permissions active until a detectable edit or a new session. No bypass of the
+non-removable floor was demonstrated. The diagnostic backend override is not
+a product fix, and no watcher code or dependency was changed in this PR.
 
 ## Residual limits and follow-up
 

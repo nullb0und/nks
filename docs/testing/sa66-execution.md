@@ -50,10 +50,65 @@ marker creation but before its change ID was written. Both affected variants
 passed in isolation. That unrelated fixture was not changed. Seven existing
 UI account-flag, connection and report tests also passed, as did native clippy.
 
+The complete UI suite subsequently passed all 57 tests. The complete Windows
+Python run finished with 1694 passed, 57 skipped, 84 deselected and 5 failures
+in 327.72 seconds (.tools/sa66-python-all.log). The failures are in unchanged
+network/egress code and tests from main:
+
+- test_preflight_fixed_port_is_used_and_taken_port_is_rejected: Windows
+  reports Unknown error where the assertion expects Address already in use.
+- test_real_probe_continues_after_success_and_records_refusals: 127.0.0.2
+  times out instead of returning refusal in this environment.
+- test_entrypoint_reports_missing_settings_and_keeps_bad_values_private:
+  the restricted-environment Windows child fails before the expected diagnostic.
+- test_real_link_cached_admission_microbenchmark[tcp]: the proxy client
+  stream reports TCP_NODELAY=0 where the assertion requires 1.
+- test_proxy_process_killed_records_interrupted_close: the test listener
+  teardown raises Windows connection-reset error 64 after killing the proxy.
+
+All five reproduced in isolation; the three egress cases also reproduced
+under the managed Python 3.12 interpreter. The relevant egress, Docker-manager,
+preflight and test files compare unchanged to main. They were not modified as
+part of SA-66. This full Windows run is not reported as green.
+
+For the additional full Linux unit run, the runner uses UID 1001 and no
+Docker socket. An initial root-run attempt was stopped because the existing
+proxy credential-mount protection intentionally rejects root supervisors.
+The validated source is commit a5d8182. Its tracked Git archive was also
+extracted to the container's local filesystem to avoid slow Windows bind-mount
+reads; the test selection and code were unchanged.
+
+The full local-filesystem Linux run completed with 1713 passed, 39 skipped,
+84 deselected and 4 failures in 316.12 seconds
+(.tools/sa66-linux-local-fs.log). All four failures were real policy-reload
+timeouts in unchanged code from main:
+
+- test_real_watchfiles_detects_edits[in-place]
+- test_real_watchfiles_detects_edits[atomic-replace]
+- test_file_session_reloads_audits_warning_and_stops_watcher
+- test_real_policy_reload_flushes_cached_allows
+
+The runtime reported uid=1001, wsl_auto_polling=true and default_polling=true.
+An isolated rerun of exactly those four cases with
+WATCHFILES_FORCE_POLLING=false passed all four in 2.06 seconds
+(.tools/sa66-linux-watch-diag.log). This isolates polling behavior but does
+not make the default full suite green. SA66-07 records the security impact
+and source-supported explanation for Sprint 6; production watcher behavior
+was not changed. The slower duplicate bind-mount run was stopped after the
+equivalent local-filesystem suite completed, and the disposable runner was
+removed.
+
 CI runs the suite when the PR is published. Its run IDs and status are available
 in the PR checks. The job uploads a sanitized tool outcome matrix and JUnit
 report as sa66-mcp-sdk-evidence. Ignored local
 evidence is not committed, because raw local logs can contain fixture bodies.
+
+The first PR CI attempt was blocked before jobs ran. GitHub annotations for
+Linux lint/E2E and Windows build report failed recent account payments or a
+spending limit that needs increasing. This is an account-level runner block,
+not an executed test failure. CI acceptance remains open until the repository
+owner restores Actions capacity and reruns the checks:
+[CI run 46202561603](https://github.com/nullb0und/nks/actions/runs/46202561603).
 
 ## Windows Claude Desktop
 
@@ -153,4 +208,5 @@ The isolated app was closed and Claude restarted with its original servers.
 - The requested Dev A review was performed by an independent subagent at the
   user's direction. It was not a one-hour human pairing session.
 - Script inspection-to-execution race SA66-05 is recorded for Sprint 6 in the
-  security review. Pattern redaction also has documented recognition limits.
+  security review, together with missed policy edits under WSL polling
+  (SA66-07). Pattern redaction also has documented recognition limits.
