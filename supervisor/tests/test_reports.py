@@ -119,6 +119,104 @@ def test_redacted_projection_and_totals() -> None:
     assert data["network_hosts"] == ["example.org"]
 
 
+def test_project_verdicts_are_superseded_only_by_their_matching_completion() -> None:
+    request_id = str(uuid4())
+    incomplete_id = str(uuid4())
+    events = [
+        {
+            "type": "policy.verdict",
+            "tool": "propose_project_change",
+            "request_id": request_id,
+            "allow": True,
+            "decision": "allowed",
+            "payload": {"path": "file.txt", "added": 2, "removed": 1},
+        },
+        {
+            "type": "policy.verdict",
+            "tool": "propose_project_change",
+            "request_id": incomplete_id,
+            "allow": True,
+            "decision": "allowed",
+            "payload": {"path": "incomplete.txt", "added": 1, "removed": 0},
+        },
+        {
+            "type": "policy.verdict",
+            "request_type": "file.submit",
+            "request_id": request_id,
+            "allow": True,
+            "payload": {"path": "legacy.txt", "added": 1, "removed": 0},
+        },
+        {
+            "type": "mcp.completed",
+            "tool": "propose_project_change",
+            "request_id": request_id,
+            "allow": True,
+            "decision": "allowed",
+            "payload": {"path": "file.txt", "added": 2, "removed": 1},
+        },
+    ]
+
+    async def page(_session: Any, cursor: int) -> dict[str, Any]:
+        rows = [
+            {"seq": i, "ts": "2026-11-29T10:00:00Z", "event": event}
+            for i, event in enumerate(events)
+        ]
+        return {"events": rows[cursor + 1 : cursor + 3], "has_more": cursor + 3 < len(rows)}
+
+    summary = asyncio.run(summarize(uuid4(), page))
+    assert summary["totals"]["actions"] == 3
+    assert summary["totals"]["allowed"] == 3 and summary["totals"]["declined"] == 0
+    assert summary["by_tool"] == {"propose_project_change": 2, "file.submit": 1}
+    assert summary["file_changes"] == [
+        {"path": "incomplete.txt", "lines_added": 1, "lines_removed": 0},
+        {"path": "legacy.txt", "lines_added": 1, "lines_removed": 0},
+        {"path": "file.txt", "lines_added": 2, "lines_removed": 1},
+    ]
+
+
+def test_declined_completion_overrides_an_allowed_project_verdict() -> None:
+    request_id = str(uuid4())
+    events = [
+        {
+            "type": "policy.verdict",
+            "tool": "open_project_file",
+            "request_id": request_id,
+            "allow": True,
+            "decision": "allowed",
+            "payload": {"path": "file.txt"},
+        },
+        {
+            "type": "file.read_failed",
+            "tool": "open_project_file",
+            "request_id": request_id,
+            "allow": False,
+            "decision": "declined",
+            "payload": {"path": "file.txt", "reason": "copy_failed"},
+        },
+        {
+            "type": "mcp.completed",
+            "tool": "open_project_file",
+            "request_id": request_id,
+            "allow": False,
+            "decision": "declined",
+            "payload": {"path": "file.txt"},
+        },
+    ]
+
+    async def page(_session: Any, _cursor: int) -> dict[str, Any]:
+        return {
+            "events": [
+                {"seq": i, "ts": "2026-11-29T10:00:00Z", "event": event}
+                for i, event in enumerate(events)
+            ],
+            "has_more": False,
+        }
+
+    summary = asyncio.run(summarize(uuid4(), page))
+    assert summary["totals"]["actions"] == summary["totals"]["declined"] == 1
+    assert summary["totals"]["allowed"] == 0 and summary["file_changes"] == []
+
+
 def test_report_symlink_rejected(rig: Rig, tmp_path: Path) -> None:
     rig.stop()
     target = tmp_path / "outside-report"

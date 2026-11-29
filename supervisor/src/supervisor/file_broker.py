@@ -57,6 +57,7 @@ from supervisor.file_changes import (
 from supervisor.policy import Decision, PolicySet
 from supervisor.project_archive import WorkspaceFile, workspace_parts
 from supervisor.project_paths import ProjectConflict, ProjectLocked, ProjectRoot, relative_parts
+from supervisor.secret_filter import filter_secrets
 
 FILE_REQUESTS = frozenset({"file.request", "file.list"}) | FILE_MUTATIONS
 _DENY = Decision(allow=False, source="default")
@@ -227,6 +228,8 @@ class FileBroker:
         if payload.keys() != {"path"} or not isinstance(payload["path"], str):
             return FileAccess(metadata={"reason": "invalid_payload"})
         name = payload["path"]
+        if filter_secrets(name).changed:
+            return FileAccess(metadata={"reason": "secret_path"})
         is_list = kind == "file.list"
         parts = relative_parts(name, directory=is_list)
         candidate = self.root.path.joinpath(*parts)
@@ -293,6 +296,8 @@ class FileBroker:
         if payload.keys() != keys or not isinstance(name := payload["path"], str):
             raise ChangeDenied("invalid_payload")
         base = payload["base_hash"]
+        if filter_secrets(name).changed:
+            raise ChangeDenied("secret_path")
         if (
             base is None
             and deleting
@@ -374,6 +379,8 @@ class FileBroker:
                     raise TimeoutError
                 try:
                     relative_parts(entry.name)
+                    if filter_secrets(entry.name).changed:
+                        continue
                     # Windows DirEntry.stat leaves link count at zero. Query
                     # the entry itself for the same hard-link check as reads.
                     info = (

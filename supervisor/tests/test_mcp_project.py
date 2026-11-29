@@ -1,5 +1,6 @@
 """Project MCP tools exercise the real SA-28/29 broker and durable audit path."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any, cast
 from uuid import uuid4
 
@@ -20,6 +22,7 @@ from supervisor.mcp_contract import fixed_error
 from supervisor.mcp_endpoint import BRIDGE_VERSION_HEADER
 from supervisor.mcp_tools import build_mcp_handlers
 from supervisor.project_paths import ProjectRoot
+from supervisor.request_handler import RequestHandler
 from test_api import AUTH, CONTROL_TOKEN
 
 from supervisor import __version__
@@ -560,3 +563,114 @@ def test_long_nested_relative_paths_through_mcp(project: ProjectRig) -> None:
     target.parent.mkdir(parents=True)
     target.write_text("inside", encoding="utf-8")
     assert project.open("/".join(parts))["content"] == "inside"
+
+
+def test_allowed_project_roundtrip_has_consistent_audit_and_report(project: ProjectRig) -> None:
+    target = project.broker.root.path / "roundtrip.txt"
+    target.write_bytes(b"old line\n")
+    version = project.open(target.name)["version"]
+    result = project.call(
+        "propose_project_change",
+        path=target.name,
+        version=version,
+        content="new line\n",
+    )
+    assert not result["isError"] and target.read_bytes() == b"new line\n"
+    verdicts = [
+        row
+        for row in project.events()
+        if row.get("type") == "policy.verdict" and row.get("tool") == "propose_project_change"
+    ]
+    assert len(verdicts) == 1
+    assert verdicts[0]["allow"] is True and verdicts[0]["decision"] == "allowed"
+    for row in project.events():
+        if "decision" in row and type(row.get("allow")) is bool:
+            assert row["decision"] == ("allowed" if row["allow"] else "declined")
+    assert project.http.post(f"/sessions/{project.session}/stop", headers=AUTH).status_code == 200
+    response = project.http.get(f"/session/{project.session}/report", headers=AUTH)
+    assert response.status_code == 200
+    summary = response.json()["summary"]
+    actions = [item for item in summary["actions"] if item["tool"] == "propose_project_change"]
+    assert len(actions) == 1 and actions[0]["decision"] == "allowed"
+    assert summary["file_changes"] == [
+        {"path": target.name, "lines_added": 1, "lines_removed": 1},
+    ]
+
+
+@pytest.mark.parametrize("failure", ["copy", "apply"])
+def test_project_failure_records_declined_consistently(
+    project: ProjectRig,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    target = project.broker.root.path / "failed.txt"
+    target.write_bytes(b"original\n")
+    version = project.open(target.name)["version"]
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("controlled project operation failure")
+
+    if failure == "copy":
+        monkeypatch.setattr(project.broker, "copy", fail)
+        assert project.call("open_project_file", path=target.name) == DECLINED
+        errors = [row for row in project.events() if row.get("type") == "file.read_failed"]
+    else:
+        monkeypatch.setattr(project.broker, "apply_change", fail)
+        assert (
+            project.call(
+                "propose_project_change",
+                path=target.name,
+                version=version,
+                content="replacement\n",
+            )
+            == DECLINED
+        )
+        errors = [
+            row
+            for row in project.events()
+            if row.get("type") == "policy.verdict" and row.get("request_type") == "file.submit"
+        ]
+    assert len(errors) == 1 and errors[0]["allow"] is False
+    assert errors[0]["decision"] == "declined"
+    for row in project.events():
+        if "decision" in row and type(row.get("allow")) is bool:
+            assert row["decision"] == ("allowed" if row["allow"] else "declined")
+    assert target.read_bytes() == b"original\n"
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("modern", [False, True])
+def test_inactive_or_non_durable_file_verdict_preserves_legacy_shape(
+    durable: bool,
+    modern: bool,
+) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    class Writer:
+        def record(self, event: Any) -> None:
+            recorded.append(dict(event))
+
+    class DurableWriter(Writer):
+        async def record_durable(self, event: Any, _timeout: float) -> None:
+            self.record(event)
+
+    record: dict[str, Any] = {"allow": True, "payload": {"path": "file"}}
+    if modern:
+        record["decision"] = "allowed"
+    writer = DurableWriter() if durable else Writer()
+    allowed = asyncio.run(
+        RequestHandler._file_result(
+            writer,
+            None,
+            None,
+            record,
+            monotonic() + 1,
+            lambda: False,
+        )
+    )
+    assert allowed is False
+    assert recorded[0]["allow"] is False
+    if modern:
+        assert recorded[0]["decision"] == "declined"
+    else:
+        assert "decision" not in recorded[0]
